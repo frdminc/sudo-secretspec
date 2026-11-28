@@ -24,8 +24,6 @@ use crate::config::Config;
 // Paths
 // ---------------------------------------------------------------------------
 
-const CONFIG_PATH: &str = crate::platform::CONFIG_PATH;
-
 // ---------------------------------------------------------------------------
 // Broker CLI (sub-parser for __broker)
 // ---------------------------------------------------------------------------
@@ -39,6 +37,9 @@ pub(crate) struct Broker {
     /// Broker operation
     #[arg()]
     pub(crate) operation: String,
+
+    #[arg(long)]
+    pub(crate) pool: Option<String>,
 
     #[arg(long, default_value = "unknown")]
     pub(crate) client: String,
@@ -140,31 +141,6 @@ fn require_service_user(service_uid: u32) -> Result<(), i32> {
     Ok(())
 }
 
-fn load_config() -> Result<Config, i32> {
-    let content = std::fs::read_to_string(CONFIG_PATH).map_err(|e| {
-        eprintln!("broker: cannot read config: {e}");
-        2
-    })?;
-    Config::parse(&content).map_err(|e| {
-        eprintln!("broker: invalid config: {e}");
-        2
-    })
-}
-
-fn uid_for_user(name: &str) -> Option<u32> {
-    let c = std::ffi::CString::new(name).ok()?;
-    // SAFETY: `getpwnam` is called with a valid NUL-terminated string and the
-    // returned pointer is only dereferenced while non-null.
-    unsafe {
-        let pw = libc::getpwnam(c.as_ptr());
-        if pw.is_null() {
-            None
-        } else {
-            Some((*pw).pw_uid)
-        }
-    }
-}
-
 /// Validate the privilege boundary before any operation, and return the uid the
 /// protected state must be owned by.
 ///
@@ -173,7 +149,7 @@ fn uid_for_user(name: &str) -> Option<u32> {
 /// dotenv that holds their values. Ownership, mode, and the resolved path chain
 /// are all enforced here rather than being left to `doctor`, which is
 /// out-of-band, non-repairing, and may never have run.
-fn require_boundary(cfg: &Config) -> Result<u32, i32> {
+fn require_boundary(cfg: &Config, service_uid: u32) -> Result<(), i32> {
     let vault = &cfg.vault;
     let meta = std::fs::symlink_metadata(vault).map_err(|e| {
         eprintln!("broker: vault unreadable: {e}");
@@ -188,10 +164,6 @@ fn require_boundary(cfg: &Config) -> Result<u32, i32> {
         return Err(2);
     }
 
-    let service_uid = uid_for_user(&cfg.service_user).ok_or_else(|| {
-        eprintln!("broker: unknown service user {}", cfg.service_user);
-        2
-    })?;
     if meta.uid() != service_uid {
         eprintln!("broker: vault owner is not the configured service user");
         return Err(2);
@@ -262,7 +234,7 @@ fn require_boundary(cfg: &Config) -> Result<u32, i32> {
             return Err(2);
         }
     }
-    Ok(service_uid)
+    Ok(())
 }
 
 /// `chown(2)` on a path, without following a final symlink.
@@ -673,12 +645,18 @@ fn classify_terminal(
 
 fn run(broker: &Broker) -> Result<(), i32> {
     purge_ambient_env();
+    // Resolve the selector again on the privileged side, then authenticate the
+    // effective UID before reading any state in the selected vault.
+    let (cfg, service_uid) =
+        crate::config::installed_pool(broker.pool.as_deref()).map_err(|e| {
+            eprintln!("broker: {e}");
+            2
+        })?;
+    require_service_user(service_uid)?;
     match broker.operation.as_str() {
-        "audit-verify" => run_audit_verify(broker),
+        "audit-verify" => run_audit_verify(&cfg, service_uid),
         op if SOURCE_OPS.contains(&op) => {
-            let cfg = load_config()?;
-            let service_uid = require_boundary(&cfg)?;
-            require_service_user(service_uid)?;
+            require_boundary(&cfg, service_uid)?;
             // The group the vault itself carries, not the one named in the
             // config: `audit::open_connection` already reassigns the ledger to
             // the vault's own gid, and rollback backups must land beside it
@@ -807,13 +785,7 @@ fn run(broker: &Broker) -> Result<(), i32> {
     }
 }
 
-fn run_audit_verify(_broker: &Broker) -> Result<(), i32> {
-    let cfg = load_config()?;
-    let expected_uid = uid_for_user(&cfg.service_user).ok_or_else(|| {
-        eprintln!("broker: unknown service user {}", cfg.service_user);
-        2
-    })?;
-    require_service_user(expected_uid)?;
+fn run_audit_verify(cfg: &Config, expected_uid: u32) -> Result<(), i32> {
     // Assert who the ledger must belong to, but deliberately *without*
     // `require_boundary`. This is the one command whose job is to prove the
     // ledger is intact, and running the full boundary check first would mean a
@@ -2327,6 +2299,7 @@ secrets = ["BETA"]
             profile: "default".into(),
             version: None,
             adopted_vault: false,
+            pools: Default::default(),
         };
         (vault, cfg)
     }
@@ -2359,6 +2332,7 @@ secrets = ["BETA"]
             name: None,
             command_basename: None,
             scope: None,
+            pool: None,
             description: None,
             optional: false,
             required: false,

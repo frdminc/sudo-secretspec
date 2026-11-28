@@ -117,15 +117,19 @@ fn installed_artifacts_for_host(host: platform::Host) -> Vec<(PathBuf, u32)> {
     ]
 }
 
-/// Ownership shared by installation and rollback. The public client and policy
-/// belong to root; broker, config and shared assets belong to the service.
+/// Shared executables, routing configuration and grants must belong to root:
+/// the fixed broker path can be authorized for several independent UIDs.
 pub(crate) fn artifact_owner(
     host: platform::Host,
     path: &Path,
     service_user: &str,
     service_group: &str,
 ) -> String {
-    if path == Path::new(platform::client_path(host)) || path == Path::new(SUDOERS_PATH) {
+    if path == Path::new(platform::client_path(host))
+        || path == Path::new(platform::BROKER_PATH)
+        || path == Path::new(CONFIG_PATH)
+        || path == Path::new(SUDOERS_PATH)
+    {
         format!("root:{}", platform::root_group(host))
     } else {
         format!("{service_user}:{service_group}")
@@ -1194,14 +1198,39 @@ pub const BROKER_VERBS: &[&str] = &[
 /// one broker path. `audit-verify` is appended without a glob: it takes no
 /// argument and is a read-only integrity check, not a credential operation.
 fn operator_grant_lines(operator: &str, service_user: &str, broker: &str) -> String {
+    grant_lines(operator, service_user, broker, "")
+}
+
+/// Additional grants for one pool, with an exact selector before other flags.
+/// The common Defaults and the default service account's rules remain separate.
+pub fn named_pool_grants(operator: &str, service_user: &str, pool: &str) -> Result<String, String> {
+    check_linux_principals(operator, service_user)?;
+    if operator == service_user
+        || pool == "default"
+        || !crate::config::valid_manifest_selector(pool)
+    {
+        return Err(
+            "named pool grants need a distinct service account and a plain, non-default pool name"
+                .into(),
+        );
+    }
+    Ok(grant_lines(
+        operator,
+        service_user,
+        platform::BROKER_PATH,
+        &format!(" --pool {pool}"),
+    ))
+}
+
+fn grant_lines(operator: &str, service_user: &str, broker: &str, selector: &str) -> String {
     let mut lines = String::new();
     for verb in BROKER_VERBS {
         lines.push_str(&format!(
-            "{operator} ALL=({service_user}) NOPASSWD: {broker} __broker {verb} --*\n"
+            "{operator} ALL=({service_user}) NOPASSWD: {broker} __broker {verb}{selector} --*\n"
         ));
     }
     lines.push_str(&format!(
-        "{operator} ALL=({service_user}) NOPASSWD: {broker} __broker audit-verify\n"
+        "{operator} ALL=({service_user}) NOPASSWD: {broker} __broker audit-verify{selector}\n"
     ));
     lines
 }
@@ -1387,6 +1416,8 @@ fn run_for_host(host: platform::Host, req: InstallRequest) -> Result<(), Install
         return Err(InstallError::Denied(message));
     }
     require_root(host)?;
+    crate::config::require_single_pool_installation()
+        .map_err(|e| InstallError::Denied(e.to_string()))?;
     if host == platform::Host::Linux {
         linux_install_prerequisites()?;
     }
@@ -2307,11 +2338,35 @@ mod tests {
     }
 
     #[test]
+    fn named_grants_bind_mediated_verbs_to_one_pool_and_service_user() {
+        let rules = named_pool_grants("opuser", "_service", "blue").unwrap();
+        assert_eq!(rules.lines().count(), BROKER_VERBS.len() + 1);
+        for verb in BROKER_VERBS {
+            assert!(rules.lines().any(|line| line
+                == format!(
+                    "opuser ALL=(_service) NOPASSWD: {} __broker {verb} --pool blue --*",
+                    platform::BROKER_PATH
+                )));
+        }
+        assert!(rules.ends_with("__broker audit-verify --pool blue\n"));
+        for (operator, service, pool) in [
+            ("root", "_service", "blue"),
+            ("opuser", "root", "blue"),
+            ("opuser", "opuser", "blue"),
+            ("opuser", "_service", "default"),
+            ("opuser", "_service", "*"),
+            ("opuser", "_service", "../blue"),
+        ] {
+            assert!(named_pool_grants(operator, service, pool).is_err());
+        }
+    }
+
+    #[test]
     fn artifact_ownership_plan_preserves_root_and_service_roles_on_both_hosts() {
         for host in [platform::Host::MacOs, platform::Host::Linux] {
             let artifacts = installed_artifacts_for_host(host);
             for (index, (path, _)) in artifacts.iter().enumerate() {
-                let expected = if index == 0 || path == Path::new(SUDOERS_PATH) {
+                let expected = if [0, 1, 6, 7].contains(&index) {
                     format!("root:{}", platform::root_group(host))
                 } else {
                     "dedicated:dedicated-group".into()

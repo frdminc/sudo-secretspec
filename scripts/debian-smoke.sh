@@ -75,8 +75,8 @@ getent group sudo-secretspec
 [[ $(getent group sudo-secretspec | cut -d: -f3) == "$service_gid" ]]
 ok 'service system user/group exist with a non-login shell'
 meta /var/lib/sudo-secretspec '700 sudo-secretspec:sudo-secretspec'
-meta /etc/sudo-secretspec.toml '444 sudo-secretspec:sudo-secretspec'
-meta /usr/libexec/sudo-secretspec '755 sudo-secretspec:sudo-secretspec'
+meta /etc/sudo-secretspec.toml '444 root:root'
+meta /usr/libexec/sudo-secretspec '755 root:root'
 meta /usr/bin/sudo-secretspec '755 root:root'
 [[ $(stat -c '%d:%i' /usr/libexec/sudo-secretspec) != $(stat -c '%d:%i' /usr/bin/sudo-secretspec) ]]
 cmp /usr/libexec/sudo-secretspec /usr/bin/sudo-secretspec
@@ -210,6 +210,64 @@ rm /etc/NIXOS
 install_boundary
 /usr/bin/sudo-secretspec doctor
 ok 'ordinary Debian installation works again after removing the NixOS marker'
+
+# Provision additional pools only in this disposable fixture. Keep the original
+# default route and its exact sudoers rules in place.
+cp -p /etc/sudo-secretspec.toml "$work/default-config.toml"
+for pool in blue green; do
+  account="ss-smoke-$pool"
+  vault="/var/lib/ss-smoke-$pool"
+  useradd --system --user-group --shell /usr/sbin/nologin "$account"
+  install -d -m 0700 -o "$account" -g "$account" "$vault"
+  install -m 0600 -o "$account" -g "$account" "$work/secretspec.toml" "$vault/secretspec.toml"
+  cat >> /etc/sudo-secretspec.toml <<TOML
+
+[pools.$pool]
+service_user = "$account"
+service_group = "$account"
+vault = "$vault"
+vault_realpath = "$vault"
+TOML
+  policy="/etc/sudoers.d/ss-smoke-$pool"
+  /usr/bin/sudo-secretspec --pool "$pool" print-sudoers --operator opuser --service-user "$account" > "$work/policy-$pool"
+  visudo -cf "$work/policy-$pool"
+  install -m 0440 "$work/policy-$pool" "$policy"
+done
+visudo -c
+
+printf '%s' 'default-fixture' | su opuser -c 'sudo-secretspec set SMOKE_OPTIONAL --reason default-pool-smoke'
+for pool in blue green; do
+  printf '%s' "$pool-fixture" | su opuser -c "sudo-secretspec --pool $pool set SMOKE_OPTIONAL --reason named-pool-smoke"
+done
+[[ $(su opuser -c 'sudo-secretspec get SMOKE_OPTIONAL --reason default-pool-smoke') == default-fixture ]]
+[[ $(su opuser -c 'sudo-secretspec --pool default get SMOKE_OPTIONAL --reason default-pool-smoke') == default-fixture ]]
+[[ $(su opuser -c 'sudo-secretspec --pool blue get SMOKE_OPTIONAL --reason named-pool-smoke') == blue-fixture ]]
+[[ $(su opuser -c 'sudo-secretspec --pool green get SMOKE_OPTIONAL --reason named-pool-smoke') == green-fixture ]]
+su opuser -c 'sudo-secretspec --pool blue run --scope consumer --reason named-pool-smoke -- /bin/sh -ec '\''test "$SMOKE_OPTIONAL" = blue-fixture'\'''
+ok 'two named pools isolate the same key, and the legacy and explicit default routes agree'
+
+for pool in blue green; do
+  account="ss-smoke-$pool"
+  vault="/var/lib/ss-smoke-$pool"
+  meta "$vault/secrets.db" "600 $account:$account"
+  meta "$vault/broker-audit.sqlite3" "600 $account:$account"
+  forbid_match 'blue-fixture|green-fixture|default-fixture' "$vault/broker-audit.sqlite3"
+  su opuser -c "sudo-secretspec --pool $pool audit-verify" > "$work/audit-$pool"
+done
+[[ -s $work/audit-blue && -s $work/audit-green ]]
+if cmp -s "$work/audit-blue" "$work/audit-green"; then fail 'pools reported identical audit ledgers'; fi
+must_fail 'unknown pool' su opuser -c 'sudo-secretspec --pool absent get SMOKE_OPTIONAL --reason named-pool-smoke' > "$work/unknown-pool.txt" 2>&1
+grep -F 'unknown pool' "$work/unknown-pool.txt"
+must_fail 'mismatched sudoers pool and service account' su opuser -c 'sudo -n -u ss-smoke-blue /usr/libexec/sudo-secretspec __broker audit-verify --pool green'
+must_fail 'broker selected under the wrong effective UID' su -s /bin/sh ss-smoke-blue -c '/usr/libexec/sudo-secretspec __broker audit-verify --pool green'
+must_fail 'service account reading another pool vault' su -s /bin/sh ss-smoke-blue -c 'test -r /var/lib/ss-smoke-green/secrets.db'
+for pool in blue green; do
+  su opuser -c "sudo-secretspec --pool $pool audit-verify" | cmp "$work/audit-$pool" -
+done
+ok 'audit ledgers are independent and value-free, and rejected routes leave them unchanged'
+
+rm /etc/sudoers.d/ss-smoke-blue /etc/sudoers.d/ss-smoke-green
+cp -p "$work/default-config.toml" /etc/sudo-secretspec.toml
 /usr/bin/sudo-secretspec uninstall --purge-vault --remove-service-user --non-interactive
 visudo -c
 ok 'final cleanup complete; Debian installer smoke passed'

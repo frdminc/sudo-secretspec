@@ -49,6 +49,8 @@ fn require_root() -> Result<(), RollbackError> {
 /// turned into an arbitrary root-owned write. The snapshot is never executed.
 pub fn run(snapshot: &Path) -> Result<(), RollbackError> {
     require_root()?;
+    crate::config::require_single_pool_installation()
+        .map_err(|e| RollbackError::Denied(e.to_string()))?;
     let snapshot = fs::canonicalize(snapshot)
         .map_err(|e| RollbackError::Denied(format!("invalid snapshot path: {e}")))?;
     if !in_snapshot_namespace(&snapshot, Path::new(PREFIX)) {
@@ -81,6 +83,9 @@ pub fn run(snapshot: &Path) -> Result<(), RollbackError> {
         .map(|(prior, _, _)| prior.as_path());
     let layout = restore_identity(snapshot_config, Path::new(platform::CONFIG_PATH))?;
 
+    if layout.has_named_pools {
+        return Err(RollbackError::Denied(crate::config::MANAGED_POOLS.into()));
+    }
     for (prior, dest, mode) in pairs.iter().rev() {
         if let Some(parent) = dest.parent() {
             fs::create_dir_all(parent)?;
