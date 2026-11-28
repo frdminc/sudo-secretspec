@@ -253,9 +253,9 @@ fn resolve_installed_pool(
             }
         }
     }
-    let named = selector.is_some_and(|name| name != "default");
+    let shared_registry = !cfg.pools.is_empty();
     let cfg = cfg.select(selector)?;
-    if named && let Some(path) = &cfg.declarations {
+    if shared_registry && let Some(path) = &cfg.declarations {
         protect_shared_path(path)?;
     }
     let uid = service_uid(&cfg.service_user)?;
@@ -276,7 +276,7 @@ fn service_uid(user: &str) -> Result<u32, ConfigError> {
 /// Check the fixed shared files and every parent before allowing the sudo hop
 /// into another pool's UID. Following a writable ancestor would let one service
 /// replace the executable or registry used by all the others.
-fn protect_shared_path(path: &Path) -> Result<(), ConfigError> {
+pub(crate) fn protect_shared_path(path: &Path) -> Result<(), ConfigError> {
     let host = platform::host();
     // On macOS /etc and /var are public spellings of sealed /private paths.
     // Accept only the actual system aliases; a template's own symlink is

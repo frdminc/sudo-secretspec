@@ -72,6 +72,76 @@ sudo-secretspec install \
   --adopt-existing
 ```
 
+## Operator-managed credential pools (0.21.1-sudo.8+)
+
+Omit `--pool` or pass `--pool default` to use the existing service user,
+vault, manifest, audit ledger and sudoers rules. A named pool selects its own
+non-root service UID, runtime manifest, SQLite store and audit chain. For
+example, `sudo-secretspec --pool blue run --scope gateway --reason "start gateway" -- your-command`
+reads the scope from the blue vault. An operator needs a sudoers grant for the
+selected service account. Each grant permits the listed operations across
+that pool. Use distinct operators when access rights differ.
+
+The imperative installer provisions the default pool. To provision a named pool
+on Debian, an administrator prepares the following before granting access.
+
+1. Create a dedicated non-login service account and group with a UID distinct
+   from every existing pool. Create a private vault directly under `/var/lib`,
+   owned by that account with mode `0700`. Install its reviewed, value-free
+   runtime `secretspec.toml` as that account with mode `0600`. Use mediated
+   `set` to populate its store. Keep extended ACLs off the vault and its files.
+2. Install reviewed root-owned copies of the shared broker (mode `0755`),
+   routing file (mode `0444`), and every configured declaration template
+   (mode `0444`), including the default pool's template. Their ancestors must
+   be root-owned, free of extended ACLs and protected against group and world
+   writes. For legacy service-owned installations, replace the files from
+   trusted bytes in protected directories. Changing ownership in place leaves
+   previously opened writable descriptors valid.
+3. Preserve the existing top-level fields in `/etc/sudo-secretspec.toml` and
+   add one table per pool. The paths below are for Debian.
+
+   ```toml
+   [pools.blue]
+   service_user = "ss-blue"
+   service_group = "ss-blue"
+   vault = "/var/lib/ss-blue"
+   vault_realpath = "/var/lib/ss-blue"
+   profile = "default"
+   declarations = "/usr/share/sudo-secretspec/blue.toml"
+   ```
+
+   `profile` defaults to `default`. Omitting `declarations` leaves the pool
+   without a tracked template. Its runtime manifest is still required.
+4. Generate the per-pool sudoers fragment using
+   `sudo-secretspec --pool blue print-sudoers --operator alice --service-user ss-blue`.
+   Check the fragment with `visudo -cf`, install it as root with mode `0440`
+   under `/etc/sudoers.d`, then check the combined policy with `visudo -c`.
+   Preserve the default policy and its per-verb authentication rules.
+5. The installer pins the entire routing file in
+   `/usr/share/sudo-secretspec/MANIFEST.sha256`. Build a reviewed copy of the
+   pin file, retain every other artifact pin, and replace its single config
+   row with the SHA-256 of the approved routing bytes and the absolute config
+   path (two spaces between digest and path). Install the resulting file
+   atomically as root, mode `0444`. Keep this baseline under administrator
+   control and check against it on every change. `sudo-secretspec doctor`
+   reports a stale or missing registry pin. It checks the shared installation
+   and default vault. Run `sudo-secretspec --pool blue audit-verify` separately
+   for each named ledger, retaining its tip independently if required.
+
+On macOS, use a dedicated underscore-prefixed service account, `/var/db/NAME`
+for the vault and `/private/var/db/NAME` for its real path. The registry is
+`/usr/local/etc/sudo-secretspec.toml`, installed assets are under
+`/usr/local/share/sudo-secretspec`, and sudoers fragments are under
+`/private/etc/sudoers.d`. The same privilege and hash checks apply. Named-pool
+provisioning is manual. Homebrew and the backup service do not provision or
+back up additional vaults. The NixOS module provisions the default pool only.
+
+For an imperative upgrade, rollback or uninstall, revoke the named sudoers
+fragments first, remove their registry entries, and restore the reviewed
+single-pool configuration, template and baseline with their original ownership.
+The lifecycle commands refuse a registry containing named pools. Manage the
+named vaults, backups and service accounts separately.
+
 ## What gets installed
 
 | Path | Role |
