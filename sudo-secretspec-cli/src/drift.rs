@@ -51,6 +51,7 @@ pub struct Layout {
     pub sudoers: PathBuf,
     pub source_manifest: PathBuf,
     pub adopted_vault: bool,
+    pub has_named_pools: bool,
     /// Version stamped into the config by the installer that wrote it, or
     /// `None` for a boundary installed before the stamp existed.
     pub installed_version: Option<String>,
@@ -98,6 +99,7 @@ impl Layout {
             source_manifest: share.join("MANIFEST.sha256"),
             config: config_path,
             adopted_vault: cfg.adopted_vault,
+            has_named_pools: !cfg.pools.is_empty(),
             installed_version: cfg.version,
         }
     }
@@ -448,7 +450,7 @@ fn has_posix_acl(_path: &Path) -> bool {
 }
 
 /// Does `path` carry an extended ACL, by the means `host` has?
-fn has_extended_acl(host: Host, path: &Path) -> bool {
+pub(crate) fn has_extended_acl(host: Host, path: &Path) -> bool {
     match host {
         Host::MacOs => has_macos_acl(path),
         Host::NixOs | Host::Linux => has_posix_acl(path),
@@ -1129,26 +1131,26 @@ pub fn inspect(layout: &Layout, opts: &InspectOptions) -> Report {
 pub fn inspect_for_host(host: Host, layout: &Layout, opts: &InspectOptions) -> Report {
     let mut findings = Vec::new();
 
-    // Config file itself.
-    check_protected_file(
-        &layout.config,
-        &layout.service_user,
-        &layout.service_group,
-        0o444,
-        host,
-        &mut findings,
-    );
-    check_ancestor_chain(&layout.config, host, &mut findings);
-
-    // Installed binaries / shared assets.
-    let root_artifacts = vec![(&layout.client, 0o755), (&layout.sudoers, 0o440)];
+    // Older single-pool installations entrusted the shared config and binary
+    // to their sole service account. Once another pool is configured, both
+    // must be root-owned. New installations already use root ownership.
+    let mut root_artifacts = vec![(&layout.client, 0o755), (&layout.sudoers, 0o440)];
     let mut service_artifacts = vec![
-        (&layout.broker, 0o755),
-        (&layout.engine, 0o755),
         (&layout.retired, 0o444),
         (&layout.guidance, 0o444),
         (&layout.source_manifest, 0o444),
     ];
+    for (path, mode) in [
+        (&layout.config, 0o444),
+        (&layout.broker, 0o755),
+        (&layout.engine, 0o755),
+    ] {
+        if layout.has_named_pools || fs::symlink_metadata(path).is_ok_and(|meta| meta.uid() == 0) {
+            root_artifacts.push((path, mode));
+        } else {
+            service_artifacts.push((path, mode));
+        }
+    }
     if let Some(decl) = &layout.declarations {
         service_artifacts.push((decl, 0o444));
     }
@@ -1587,6 +1589,7 @@ service_group = "{group}"
             sudoers: tmp.path().join("sudoers"),
             source_manifest: tmp.path().join("MANIFEST.sha256"),
             adopted_vault: false,
+            has_named_pools: false,
             installed_version: None,
         };
         let report = inspect(&layout, &InspectOptions::default());
@@ -1620,6 +1623,7 @@ service_group = "{group}"
             sudoers: tmp.join("sudoers"),
             source_manifest: tmp.join("MANIFEST.sha256"),
             adopted_vault: false,
+            has_named_pools: false,
             installed_version: None,
         }
     }
@@ -2193,6 +2197,7 @@ service_group = "{group}"
             sudoers: root.join("sudoers"),
             source_manifest: root.join("MANIFEST.sha256"),
             adopted_vault: false,
+            has_named_pools: false,
             installed_version: None,
         }
     }

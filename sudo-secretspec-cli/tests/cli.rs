@@ -44,6 +44,41 @@ fn scope_is_only_accepted_for_run_and_its_broker_export() {
 }
 
 #[test]
+fn pool_selection_applies_only_to_mediated_commands_and_scoped_policy_output() {
+    for args in [
+        vec![
+            "--pool",
+            "blue",
+            "print-sudoers",
+            "--operator",
+            "opuser",
+            "--service-user",
+            "_blue",
+        ],
+        vec![
+            "print-sudoers",
+            "--operator",
+            "opuser",
+            "--service-user",
+            "_blue",
+            "--pool",
+            "blue",
+        ],
+    ] {
+        let output = binary().args(args).output().unwrap();
+        assert!(output.status.success());
+        let policy = String::from_utf8(output.stdout).unwrap();
+        assert!(policy.lines().all(|line| line.contains(" --pool blue")));
+        assert!(policy.ends_with("__broker audit-verify --pool blue\n"));
+    }
+    for cmd in ["doctor", "install", "uninstall"] {
+        let output = binary().args(["--pool", "blue", cmd]).output().unwrap();
+        assert_eq!(output.status.code(), Some(2));
+        assert!(String::from_utf8_lossy(&output.stderr).contains("does not take --pool"));
+    }
+}
+
+#[test]
 fn public_cli_rejects_control_plane_overrides() {
     for option in ["--file", "--provider", "--profile", "--direct"] {
         let output = binary()

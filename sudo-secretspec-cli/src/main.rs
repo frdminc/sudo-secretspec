@@ -18,6 +18,9 @@ use sudo_secretspec_cli::platform::{self, BROKER_PATH, CONFIG_PATH, SUDO};
     about = "Privilege-separated SecretSpec companion"
 )]
 struct Cli {
+    /// Select a configured credential pool (0.21.1-sudo.8+).
+    #[arg(long, global = true)]
+    pool: Option<String>,
     #[command(subcommand)]
     cmd: Cmd,
 }
@@ -336,6 +339,20 @@ fn main() {
         std::process::exit(2);
     }
 
+    let selector = cli.pool.as_deref();
+    if selector.is_some()
+        && matches!(
+            cli.cmd,
+            Cmd::Backup { .. }
+                | Cmd::Doctor { .. }
+                | Cmd::Install { .. }
+                | Cmd::Rollback { .. }
+                | Cmd::Uninstall { .. }
+        )
+    {
+        eprintln!("sudo-secretspec: this command does not take --pool");
+        std::process::exit(2);
+    }
     match cli.cmd {
         Cmd::Backup { command } => backup_command(command),
         Cmd::Add {
@@ -344,29 +361,31 @@ fn main() {
             optional,
             required,
             reason,
-        } => lifecycle_add(&name, &description, optional, required, &reason),
-        Cmd::Set { name, reason } => lifecycle("set", &name, &reason),
-        Cmd::Delete { name, reason } => lifecycle("delete", &name, &reason),
-        Cmd::Undeclare { name, reason } => lifecycle("undeclare", &name, &reason),
-        Cmd::Get { name, reason } => lifecycle("get", &name, &reason),
-        Cmd::Check { reason } => lifecycle("check", "", &reason),
-        Cmd::Export { reason } => lifecycle("export", "", &reason),
-        Cmd::TemplateCheck { reason } => lifecycle("template-check", "", &reason),
-        Cmd::Schema { reason } => lifecycle("schema", "", &reason),
-        Cmd::ExportDeclarations { reason } => lifecycle("export-declarations", "", &reason),
+        } => lifecycle_add(selector, &name, &description, optional, required, &reason),
+        Cmd::Set { name, reason } => lifecycle(selector, "set", &name, &reason),
+        Cmd::Delete { name, reason } => lifecycle(selector, "delete", &name, &reason),
+        Cmd::Undeclare { name, reason } => lifecycle(selector, "undeclare", &name, &reason),
+        Cmd::Get { name, reason } => lifecycle(selector, "get", &name, &reason),
+        Cmd::Check { reason } => lifecycle(selector, "check", "", &reason),
+        Cmd::Export { reason } => lifecycle(selector, "export", "", &reason),
+        Cmd::TemplateCheck { reason } => lifecycle(selector, "template-check", "", &reason),
+        Cmd::Schema { reason } => lifecycle(selector, "schema", "", &reason),
+        Cmd::ExportDeclarations { reason } => {
+            lifecycle(selector, "export-declarations", "", &reason)
+        }
         Cmd::Restore {
             name,
             to,
             force,
             all,
             reason,
-        } => lifecycle_restore(name, &to, force, all, &reason),
-        Cmd::Destroy { name, reason } => lifecycle_destroy(&name, &reason),
+        } => lifecycle_restore(selector, name, &to, force, all, &reason),
+        Cmd::Destroy { name, reason } => lifecycle_destroy(selector, &name, &reason),
         Cmd::Run {
             reason,
             scope,
             command,
-        } => run_target(&reason, scope.as_deref(), &command),
+        } => run_target(selector, &reason, scope.as_deref(), &command),
         Cmd::Install {
             declarations,
             dry_run,
@@ -417,7 +436,7 @@ fn main() {
                 .zip(available_version)
                 .map(|(path, version)| sudo_secretspec_cli::AvailableBuild { path, version }),
         ),
-        Cmd::AuditVerify => audit_verify(),
+        Cmd::AuditVerify => audit_verify(selector),
         Cmd::Rollback { snapshot } => {
             require_imperative_installer("rollback");
             if unsafe { libc::geteuid() } != 0 {
@@ -440,7 +459,11 @@ fn main() {
                 std::process::exit(2);
             }
         }
-        Cmd::Broker { args } => {
+        Cmd::Broker { mut args } => {
+            if let Some(pool) = selector {
+                args.push("--pool".into());
+                args.push(pool.into());
+            }
             if let Err(code) = sudo_secretspec_cli::broker::dispatch(&args) {
                 std::process::exit(code);
             }
@@ -449,8 +472,16 @@ fn main() {
             operator,
             service_user,
         } => {
-            match sudo_secretspec_cli::install::sudoers_text_for_platform(&operator, &service_user)
-            {
+            let policy = match selector {
+                Some(pool) => {
+                    sudo_secretspec_cli::install::named_pool_grants(&operator, &service_user, pool)
+                }
+                None => sudo_secretspec_cli::install::sudoers_text_for_platform(
+                    &operator,
+                    &service_user,
+                ),
+            };
+            match policy {
                 Ok(text) => print!("{text}"),
                 Err(message) => {
                     eprintln!("sudo-secretspec: {message}");
@@ -1016,15 +1047,23 @@ fn exit_from_broker(code: i32, broker_stderr: &str) -> ! {
     std::process::exit(code);
 }
 
-fn get_service_user() -> String {
-    let config_path = std::path::PathBuf::from(CONFIG_PATH);
-    if let Ok(layout) = sudo_secretspec_cli::load_config(&config_path) {
-        layout.service_user
-    } else {
-        // Fallback to the default if config is missing or unparseable.
-        // It shouldn't get here because we only call this when installed.
-        platform::DEFAULT_USER.to_string()
+/// Build the same privilege transition for every mediated verb. An implicit
+/// default retains the pre-pool argv, including the exact audit-verify grant.
+fn pool_command(selector: Option<&str>, verb: &str, noninteractive: bool) -> Command {
+    let (config, _) = sudo_secretspec_cli::config::installed_pool(selector).unwrap_or_else(|e| {
+        eprintln!("sudo-secretspec: {e}");
+        std::process::exit(2);
+    });
+    let mut cmd = Command::new(SUDO);
+    cmd.arg("-u").arg(config.service_user);
+    if noninteractive {
+        cmd.arg("-n");
     }
+    cmd.arg(BROKER_PATH).arg("__broker").arg(verb);
+    if let Some(pool) = selector.filter(|&name| name != "default") {
+        cmd.arg("--pool").arg(pool);
+    }
+    cmd
 }
 
 /// `add` is `lifecycle` plus the declaration's description.
@@ -1032,18 +1071,20 @@ fn get_service_user() -> String {
 /// Kept separate rather than widening `lifecycle` with an `Option`: `add` is
 /// the only operation that carries one, and threading a `None` through every
 /// other call site is how `add` came to be a silent alias for `set`.
-fn lifecycle_add(name: &str, description: &str, optional: bool, required: bool, reason: &str) {
+fn lifecycle_add(
+    selector: Option<&str>,
+    name: &str,
+    description: &str,
+    optional: bool,
+    required: bool,
+    reason: &str,
+) {
     if description.trim().is_empty() {
         eprintln!("sudo-secretspec: --description cannot be empty");
         std::process::exit(2);
     }
-    let mut command = Command::new(SUDO);
-    command.arg("-u").arg(get_service_user());
+    let mut command = pool_command(selector, "source-add", true);
     command
-        .arg("-n")
-        .arg(privileged_broker())
-        .arg("__broker")
-        .arg("source-add")
         .arg("--client")
         .arg(detect_client())
         .arg("--reason-sha256")
@@ -1067,15 +1108,8 @@ fn lifecycle_add(name: &str, description: &str, optional: bool, required: bool, 
     }
 }
 
-fn audit_verify() {
-    let mut command = Command::new(SUDO);
-    command
-        .arg("-u")
-        .arg(get_service_user())
-        .arg("-n")
-        .arg(privileged_broker())
-        .arg("__broker")
-        .arg("audit-verify");
+fn audit_verify(selector: Option<&str>) {
+    let mut command = pool_command(selector, "audit-verify", true);
     let (status, broker_stderr) = run_broker(&mut command).unwrap_or_else(|e| {
         eprintln!("cannot invoke broker: {e}");
         std::process::exit(2);
@@ -1085,15 +1119,9 @@ fn audit_verify() {
     }
 }
 
-fn lifecycle(op: &str, name: &str, reason: &str) {
-    let mut cmd = Command::new(SUDO);
-    cmd.arg("-u")
-        .arg(get_service_user())
-        .arg("-n")
-        .arg(privileged_broker())
-        .arg("__broker")
-        .arg(format!("source-{op}"))
-        .arg("--client")
+fn lifecycle(selector: Option<&str>, op: &str, name: &str, reason: &str) {
+    let mut cmd = pool_command(selector, &format!("source-{op}"), true);
+    cmd.arg("--client")
         .arg(detect_client())
         .arg("--reason-sha256")
         .arg(reason_digest_or_exit(reason));
@@ -1129,19 +1157,15 @@ fn restore_verb(force: bool, all: bool) -> &'static str {
     }
 }
 
-fn lifecycle_restore(name: Option<String>, to: &str, force: bool, all: bool, reason: &str) {
-    let mut cmd = Command::new(SUDO);
-    cmd.arg("-u").arg(get_service_user());
-
-    // Non-forced specific restore is allowed for agents, others require operator sudo
-    if !force && !all {
-        cmd.arg("-n");
-    }
-
-    cmd.arg(privileged_broker())
-        .arg("__broker")
-        .arg(restore_verb(force, all));
-
+fn lifecycle_restore(
+    selector: Option<&str>,
+    name: Option<String>,
+    to: &str,
+    force: bool,
+    all: bool,
+    reason: &str,
+) {
+    let mut cmd = pool_command(selector, restore_verb(force, all), !force && !all);
     cmd.arg("--client")
         .arg(detect_client())
         .arg("--reason-sha256")
@@ -1168,14 +1192,9 @@ fn lifecycle_restore(name: Option<String>, to: &str, force: bool, all: bool, rea
     }
 }
 
-fn lifecycle_destroy(name: &str, reason: &str) {
-    let mut cmd = Command::new(SUDO);
-    // Destroy is operator-only, don't use -n
-    cmd.arg("-u").arg(get_service_user());
-    cmd.arg(privileged_broker())
-        .arg("__broker")
-        .arg("source-destroy")
-        .arg("--client")
+fn lifecycle_destroy(selector: Option<&str>, name: &str, reason: &str) {
+    let mut cmd = pool_command(selector, "source-destroy", false);
+    cmd.arg("--client")
         .arg(detect_client())
         .arg("--reason-sha256")
         .arg(reason_digest_or_exit(reason))
@@ -1207,7 +1226,7 @@ fn detect_client() -> &'static str {
     "unknown"
 }
 
-fn run_target(reason: &str, scope: Option<&str>, command: &[OsString]) {
+fn run_target(selector: Option<&str>, reason: &str, scope: Option<&str>, command: &[OsString]) {
     // `command` is already exactly the target argv: clap consumed the `--`
     // delimiter via `last = true`. Any further `--` belongs to the target
     // (`cargo test -- --nocapture`) and must be passed through untouched.
@@ -1217,14 +1236,8 @@ fn run_target(reason: &str, scope: Option<&str>, command: &[OsString]) {
         std::process::exit(2);
     }
 
-    let mut broker = Command::new(SUDO);
+    let mut broker = pool_command(selector, "source-export", true);
     broker
-        .arg("-u")
-        .arg(get_service_user())
-        .arg("-n")
-        .arg(privileged_broker())
-        .arg("__broker")
-        .arg("source-export")
         .arg("--client")
         .arg(detect_client())
         .arg("--reason-sha256")
@@ -1486,7 +1499,9 @@ fn doctor(
     // The unprivileged path reads the operator's own file as themselves and
     // needs no such check.
     if !unprivileged {
-        let service_uid = sudo_secretspec_cli::uid_for_user(&get_service_user());
+        let service_uid = sudo_secretspec_cli::config::installed_pool(None)
+            .ok()
+            .map(|(_, uid)| uid);
         if let Err(reason) = assert_privileged_config(&config, service_uid) {
             if json {
                 println!(
