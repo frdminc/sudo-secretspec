@@ -19,7 +19,7 @@ declaration and provider engine; the fork adds the companion and its packaging.
 |---|---|
 | Upstream | [`cachix/secretspec`](https://github.com/cachix/secretspec) |
 | Based on | `v0.21.1` plus 49 upstream commits, up to [`d3a1d081`](https://github.com/cachix/secretspec/commit/d3a1d081e233e6f75c0238bac87e3a331f251bb3) (2026-10-31) |
-| Release stamp | `0.21.1-sudo.N` (current: `0.21.1-sudo.3`) |
+| Release stamp | `0.21.1-sudo.N` (current: [`0.21.1-sudo.7`](https://github.com/frdminc/sudo-secretspec/releases/tag/v0.21.1-sudo.7)) |
 | Upstream README at that version | [`cachix/secretspec@d3a1d081` `README.md`](https://github.com/cachix/secretspec/blob/d3a1d081e233e6f75c0238bac87e3a331f251bb3/README.md) |
 | Upstream README, current | [`cachix/secretspec@main` `README.md`](https://github.com/cachix/secretspec/blob/main/README.md) |
 
@@ -36,8 +36,8 @@ Git history, an append-only SSH mirror, hourly and filesystem-change capture,
 and isolated restore commands. `sudo-secretspec doctor` reports missing,
 unhealthy, or stale backup protection as advisory warnings. Installing the
 package never enables backups or creates recovery keys. See
-[backup setup, health, and recovery](sudo-secretspec/BACKUPS.md) for this
-unreleased feature and `sudo-secretspec backup --help` (0.21.1-sudo.6+).
+[backup setup, health, and recovery](sudo-secretspec/BACKUPS.md) and
+`sudo-secretspec backup --help` (0.21.1-sudo.6+).
 
 ## Install
 

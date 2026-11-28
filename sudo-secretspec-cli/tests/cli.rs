@@ -27,6 +27,23 @@ fn version_identifies_downstream_distribution() {
 }
 
 #[test]
+fn scope_is_only_accepted_for_run_and_its_broker_export() {
+    let output = binary()
+        .args(["get", "ALPHA", "--scope", "beta", "--reason", "test"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("unexpected argument"));
+
+    let output = binary()
+        .args(["__broker", "source-get", "--scope", "beta"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("--scope is only supported"));
+}
+
+#[test]
 fn public_cli_rejects_control_plane_overrides() {
     for option in ["--file", "--provider", "--profile", "--direct"] {
         let output = binary()

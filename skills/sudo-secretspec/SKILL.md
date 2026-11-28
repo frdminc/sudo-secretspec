@@ -73,7 +73,7 @@ The companion is not a wrapper around the whole engine. It exposes exactly:
 | `get NAME --reason R` | Print one value **to stdout**. |
 | `check --reason R` | Validate that required credentials are present. |
 | `export --reason R` | Print **all** name→value pairs as JSON to stdout. |
-| `run --reason R -- cmd args...` | Run a child with the declared environment. |
+| `run --reason R -- cmd args...` | Run a child with the declared environment. Use `--scope NAME` to select an existing protected manifest scope (0.21.1-sudo.8+). |
 | `template-check --reason R` | Compare runtime manifest against the tracked declaration template. |
 | `schema --reason R` | Emit a JSON Schema of the runtime manifest's typed shape. |
 | `export-declarations --reason R` | Stream the runtime manifest's exact bytes (names, requiredness, descriptions, ordering) — never values — so the tracked declaration template can be reconciled byte-for-byte. `0.21.1-sudo.7+`. |

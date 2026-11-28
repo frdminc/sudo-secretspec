@@ -10,6 +10,7 @@
 //! they are restored atomically. A crash during mutation leaves the backups
 //! visible to `doctor` but the original state recoverable.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
@@ -55,6 +56,10 @@ pub(crate) struct Broker {
     #[arg(long)]
     pub(crate) name: Option<String>,
 
+    /// Named scope in the installed manifest, for run's source-export only.
+    #[arg(long, value_parser = parse_scope)]
+    pub(crate) scope: Option<String>,
+
     #[arg(long)]
     pub(crate) command_basename: Option<String>,
 
@@ -93,6 +98,18 @@ pub(crate) struct Broker {
 // Dispatch
 // ---------------------------------------------------------------------------
 
+/// Parse a manifest scope at both ends of the client/broker boundary. In
+/// particular, the engine treats a blank selector as a whole-profile export.
+pub fn parse_scope(scope: &str) -> Result<String, &'static str> {
+    if crate::config::valid_manifest_selector(scope) {
+        Ok(scope.to_owned())
+    } else {
+        Err(
+            "scope must start with a letter and contain up to 64 ASCII letters, digits, underscores or hyphens",
+        )
+    }
+}
+
 /// Parse broker args from raw trailing arguments and route to the operation.
 pub fn dispatch(raw: &[OsString]) -> Result<(), i32> {
     let broker = match Broker::try_parse_from(
@@ -104,6 +121,10 @@ pub fn dispatch(raw: &[OsString]) -> Result<(), i32> {
             return Err(2);
         }
     };
+    if broker.scope.is_some() && broker.operation != "source-export" {
+        eprintln!("broker: --scope is only supported for source-export");
+        return Err(2);
+    }
     run(&broker)
 }
 
@@ -949,13 +970,32 @@ fn execute(broker: &Broker, cfg: &Config, reason_hash: &str) -> (u8, Vec<String>
     // live value *before* it touches history, making an inert chain a silent
     // path to irrecoverable loss rather than a missing feature.
     let provider = format!("sqlite://{}?history=true", db.display());
-    let secrets = match secretspec::Secrets::load_from(&manifest) {
+    // Read one protected manifest snapshot for both the resolver and the
+    // names the unprivileged client must remove from its inherited environment.
+    let spec = match secretspec::Spec::try_from(manifest.as_path()) {
+        Ok(spec) => spec,
+        Err(e) => {
+            eprintln!("broker: cannot load secrets: {e}");
+            return (2, vec![]);
+        }
+    };
+    let declared = broker.scope.as_ref().map(|_| {
+        spec.profiles()
+            .flat_map(|profile| spec.secrets(profile).into_iter().flatten())
+            .map(str::to_owned)
+            .collect::<BTreeSet<_>>()
+    });
+    let secrets = match secretspec::Secrets::from_spec(spec) {
         Ok(mut s) => {
             s.set_provider(provider);
             // Pin the profile from the protected config. Without this the
             // engine's `resolve_profile_name` falls through to its user-global
             // config — which, inside a root process, is the caller's file.
             s.set_profile(cfg.profile.clone());
+            s.set_ignore_ambient_scope(true);
+            if let Some(scope) = &broker.scope {
+                s.set_scope(scope);
+            }
             // The digest, because that is all this side has. The engine's own
             // JSONL audit therefore records the same value as the SQLite
             // ledger, so the two join on it — which prose never allowed.
@@ -1511,6 +1551,15 @@ fn execute(broker: &Broker, cfg: &Config, reason_hash: &str) -> (u8, Vec<String>
         },
         "source-export" => {
             use std::io;
+            if let Some(declared) = declared {
+                return match export_scoped_run(&secrets, declared, &mut std::io::stdout().lock()) {
+                    Ok(names) => (0, names),
+                    Err(e) => {
+                        eprintln!("broker: {e}");
+                        (1, vec![])
+                    }
+                };
+            }
             match secrets.export(secretspec::ExportFormat::Json, &mut io::stdout().lock()) {
                 Ok(()) => (0, vec![]),
                 Err(e) => {
@@ -1596,6 +1645,25 @@ fn execute(broker: &Broker, cfg: &Config, reason_hash: &str) -> (u8, Vec<String>
         },
         _ => (2, vec![]),
     }
+}
+
+/// The export engine resolves and audits only the selected scope. A null entry
+/// tells the client to remove a managed name it might otherwise inherit. This
+/// also covers absent optional values and names declared in another profile.
+fn export_scoped_run(
+    secrets: &secretspec::Secrets,
+    declared: BTreeSet<String>,
+    out: &mut dyn std::io::Write,
+) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+    let mut json = Vec::new();
+    secrets.export(secretspec::ExportFormat::Json, &mut json)?;
+    let mut env: BTreeMap<String, Option<String>> = serde_json::from_slice(&json)?;
+    let names = env.keys().cloned().collect();
+    for name in declared {
+        env.entry(name).or_insert(None);
+    }
+    serde_json::to_writer(out, &env)?;
+    Ok(names)
 }
 
 /// JSON Schema of a manifest for one profile.
@@ -2230,6 +2298,12 @@ revision = "1.0"
 [profiles.default]
 ALPHA = { description = "first", required = true }
 BETA = { description = "second", required = false }
+
+[scopes.alpha]
+secrets = ["ALPHA"]
+
+[scopes.beta]
+secrets = ["BETA"]
 "#;
 
     /// A temp vault with the fixture manifest in place, plus the `Config` that
@@ -2284,6 +2358,7 @@ BETA = { description = "second", required = false }
             reason_sha256: String::new(),
             name: None,
             command_basename: None,
+            scope: None,
             description: None,
             optional: false,
             required: false,
@@ -2298,6 +2373,63 @@ BETA = { description = "second", required = false }
             Ok(secretspec::NamedResolution::Resolved(secret)) => secret.value,
             _ => None,
         }
+    }
+
+    #[test]
+    fn scoped_export_checks_only_its_declared_required_values() {
+        let _guard = EXECUTE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (_vault, cfg) = execute_fixture();
+        fixture_secrets(&cfg).set_text("BETA", "fixture").unwrap();
+
+        let mut export = broker_op("source-export");
+        export.scope = Some("beta".into());
+        assert_eq!(
+            execute(&export, &cfg, &fixture_reason()),
+            (0, vec!["BETA".into()])
+        );
+
+        export.scope = Some("alpha".into());
+        assert_ne!(execute(&export, &cfg, &fixture_reason()).0, 0);
+        export.scope = Some("unknown".into());
+        assert_ne!(execute(&export, &cfg, &fixture_reason()).0, 0);
+        export.scope = None;
+        assert_ne!(execute(&export, &cfg, &fixture_reason()).0, 0);
+    }
+
+    #[test]
+    fn invalid_scope_selectors_cannot_turn_into_an_unscoped_export() {
+        for scope in ["", " ", " alpha ", "../alpha", "--profile"] {
+            assert!(Broker::try_parse_from(["broker", "source-export", "--scope", scope]).is_err());
+        }
+    }
+
+    #[test]
+    fn named_operations_and_history_work_with_a_missing_unrelated_requirement() {
+        let _guard = EXECUTE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (_vault, cfg) = execute_fixture();
+        let secrets = fixture_secrets(&cfg);
+        secrets.set_text("BETA", "fixture").unwrap();
+        let named = |op| {
+            let mut broker = broker_op(op);
+            broker.name = Some("BETA".into());
+            broker
+        };
+        assert_eq!(execute(&named("source-get"), &cfg, &fixture_reason()).0, 0);
+        assert_eq!(
+            execute(&named("source-delete"), &cfg, &fixture_reason()).0,
+            0
+        );
+        assert_ne!(execute(&named("source-get"), &cfg, &fixture_reason()).0, 0);
+
+        let mut restore = named("source-restore");
+        restore.to = Some("1".into());
+        assert_eq!(execute(&restore, &cfg, &fixture_reason()).0, 0);
+        assert_eq!(live_value(&cfg, "BETA").as_deref(), Some("fixture"));
+        assert_eq!(
+            execute(&named("source-destroy"), &cfg, &fixture_reason()).0,
+            0
+        );
+        assert_ne!(execute(&restore, &cfg, &fixture_reason()).0, 0);
     }
 
     #[test]

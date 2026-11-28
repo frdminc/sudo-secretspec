@@ -34,6 +34,16 @@ sudo-secretspec run --reason "start gateway" -- your-command
 sudo-secretspec doctor
 ```
 
+On 0.21.1-sudo.8+, use `run --scope NAME` to give a consumer a subset of
+the selected profile. The scope must be declared in the protected manifest.
+For example, `[scopes.gateway]` with `secrets = ["GATEWAY_TOKEN"]` makes
+`sudo-secretspec run --scope gateway --reason "start gateway" -- your-command`
+resolve the gateway token and remove other manifest-declared names from the
+child's inherited environment. A missing required member or unknown scope
+prevents the child from starting. Omitting `--scope` keeps whole-profile
+resolution. Named value and history operations work while unrelated required
+keys are missing.
+
 `install` auto-detects common declaration paths and existing vaults, and
 prompts on a TTY when needed. Since `0.19.1-sudo.17` it adopts the vault the
 installed config names without `--adopt-existing`, announcing it on

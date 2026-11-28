@@ -52,6 +52,11 @@ name = "debian-installer-smoke"
 revision = "1.0"
 [profiles.default]
 SMOKE_OPTIONAL = { description = "No real secret used by installer smoke", required = false }
+SMOKE_REQUIRED = { description = "Required only in the scope that requests it", required = true }
+[scopes.consumer]
+secrets = ["SMOKE_OPTIONAL"]
+[scopes.required]
+secrets = ["SMOKE_REQUIRED"]
 TOML
 chmod 644 "$work/secretspec.toml"
 bootstrap="$media/libexec/sudo-secretspec"
@@ -109,11 +114,23 @@ su opuser -c 'sudo-secretspec add SMOKE_BROKER --optional --description "Disposa
 printf '%s' 'smoke-value' | su opuser -c 'sudo-secretspec set SMOKE_BROKER --reason debian-smoke'
 su opuser -c 'sudo-secretspec get SMOKE_BROKER --reason debian-smoke' > "$work/value.txt"
 [[ $(cat "$work/value.txt") == smoke-value ]]
+printf '%s' 'required-fixture' | su opuser -c 'sudo-secretspec set SMOKE_REQUIRED --reason debian-smoke'
 su opuser -c 'sudo-secretspec check --reason debian-smoke'
 su opuser -c 'sudo-secretspec run --reason debian-smoke -- /bin/sh -c '\''test "$SMOKE_BROKER" = smoke-value'\'''
 meta /var/lib/sudo-secretspec/secrets.db '600 sudo-secretspec:sudo-secretspec'
 must_fail 'operator reading private SQLite vault' su opuser -c 'cat /var/lib/sudo-secretspec/secrets.db'
 ok 'add, stdin set, get, check and run work through the installed public client'
+
+su opuser -c 'sudo-secretspec delete SMOKE_REQUIRED --reason debian-smoke'
+must_fail 'get of requested missing key' su opuser -c 'sudo-secretspec get SMOKE_REQUIRED --reason debian-smoke'
+printf '%s' 'scoped-fixture' | su opuser -c 'sudo-secretspec set SMOKE_OPTIONAL --reason debian-smoke'
+su opuser -c 'sudo-secretspec get SMOKE_OPTIONAL --reason debian-smoke' > "$work/value.txt"
+[[ $(cat "$work/value.txt") == scoped-fixture ]]
+su opuser -c 'SMOKE_BROKER=inherited SMOKE_REQUIRED=inherited SMOKE_CONTEXT=kept sudo-secretspec run --scope consumer --reason debian-smoke -- /bin/sh -ec '\''test "$SMOKE_OPTIONAL" = scoped-fixture; test -z "${SMOKE_BROKER+x}"; test -z "${SMOKE_REQUIRED+x}"; test "$SMOKE_CONTEXT" = kept'\'''
+must_fail 'run with a missing required scope member' su opuser -c 'sudo-secretspec run --scope required --reason debian-smoke -- /bin/true'
+must_fail 'run with an unknown scope' su opuser -c 'sudo-secretspec run --scope unavailable --reason debian-smoke -- /bin/true'
+su opuser -c 'sudo-secretspec delete SMOKE_OPTIONAL --reason debian-smoke'
+ok 'scoped run exports only its declared keys, and named operations work with an unrelated required key missing'
 # Runtime additions deliberately cause declaration drift; remove the fixture.
 su opuser -c 'sudo-secretspec delete SMOKE_BROKER --reason debian-smoke'
 su opuser -c 'sudo-secretspec undeclare SMOKE_BROKER --reason debian-smoke'

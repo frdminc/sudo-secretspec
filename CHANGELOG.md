@@ -15,6 +15,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `sudo-secretspec run --scope NAME` (0.21.1-sudo.8+) selects a scope from
+  the protected manifest. The child receives only resolved scope members, and
+  named value and history operations remain usable while an unrelated required
+  secret is missing.
+
 - `sudo-secretspec backup` (0.21.1-sudo.6+, macOS) adds opt-in encrypted
   whole-vault Git history, an SSH mirror, health reporting, authenticated
   capture, and isolated recovery. `doctor` warns when backup protection is

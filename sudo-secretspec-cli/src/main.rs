@@ -120,6 +120,9 @@ enum Cmd {
         reason: String,
     },
     Run {
+        /// Resolve only this scope from the protected manifest (0.21.1-sudo.8+).
+        #[arg(long, value_parser = sudo_secretspec_cli::broker::parse_scope)]
+        scope: Option<String>,
         #[arg(long)]
         reason: String,
         #[arg(last = true, required = true)]
@@ -359,7 +362,11 @@ fn main() {
             reason,
         } => lifecycle_restore(name, &to, force, all, &reason),
         Cmd::Destroy { name, reason } => lifecycle_destroy(&name, &reason),
-        Cmd::Run { reason, command } => run_target(&reason, &command),
+        Cmd::Run {
+            reason,
+            scope,
+            command,
+        } => run_target(&reason, scope.as_deref(), &command),
         Cmd::Install {
             declarations,
             dry_run,
@@ -1200,7 +1207,7 @@ fn detect_client() -> &'static str {
     "unknown"
 }
 
-fn run_target(reason: &str, command: &[OsString]) {
+fn run_target(reason: &str, scope: Option<&str>, command: &[OsString]) {
     // `command` is already exactly the target argv: clap consumed the `--`
     // delimiter via `last = true`. Any further `--` belongs to the target
     // (`cargo test -- --nocapture`) and must be passed through untouched.
@@ -1210,7 +1217,8 @@ fn run_target(reason: &str, command: &[OsString]) {
         std::process::exit(2);
     }
 
-    let output = Command::new(SUDO)
+    let mut broker = Command::new(SUDO);
+    broker
         .arg("-u")
         .arg(get_service_user())
         .arg("-n")
@@ -1222,12 +1230,14 @@ fn run_target(reason: &str, command: &[OsString]) {
         .arg("--reason-sha256")
         .arg(reason_digest_or_exit(reason))
         .arg("--command-basename")
-        .arg(sudo_secretspec_cli::audit::command_basename(&target[0]))
-        .output()
-        .unwrap_or_else(|e| {
-            eprintln!("cannot invoke broker: {e}");
-            std::process::exit(2);
-        });
+        .arg(sudo_secretspec_cli::audit::command_basename(&target[0]));
+    if let Some(scope) = scope {
+        broker.arg("--scope").arg(scope);
+    }
+    let output = broker.output().unwrap_or_else(|e| {
+        eprintln!("cannot invoke broker: {e}");
+        std::process::exit(2);
+    });
 
     if !output.status.success() {
         let broker_stderr = String::from_utf8_lossy(&output.stderr);
@@ -1235,30 +1245,33 @@ fn run_target(reason: &str, command: &[OsString]) {
         exit_from_broker(output.status.code().unwrap_or(1), &broker_stderr);
     }
 
-    let env: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap_or_else(|e| {
-        eprintln!("broker returned invalid JSON: {e}");
-        std::process::exit(2);
-    });
-
     let mut cmd = Command::new(&target[0]);
     cmd.args(&target[1..]);
+    if apply_run_environment(&mut cmd, &output.stdout).is_err() {
+        eprintln!("broker returned an invalid run environment");
+        std::process::exit(2);
+    }
+    let err = cmd.exec();
+    eprintln!("cannot exec target: {err}");
+    std::process::exit(127);
+}
+
+fn apply_run_environment(cmd: &mut Command, output: &[u8]) -> Result<(), serde_json::Error> {
+    let env: std::collections::BTreeMap<String, Option<String>> = serde_json::from_slice(output)?;
     // `vars_os`, not `vars`: the latter panics on a non-UTF-8 environment.
     for (key, _) in std::env::vars_os() {
         if key.to_string_lossy().starts_with("SECRETSPEC_") {
             cmd.env_remove(&key);
         }
     }
-    if let Some(obj) = env.as_object() {
-        for (key, value) in obj {
-            if let Some(v) = value.as_str() {
-                cmd.env(key, v);
-            }
+    for (key, value) in env {
+        if let Some(value) = value {
+            cmd.env(key, value);
+        } else {
+            cmd.env_remove(key);
         }
     }
-
-    let err = cmd.exec();
-    eprintln!("cannot exec target: {err}");
-    std::process::exit(127);
+    Ok(())
 }
 
 /// Ask the package manager's staged copy of the boundary what version it is.
@@ -1563,6 +1576,22 @@ fn print_finding(label: &str, finding: &sudo_secretspec_cli::Finding) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn run_scrubs_unresolved_managed_names_before_starting_the_child() {
+        let mut child = Command::new("/bin/sh");
+        child
+            .env("HIDDEN", "ambient")
+            .env("OPTIONAL", "stale")
+            .env("ORDINARY", "keep");
+        apply_run_environment(
+            &mut child,
+            br#"{"ALLOWED":"fixture","HIDDEN":null,"OPTIONAL":null}"#,
+        )
+        .unwrap();
+        let status = child.args(["-c", r#"test "$ALLOWED" = fixture && test -z "${HIDDEN+x}" && test -z "${OPTIONAL+x}" && test "$ORDINARY" = keep"#]).status().unwrap();
+        assert!(status.success());
+    }
 
     #[test]
     fn historical_backup_advisory_does_not_fail_status() {

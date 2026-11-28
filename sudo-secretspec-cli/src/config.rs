@@ -92,7 +92,7 @@ impl Config {
         {
             return Err(ConfigError::Invalid("invalid service identity"));
         }
-        if !valid_profile_name(&self.profile) {
+        if !valid_manifest_selector(&self.profile) {
             return Err(ConfigError::Invalid("invalid profile name"));
         }
         Ok(())
@@ -133,10 +133,8 @@ fn direct_child<'a>(path: &'a Path, parent: &Path) -> Result<&'a std::ffi::OsStr
     Ok(name.as_os_str())
 }
 
-/// A profile name is a manifest table key, not a path. Constrain it here so a
-/// hand-edited config cannot smuggle a traversal or a separator into the value
-/// the broker hands the engine.
-fn valid_profile_name(value: &str) -> bool {
+/// A profile or scope selector names a manifest table within the protected vault.
+pub(crate) fn valid_manifest_selector(value: &str) -> bool {
     if value.is_empty() || value.len() > 64 {
         return false;
     }
