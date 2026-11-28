@@ -206,6 +206,8 @@ fn require_root() -> Result<(), UninstallError> {
 /// Remove the boundary. Returns Ok(()) on success.
 pub fn run(req: UninstallRequest) -> Result<(), UninstallError> {
     require_root()?;
+    crate::config::require_single_pool_installation()
+        .map_err(|e| UninstallError::Denied(e.to_string()))?;
     let host = platform::host();
 
     // Read before anything is unlinked. The configuration names the vault and
