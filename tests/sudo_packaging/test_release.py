@@ -687,6 +687,19 @@ PUSHED = (
 )
 
 
+def mock_poll_clock(monkeypatch, release):
+    """Advance recovery deadlines by the requested sleep without waiting in real time."""
+    elapsed = 0.0
+
+    def advance(seconds):
+        nonlocal elapsed
+        elapsed += seconds
+
+    monkeypatch.setattr(
+        release, "time", types.SimpleNamespace(sleep=advance, monotonic=lambda: elapsed)
+    )
+
+
 def fake_ci(monkeypatch, release, *, runs, watch_rc=0, refs=None):
     """Script `github-ci-run`, `gh run list` (one reply per lookup) and `gh run watch`.
 
@@ -711,7 +724,7 @@ def fake_ci(monkeypatch, release, *, runs, watch_rc=0, refs=None):
         return completed(argv)
 
     monkeypatch.setattr(release, "run", fake_run)
-    monkeypatch.setattr(release.time, "sleep", lambda _s: None)
+    mock_poll_clock(monkeypatch, release)
     return calls
 
 
@@ -1783,7 +1796,7 @@ def fake_bottle_run(
         return completed(argv)
 
     monkeypatch.setattr(release, "run", fake_run)
-    monkeypatch.setattr(release.time, "sleep", lambda _s: None)
+    mock_poll_clock(monkeypatch, release)
     return calls
 
 
@@ -3505,6 +3518,7 @@ def fake_linux_run(
     monkeypatch.setattr(release, "run", run)
     monkeypatch.setattr(release, "find_run", lambda *a, **k: 123)
     monkeypatch.setattr(release, "verify_attestation", attest)
+    mock_poll_clock(monkeypatch, release)
     return tarball, checksum, attestations, calls
 
 
