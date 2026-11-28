@@ -164,6 +164,12 @@ fn require_boundary(cfg: &Config, service_uid: u32) -> Result<(), i32> {
         return Err(2);
     }
 
+    let host = crate::platform::host();
+    if crate::drift::has_extended_acl(host, vault) {
+        eprintln!("broker: vault must be free of extended ACLs");
+        return Err(2);
+    }
+
     if meta.uid() != service_uid {
         eprintln!("broker: vault owner is not the configured service user");
         return Err(2);
@@ -217,6 +223,10 @@ fn require_boundary(cfg: &Config, service_uid: u32) -> Result<(), i32> {
         };
         if meta.file_type().is_symlink() || !meta.is_file() {
             eprintln!("broker: {name} missing, symlinked, or not a regular file");
+            return Err(2);
+        }
+        if crate::drift::has_extended_acl(host, &path) {
+            eprintln!("broker: {name} must be free of extended ACLs");
             return Err(2);
         }
         if meta.uid() != service_uid {

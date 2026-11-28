@@ -422,6 +422,12 @@ fn check_protected_dir(path: &Path, expected_uid: Option<u32>) -> Result<(), Aud
         ));
     }
 
+    if crate::drift::has_extended_acl(crate::platform::host(), path) {
+        return Err(AuditError::Denied(
+            "protected directory must be free of extended ACLs".into(),
+        ));
+    }
+
     if let Some(uid) = expected_uid
         && meta.uid() != uid
     {
@@ -456,6 +462,12 @@ fn check_ledger_metadata(path: &Path, expected_uid: Option<u32>) -> Result<(), A
     let mode = meta.permissions().mode() & 0o777;
     if mode != 0o600 {
         return Err(AuditError::Denied("ledger must be mode 0600".into()));
+    }
+
+    if crate::drift::has_extended_acl(crate::platform::host(), path) {
+        return Err(AuditError::Denied(
+            "ledger must be free of extended ACLs".into(),
+        ));
     }
 
     if let Some(uid) = expected_uid
@@ -988,7 +1000,10 @@ fn verify_with(
     // what keeps `ReadOnly` from having to open a database that does not exist:
     // it cannot create one, so it would otherwise fail on a fresh install.
     let db_path = directory.join(DB_NAME);
-    if !db_path.exists() {
+    if let Err(error) = std::fs::symlink_metadata(&db_path) {
+        if error.kind() != std::io::ErrorKind::NotFound {
+            return Err(error.into());
+        }
         check_protected_dir(directory, expected_uid)?;
         return Ok(VerifyResult {
             count: 0,
@@ -1597,6 +1612,47 @@ mod tests {
         let ro = verify_read_only(&dir, uid).unwrap();
         assert_eq!((ro.count, &ro.hash), (rw.count, &rw.hash));
         assert_eq!(ro.count, 2);
+    }
+
+    #[test]
+    fn verification_rejects_a_dangling_ledger_symlink() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = protected_dir(tmp.path());
+        std::os::unix::fs::symlink("absent", dir.join(DB_NAME)).unwrap();
+        assert!(matches!(
+            verify_read_only(&dir, None),
+            Err(AuditError::Denied(_))
+        ));
+        assert!(matches!(verify(&dir, None), Err(AuditError::Denied(_))));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn extended_acls_prevent_ledger_verification() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = protected_dir(tmp.path());
+        attempt(&dir, uuid::Uuid::new_v4()).unwrap();
+        let db = dir.join(DB_NAME);
+        for path in [&db, &dir] {
+            let status = std::process::Command::new("/bin/chmod")
+                .args(["+a", "everyone allow readattr"])
+                .arg(path)
+                .status()
+                .unwrap();
+            assert!(status.success());
+            assert!(matches!(
+                verify_read_only(&dir, None),
+                Err(AuditError::Denied(_))
+            ));
+            assert!(
+                std::process::Command::new("/bin/chmod")
+                    .arg("-N")
+                    .arg(path)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
     }
 
     #[test]

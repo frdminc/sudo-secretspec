@@ -1135,11 +1135,7 @@ pub fn inspect_for_host(host: Host, layout: &Layout, opts: &InspectOptions) -> R
     // to their sole service account. Once another pool is configured, both
     // must be root-owned. New installations already use root ownership.
     let mut root_artifacts = vec![(&layout.client, 0o755), (&layout.sudoers, 0o440)];
-    let mut service_artifacts = vec![
-        (&layout.retired, 0o444),
-        (&layout.guidance, 0o444),
-        (&layout.source_manifest, 0o444),
-    ];
+    let mut service_artifacts = vec![(&layout.retired, 0o444), (&layout.guidance, 0o444)];
     for (path, mode) in [
         (&layout.config, 0o444),
         (&layout.broker, 0o755),
@@ -1151,8 +1147,14 @@ pub fn inspect_for_host(host: Host, layout: &Layout, opts: &InspectOptions) -> R
             service_artifacts.push((path, mode));
         }
     }
+    let templates_and_pins = if layout.has_named_pools {
+        &mut root_artifacts
+    } else {
+        &mut service_artifacts
+    };
+    templates_and_pins.push((&layout.source_manifest, 0o444));
     if let Some(decl) = &layout.declarations {
-        service_artifacts.push((decl, 0o444));
+        templates_and_pins.push((decl, 0o444));
     }
     for (path, mode) in root_artifacts {
         check_protected_file(
@@ -1202,8 +1204,25 @@ pub fn inspect_for_host(host: Host, layout: &Layout, opts: &InspectOptions) -> R
     }
 
     // Source manifest hashes, when present.
-    if layout.source_manifest.is_file() {
-        for (expected, path) in parse_manifest(&layout.source_manifest) {
+    if layout.source_manifest.is_file()
+        && (!layout.has_named_pools
+            || crate::config::protect_shared_path(&layout.source_manifest).is_ok())
+    {
+        let pins = parse_manifest(&layout.source_manifest);
+        if layout.has_named_pools
+            && pins
+                .iter()
+                .filter(|(_, path)| path == &layout.config)
+                .count()
+                != 1
+        {
+            findings.push(finding(
+                "REGISTRY_PIN_INVALID",
+                Some(&layout.source_manifest),
+                "named pools require exactly one installed configuration hash",
+            ));
+        }
+        for (expected, path) in pins {
             match sha256_file(&path) {
                 Some(actual) if actual == expected => {}
                 Some(_) => findings.push(finding(

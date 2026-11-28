@@ -214,6 +214,14 @@ ok 'ordinary Debian installation works again after removing the NixOS marker'
 # Provision additional pools only in this disposable fixture. Keep the original
 # default route and its exact sudoers rules in place.
 cp -p /etc/sudo-secretspec.toml "$work/default-config.toml"
+pins=/usr/share/sudo-secretspec/MANIFEST.sha256
+template=/usr/share/sudo-secretspec/secretspec.toml
+cp -p "$pins" "$work/default-pins"
+# Replace formerly service-owned assets from reviewed bytes under root ownership.
+install -m 0444 "$work/secretspec.toml" "$template.new"
+mv "$template.new" "$template"
+install -m 0444 "$work/default-pins" "$pins.new"
+mv "$pins.new" "$pins"
 for pool in blue green; do
   account="ss-smoke-$pool"
   vault="/var/lib/ss-smoke-$pool"
@@ -225,6 +233,7 @@ for pool in blue green; do
 [pools.$pool]
 service_user = "$account"
 service_group = "$account"
+declarations = "$template"
 vault = "$vault"
 vault_realpath = "$vault"
 TOML
@@ -234,6 +243,17 @@ TOML
   install -m 0440 "$work/policy-$pool" "$policy"
 done
 visudo -c
+must_fail 'stale registry pin' /usr/bin/sudo-secretspec doctor > "$work/doctor-stale" 2>&1
+grep -F 'INSTALLED_HASH_MISMATCH' "$work/doctor-stale"
+awk '$2 != "/etc/sudo-secretspec.toml"' "$pins" > "$work/pins"
+install -m 0444 "$work/pins" "$pins.new"
+mv "$pins.new" "$pins"
+must_fail 'missing registry pin' /usr/bin/sudo-secretspec doctor > "$work/doctor-missing" 2>&1
+grep -F 'REGISTRY_PIN_INVALID' "$work/doctor-missing"
+sha256sum /etc/sudo-secretspec.toml >> "$work/pins"
+install -m 0444 "$work/pins" "$pins.new"
+mv "$pins.new" "$pins"
+/usr/bin/sudo-secretspec doctor
 
 printf '%s' 'default-fixture' | su opuser -c 'sudo-secretspec set SMOKE_OPTIONAL --reason default-pool-smoke'
 for pool in blue green; do
@@ -254,12 +274,20 @@ for pool in blue green; do
   forbid_match 'blue-fixture|green-fixture|default-fixture' "$vault/broker-audit.sqlite3"
   su opuser -c "sudo-secretspec --pool $pool audit-verify" > "$work/audit-$pool"
 done
+su opuser -c 'sudo-secretspec audit-verify' > "$work/audit-default"
+su opuser -c 'sudo-secretspec --pool green get SMOKE_OPTIONAL --reason independent-ledger' > /dev/null
+su opuser -c 'sudo-secretspec --pool blue audit-verify' | cmp "$work/audit-blue" -
+su opuser -c 'sudo-secretspec audit-verify' | cmp "$work/audit-default" -
+su opuser -c 'sudo-secretspec --pool green audit-verify' > "$work/audit-green-after"
+if cmp -s "$work/audit-green" "$work/audit-green-after"; then fail 'green operation did not advance its ledger'; fi
+mv "$work/audit-green-after" "$work/audit-green"
 [[ -s $work/audit-blue && -s $work/audit-green ]]
 if cmp -s "$work/audit-blue" "$work/audit-green"; then fail 'pools reported identical audit ledgers'; fi
-must_fail 'unknown pool' su opuser -c 'sudo-secretspec --pool absent get SMOKE_OPTIONAL --reason named-pool-smoke' > "$work/unknown-pool.txt" 2>&1
-grep -F 'unknown pool' "$work/unknown-pool.txt"
+must_fail 'absent selector' su opuser -c 'sudo-secretspec --pool absent get SMOKE_OPTIONAL --reason named-pool-smoke' > "$work/unknown-pool.txt" 2>&1
+grep -F 'invalid sudo-secretspec config: unknown pool' "$work/unknown-pool.txt"
 must_fail 'mismatched sudoers pool and service account' su opuser -c 'sudo -n -u ss-smoke-blue /usr/libexec/sudo-secretspec __broker audit-verify --pool green'
-must_fail 'broker selected under the wrong effective UID' su -s /bin/sh ss-smoke-blue -c '/usr/libexec/sudo-secretspec __broker audit-verify --pool green'
+must_fail 'broker selected under the wrong effective UID' su -s /bin/sh ss-smoke-blue -c '/usr/libexec/sudo-secretspec __broker audit-verify --pool green' > "$work/wrong-uid" 2>&1
+grep -F 'broker: must run as service user' "$work/wrong-uid"
 must_fail 'service account reading another pool vault' su -s /bin/sh ss-smoke-blue -c 'test -r /var/lib/ss-smoke-green/secrets.db'
 for pool in blue green; do
   su opuser -c "sudo-secretspec --pool $pool audit-verify" | cmp "$work/audit-$pool" -
@@ -268,6 +296,12 @@ ok 'audit ledgers are independent and value-free, and rejected routes leave them
 
 rm /etc/sudoers.d/ss-smoke-blue /etc/sudoers.d/ss-smoke-green
 cp -p "$work/default-config.toml" /etc/sudo-secretspec.toml
+cp -p "$work/default-pins" "$pins"
+chown sudo-secretspec:sudo-secretspec "$template"
+for pool in blue green; do
+  rm -rf "/var/lib/ss-smoke-$pool"
+  userdel "ss-smoke-$pool"
+done
 /usr/bin/sudo-secretspec uninstall --purge-vault --remove-service-user --non-interactive
 visudo -c
 ok 'final cleanup complete; Debian installer smoke passed'

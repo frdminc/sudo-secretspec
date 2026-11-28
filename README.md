@@ -39,6 +39,12 @@ package never enables backups or creates recovery keys. See
 [backup setup, health, and recovery](sudo-secretspec/BACKUPS.md) and
 `sudo-secretspec backup --help` (0.21.1-sudo.6+).
 
+## Named credential pools (0.21.1-sudo.8+)
+
+Use `--pool NAME` to select a separately provisioned service account, vault and
+audit ledger. The existing installation serves the default pool.
+See [operator provisioning and integrity checks](sudo-secretspec/README.md#operator-managed-credential-pools-0211-sudo8).
+
 ## Install
 
 macOS, through the Homebrew tap (the bottle is built on a GitHub macOS runner):
