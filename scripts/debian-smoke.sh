@@ -193,10 +193,8 @@ must_fail 'service user lookup after removal' getent passwd sudo-secretspec
 must_fail 'service group lookup after removal' getent group sudo-secretspec
 ok 'adopted purge refusal preserves the boundary before removal'
 ln -s /nonexistent /run/current-system
-set +e
-install_boundary > "$work/nixos.txt" 2>&1
-status=$?
-set -e
+status=0
+install_boundary > "$work/nixos.txt" 2>&1 || status=$?
 cat "$work/nixos.txt"
 [[ $status == 2 ]]
 grep -F 'services.sudo-secretspec' "$work/nixos.txt"
