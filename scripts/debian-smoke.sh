@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Destructive integration proof: ONLY run as root in a disposable Debian container.
-set -euo pipefail
+set -Eeuo pipefail
+# CI needs the failing assertion's location. Its expanded argv may contain a value.
+trap 'printf "FAIL: %s:%d (exit %d)\n" "${BASH_SOURCE[0]##*/}" "$LINENO" "$?" >&2' ERR
 [[ $(id -u) == 0 ]] || { echo 'requires root in a disposable Debian container' >&2; exit 1; }
 [[ -f /.dockerenv || -f /run/.containerenv ]] || { echo 'requires a disposable container' >&2; exit 1; }
 [[ ! -e /etc/sudo-secretspec.toml && ! -e /var/lib/sudo-secretspec ]]

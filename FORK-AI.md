@@ -163,3 +163,32 @@ through the libexec path.
 `SKILL.md` deliberately restates policy from `AI-GUIDANCE.md` rather than
 linking to it: the skill is installed on machines that may not have this repo,
 so it must stand alone. When the policy contract changes, update both.
+
+## Replaying the Debian smoke fixture
+
+A successful Debian CI job retains its release binary for seven days as
+`sudo-secretspec-linux-x86_64`. Use the fixture and packaging files from the
+same source revision. To identify that revision, resolve the run's
+`headSha` with `gh run view RUN_ID -R frdminc/sudo-secretspec --json headSha`
+and read `.ci-target-sha` from that overlay commit.
+
+From a checkout of that source, download the binary to a temporary directory
+and replay the fixture inside a fresh Debian 12 container. The fixture creates
+and removes service users, sudoers fragments and vaults inside the container.
+
+```sh
+binary_dir=$(mktemp -d)
+gh run download "$run_id" -R frdminc/sudo-secretspec -n sudo-secretspec-linux-x86_64 -D "$binary_dir"
+chmod 0755 "$binary_dir/sudo-secretspec"
+docker build --platform linux/amd64 -t sudo-secretspec-smoke:bookworm - <<'DOCKERFILE'
+FROM debian:12
+RUN apt-get update -qq && apt-get install -y --no-install-recommends sudo libsqlite3-0 ca-certificates
+DOCKERFILE
+docker run --rm --platform linux/amd64 --network none \
+  -v "$PWD:/src:ro" -v "$binary_dir:/artifact:ro" sudo-secretspec-smoke:bookworm \
+  bash /src/scripts/debian-smoke.sh /artifact/sudo-secretspec
+```
+
+Unexpected command failures report the fixture filename, line and exit status.
+Use the matching source to inspect that line. Shell tracing can print expanded
+fixture inputs and broker output.
