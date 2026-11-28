@@ -1521,7 +1521,9 @@ def test_watch_jobs_keeps_polling_until_its_own_jobs_conclude(monkeypatch, relea
     assert sleeps == [release.CI_JOB_POLL_SECONDS] * 2
 
 
-def test_watch_jobs_waits_before_reporting_the_first_red_job_it_needs(monkeypatch, release):
+def test_watch_jobs_waits_before_reporting_the_first_red_job_it_needs(
+    monkeypatch, release
+):
     # `packaging` is listed first and still running; the error must name the
     # job that failed, not the one we merely stopped waiting for (the first
     # live run named 'packaging' concluded '' when linux-artifact was red).
@@ -3749,10 +3751,14 @@ def test_the_sudo_tag_exclusion_check_sees_a_workflow_that_lacks_it():
 def test_watch_run_recovers_without_dropping_the_gate(monkeypatch, release, first):
     calls = []
     clock = [0.0]
+
     def sleep(seconds):
         clock[0] += seconds
-    monkeypatch.setattr(release, "time", types.SimpleNamespace(
-        sleep=sleep, monotonic=lambda: clock[0]))
+
+    monkeypatch.setattr(
+        release, "time", types.SimpleNamespace(sleep=sleep, monotonic=lambda: clock[0])
+    )
+
     def fake_run(argv, **kwargs):
         calls.append(kwargs["timeout"])
         if len(calls) == 1:
@@ -3760,6 +3766,7 @@ def test_watch_run_recovers_without_dropping_the_gate(monkeypatch, release, firs
                 raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
             return subprocess.CompletedProcess(argv, 1)
         return completed(argv)
+
     monkeypatch.setattr(release, "run", fake_run)
     assert release.watch_run(5, "CI did not pass").endswith("/5")
     assert len(calls) == 2
@@ -3767,13 +3774,18 @@ def test_watch_run_recovers_without_dropping_the_gate(monkeypatch, release, firs
 
 
 @pytest.mark.parametrize("watch", ["run", "jobs"])
-def test_wait_timeout_compares_build_paths_without_starting_them(monkeypatch, release, watch):
-    seen, sleeps = fake_jobs_run(monkeypatch, release,
-        run_view_json({"packaging": None}, status="queued"))
+def test_wait_timeout_compares_build_paths_without_starting_them(
+    monkeypatch, release, watch
+):
+    seen, sleeps = fake_jobs_run(
+        monkeypatch, release, run_view_json({"packaging": None}, status="queued")
+    )
     if watch == "run":
+
         def timeout(argv, **kwargs):
             seen.append(argv)
             raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
+
         monkeypatch.setattr(release, "run", timeout)
     with pytest.raises(release.ReleaseError) as raised:
         if watch == "run":
@@ -3781,8 +3793,15 @@ def test_wait_timeout_compares_build_paths_without_starting_them(monkeypatch, re
         else:
             release.watch_jobs(5, release.LINUX_JOBS, "no good", timeout_s=100)
     message = str(raised.value)
-    for expected in ("Next action", "warp-macos-26-arm64-6x", "bg", "RESUME RULES",
-                     "bottle/linkage", "No fallback has been started", "/actions/runs/5"):
+    for expected in (
+        "Next action",
+        "warp-macos-26-arm64-6x",
+        "bg",
+        "RESUME RULES",
+        "bottle/linkage",
+        "No fallback has been started",
+        "/actions/runs/5",
+    ):
         assert expected in message
     assert sleeps
     assert all(argv[:2] == ["gh", "run"] for argv in seen)
@@ -3790,10 +3809,15 @@ def test_wait_timeout_compares_build_paths_without_starting_them(monkeypatch, re
 
 def test_watch_jobs_can_recover_during_extra_wait(monkeypatch, release):
     monkeypatch.setattr(release, "CI_RECOVERY_SECONDS", 120)
-    seen, sleeps = fake_jobs_run(monkeypatch, release,
+    seen, sleeps = fake_jobs_run(
+        monkeypatch,
+        release,
         run_view_json({"packaging": None}, status="queued"),
         run_view_json({"packaging": None}, status="queued"),
-        run_view_json())
-    assert release.watch_jobs(5, release.LINUX_JOBS, "no good", timeout_s=30).endswith("/5")
+        run_view_json(),
+    )
+    assert release.watch_jobs(5, release.LINUX_JOBS, "no good", timeout_s=30).endswith(
+        "/5"
+    )
     assert sum(sleeps) > 30
     assert len(seen) == 3
