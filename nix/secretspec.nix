@@ -35,6 +35,10 @@ rustPlatform.buildRustPackage {
     aws-lc
   ];
 
+  postInstall = ''
+    bash packaging/install-skills.sh "$out/share/sudo-secretspec/skills"
+  '';
+
   meta = {
     description = "A declarative interface for every secret provider (frdminc fork)";
     license = lib.licenses.asl20;

@@ -154,6 +154,7 @@ def test_new_linux_archives_require_the_unified_skill():
         "packaging/build-deb.sh",
         "scripts/debian-smoke.sh",
         "nix/package.nix",
+        "nix/secretspec.nix",
         ".github/workflows/test-boundary.yml",
     ],
 )

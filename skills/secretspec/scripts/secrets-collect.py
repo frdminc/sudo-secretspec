@@ -194,8 +194,11 @@ def clear_clipboard(name: str) -> None:
     mark = (f"{CLEARED_PREFIX} by the run for {name} at "
             f"{time.strftime('%Y-%m-%dT%H:%M:%S%z')}, copy the value again")
     try:
+        # A clipboard command implemented through a shell can reset its signal
+        # mask. Keep the bounded overwrite outside the caller's process group.
         subprocess.run(["pbcopy"], input=mark, text=True, check=True,
-                       capture_output=True, env=_pb_env(), timeout=15)
+                       capture_output=True, env=_pb_env(), timeout=15,
+                       start_new_session=True)
     except Exception as e:  # noqa: BLE001
         _not_cleared(e)
     except BaseException as e:  # an interrupt that got through: still say so, then let it go on

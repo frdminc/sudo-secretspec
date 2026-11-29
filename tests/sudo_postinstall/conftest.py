@@ -138,7 +138,7 @@ def pytest_collection_modifyitems(config, items):
     )
     for item in items:
         # The collection helper's tests use stub commands and need no boundary.
-        if item.path.name != "test_secrets_collect.py":
+        if item.path.parent == Path(__file__).parent and item.path.name != "test_secrets_collect.py":
             item.add_marker(skip)
 
 

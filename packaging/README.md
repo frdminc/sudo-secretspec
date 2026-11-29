@@ -226,7 +226,7 @@ Tap clone default: `~/src/homebrew-sudo-secretspec`.
 ## Agent skills (0.21.1-sudo.10+)
 
 `packaging/install-skills.sh DEST` lists and copies every file under `skills/`.
-The Linux tar, Debian smoke, test-boundary and Nix builds call it; the Homebrew
+The Linux tar, Debian packages, installer smoke tests and both Nix packages call it; the Homebrew
 formula installs the two skill directories whole. A new skill file must be added
 to that script and to `LINUX_MEDIA_FILES` in `release.py`;
 `tests/sudo_packaging/test_skills.py` fails otherwise. Because the formula
