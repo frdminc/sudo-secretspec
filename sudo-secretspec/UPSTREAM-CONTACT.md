@@ -4,7 +4,7 @@ Every thread this fork has opened or spoken in upstream, and what state it was
 in when last checked. **Re-check this whole file at the start of every session**
 (`/baton` / `/resume`); upstream moves fast and closes stale work.
 
-Last verified: **2026-08-16** (upstream `main` still at `dfa4b10`, merged into
+Historical inventory verified **2026-08-16** (upstream `main` still at `dfa4b10`, merged into
 `sudo-main` at `92eee84`).
 
 ## How to re-check
@@ -37,12 +37,13 @@ changed state since "last verified" is the session's first order of business.
 | [64](https://github.com/cachix/secretspec/issues/64) | issue | Support out-of-tree providers via gRPC interface | We closed our own #345 as a duplicate of this one, so it now carries the fork's entire `exec://` / provider-plugin interest. Not ours; we're a commenter. **Answered by #362** — see below; the maintainer's 2026-08-16 comment here is just a pointer to it. |
 | [372](https://github.com/cachix/secretspec/issues/372) | issue | `check` writes its entire report to stderr | Filed 2026-08-16 from `drafts/upstream-check-stdout-issue.md`. PR #373 opened against it the same session. |
 | [373](https://github.com/cachix/secretspec/pull/373) | PR | fix(check): write the report to stdout so it can be piped | Opened 2026-08-16 from branch `fix/check-report-to-stdout` (built on `upstream/main`, **not** on `sudo-main`). Carries only the `secrets.rs` + `check_report_stream.rs` hunks plus a hand-written `Changed` CHANGELOG entry. All 3 regression tests verified passing against a pure `dfa4b10` base, not merely against our merged tree. |
-| [362](https://github.com/cachix/secretspec/pull/362) | PR | feat: add versioned client and provider IPC | **Not ours — the most consequential upstream thread for this fork, and it went untracked for a session.** The maintainer's own PR introducing SecretSpec IPC v1 for 0.20+: `secretspec.client/1` and `secretspec.provider/1` over framed JSON-RPC, `secretspec broker --stdio`, broker-owned file leases, trusted external-provider discovery, a C11 client, and `secretspec-ffi` → `libsecretspec`. Analysis: `docs/design/upstream-ipc-v1-and-the-fork.md`. Short version: it is the `exec://` mechanism #345 asked for, and upstream's "broker" is an IPC endpoint **inside the caller's trust domain**, not a privilege boundary — so it complements this fork rather than subsuming it. |
+| [487](https://github.com/cachix/secretspec/pull/487) | PR | Add a sqlite provider with opt-in history | Ready for review at `ff442ce1`. The exact head passed [fork CI](https://github.com/djbclark/secretspec-sqlite/actions/runs/44506181907). A [review follow-up](https://github.com/cachix/secretspec/pull/487#issuecomment-7236506998) was posted November 28, 2026. |
 
 ## Closed / merged — history
 
 | # | Kind | State | Title | Outcome |
 |---|------|-------|-------|---------|
+| [362](https://github.com/cachix/secretspec/pull/362) | PR | merged | Versioned resolver and provider IPC | Merged September 22, 2026. On November 28 we [asked about maintaining an external provider and contributing an integration example](https://github.com/cachix/secretspec/pull/362#issuecomment-7246992097). Awaiting upstream feedback on placement. |
 | [357](https://github.com/cachix/secretspec/pull/357) | PR | closed | feat(sdk): expose `Secrets::config()` publicly | Closed 2026-08-16T19:35:50Z "in favor of #334". Maintainer: *"the public api will be `Spec` and `Spec::from(path)` instead of the internal Config."* **Do not delete branch `explore/pr-334-rust-first-spec`** — commit `bf0b25c` is linked by SHA from our public comment here. |
 | [356](https://github.com/cachix/secretspec/pull/356) | PR | closed | feat(cli): declare secret requiredness at add time, extracting manifest_edit | Closed 2026-08-16T19:36:30Z, 60s after #357, same sentence: "in favor of #334, please open an issue with your use case if that doesn't fit". The tri-state requiredness half **did** land in #334 (`Secret::optional`/`required`, `required_setting() -> Option<bool>`). The manifest-editing half did not. Invitation to open an issue is **outstanding and unactioned**. |
 | [355](https://github.com/cachix/secretspec/pull/355) | PR | merged | feat(codegen): emit description in JSON Schema properties | Merged 2026-08-16. Its merge semantically broke #334 (textually clean, compile failure); we reported it and supplied the one-line fix. |
@@ -54,15 +55,14 @@ changed state since "last verified" is the session's first order of business.
 
 Not yet filed. Track here so they don't get lost.
 
-- **Comment on #362** announcing intent to ship `sudo-secretspec` as the first
-  out-of-tree *privileged* `secretspec.provider/1` endpoint, closing the loop on
-  #345. One technical point is worth making from shipped experience: #362's
-  registration trust check validates only the **immediate parent** directory
-  (`external.rs:335-361`, via symlink-following `fs::metadata`), but on macOS
-  the system path's ancestor `/Library/Application Support` is admin-group
-  writable. This fork already walks the full ancestor chain with
-  `symlink_metadata` (`drift.rs` `check_ancestor_chain`) for exactly that
-  reason. Offer it as review feedback plus conformance cases, not a demand.
+- For the proposed external provider, the [prototype notes](../docs/design/upstream-ipc-v1-and-the-fork.md)
+  record the August IPC lifecycle proof and remaining broker error and value-framing issues.
+  Before submitting an integration example, verify the endpoint against the
+  released provider protocol and the current broker. Track placement feedback
+  in the existing #362 discussion.
+- For a possible registration-hardening contribution, compare the current
+  upstream trust checks with the fork's ancestor-chain checks before proposing
+  a change.
 
 Filed 2026-08-16 and moved to the open table above: the `Spec::to_toml()` ask
 (#370), the `Spec::schema_json()` ask (#371), and the `check` stdout bug (#372)
