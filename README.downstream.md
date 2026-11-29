@@ -25,12 +25,13 @@ sudo-secretspec run --reason "start app" -- your-command
 
 Opt-in encrypted Git snapshots preserve the whole vault and its internal
 history outside the live store, with an SSH mirror and indefinite retention.
-The new `sudo-secretspec backup status`, `backup run`, and `backup restore`
-commands expose health, authenticated capture, and isolated recovery.
-`doctor` reports missing or unhealthy protection as advisories. This feature is
-available on macOS from 0.21.1-sudo.6 and targeted for systemd Linux and NixOS in 0.21.1-sudo.10. See
-[the backup guide](sudo-secretspec/BACKUPS.md). Setup is explicit, never a
-Homebrew side effect.
+Use `sudo-secretspec backup status` to check health, `backup run` to capture a
+snapshot, and `backup restore` to recover it in a separate directory. These
+commands ship on macOS from 0.21.1-sudo.6 and on systemd Linux, including
+NixOS, from 0.21.1-sudo.10. On imperative installations, `doctor` also reports
+backup advisories. On NixOS, configure backups through `services.sudo-secretspec.backup`
+and check them with `sudo-secretspec backup status`. Backup setup is opt-in on
+every platform. See the [backup and recovery guide](sudo-secretspec/BACKUPS.md).
 
 ## Where things are documented
 
