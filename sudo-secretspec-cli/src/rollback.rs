@@ -144,6 +144,13 @@ pub fn run(snapshot: &Path) -> Result<(), RollbackError> {
     }
 
     println!("sudo-secretspec artifacts restored; runtime vault preserved");
+    if layout.installed_version.as_deref() == Some("0.21.1-sudo.7") {
+        eprintln!(
+            "0.21.1-sudo.7 expects its original single-pool file ownership. \
+             Complete the rollback by running install from the verified .7 package with your \
+             original declarations and operator, then run doctor and audit-verify."
+        );
+    }
     Ok(())
 }
 

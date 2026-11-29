@@ -15,6 +15,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Rolling back to 0.21.1-sudo.7 now explains the final step to restore the ownership its health check expects.
+
+- Opening a current SQLite history store leaves its schema intact, so concurrent readers can open it without competing to reinstall triggers. Older trigger definitions are still repaired.
+
 - Downstream 0.21.1-sudo.8 adds `secretspec verify-history` to check SQLite history without writing to the store. It also supports provider aliases and value-free JSON reports.
 
 - The Rust SDK's `resolve_named_inline_bytes_read_only` (0.21.1-sudo.8+)

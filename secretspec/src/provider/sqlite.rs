@@ -211,29 +211,9 @@ impl SqliteProvider {
         })?;
         if self.config.history {
             check_history_version(&conn)?;
-            // `HISTORY_POST_MIGRATION` drops then recreates triggers so their
-            // bodies stay authoritative. Without a reserved write lock, two
-            // openers can interleave drop/create and the second create fails
-            // with "already exists". BEGIN IMMEDIATE serialises the whole
-            // batch behind `busy_timeout`; dropping the transaction without
-            // commit rolls back a partial trigger set.
-            let tx = conn
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(|error| {
-                    operation_error(format!(
-                        "failed to start history schema transaction on '{}': {error}",
-                        self.config.path.display()
-                    ))
-                })?;
-            tx.execute_batch(HISTORY_POST_MIGRATION).map_err(|error| {
+            ensure_history_objects(&mut conn).map_err(|error| {
                 operation_error(format!(
                     "failed to finish history schema on '{}': {error}",
-                    self.config.path.display()
-                ))
-            })?;
-            tx.commit().map_err(|error| {
-                operation_error(format!(
-                    "failed to commit history schema on '{}': {error}",
                     self.config.path.display()
                 ))
             })?;
@@ -569,37 +549,51 @@ fn history_schema() -> String {
     )
 }
 
-/// Everything that can only be built once `captured_values` is known to be in
-/// its current shape. Applied after [`check_history_version`], never as part
-/// of [`history_schema`].
-///
-/// The index is here rather than in the schema because the schema runs first,
-/// against a table `CREATE TABLE IF NOT EXISTS` silently leaves in whatever
-/// shape it already had. On a database from an older version, indexing
-/// `blob_id` would fail with `no such column` instead of reporting the real
-/// problem. Running after the version check means the guard's error is what
-/// the caller sees.
-///
-/// `CREATE TRIGGER IF NOT EXISTS` matches on name alone, so it would keep an
-/// old body forever once one existed: a stale invariant that still looks
-/// present. Dropping first is what makes the definition here authoritative.
-const HISTORY_POST_MIGRATION: &str = "\
-     CREATE INDEX IF NOT EXISTS captured_values_blob_id \
-         ON captured_values(item, blob_id);\
-     DROP TRIGGER IF EXISTS captured_values_destroyed_by_is_write_once;\
+// Compare the stored definitions as well as their names so an older trigger
+// body is repaired when opening a database from a previous build.
+const WRITE_ONCE_TRIGGER: &str = "\
      CREATE TRIGGER captured_values_destroyed_by_is_write_once \
          BEFORE UPDATE OF destroyed_by ON captured_values \
          FOR EACH ROW WHEN OLD.destroyed_by IS NOT NULL \
      BEGIN \
          SELECT RAISE(ABORT, 'captured_values.destroyed_by is write-once'); \
-     END;\
-     DROP TRIGGER IF EXISTS captured_values_is_append_only;\
+     END";
+
+const APPEND_ONLY_TRIGGER: &str = "\
      CREATE TRIGGER captured_values_is_append_only \
          BEFORE DELETE ON captured_values \
          FOR EACH ROW \
      BEGIN \
          SELECT RAISE(ABORT, 'captured_values is append-only'); \
-     END;";
+     END";
+
+fn history_objects_current(conn: &Connection) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT COUNT(*) = 3 FROM sqlite_schema WHERE tbl_name = 'captured_values' AND (\
+             (type = 'index' AND name = 'captured_values_blob_id') OR \
+             (type = 'trigger' AND sql IN (?1, ?2)))",
+        params![WRITE_ONCE_TRIGGER, APPEND_ONLY_TRIGGER],
+        |row| row.get(0),
+    )
+}
+
+fn ensure_history_objects(conn: &mut Connection) -> rusqlite::Result<()> {
+    if history_objects_current(conn)? {
+        return Ok(());
+    }
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    // An opener may have finished the repair while we waited for the writer.
+    if !history_objects_current(&tx)? {
+        tx.execute_batch(
+            "CREATE INDEX IF NOT EXISTS captured_values_blob_id ON captured_values(item, blob_id);
+             DROP TRIGGER IF EXISTS captured_values_destroyed_by_is_write_once;
+             DROP TRIGGER IF EXISTS captured_values_is_append_only;",
+        )?;
+        tx.execute_batch(WRITE_ONCE_TRIGGER)?;
+        tx.execute_batch(APPEND_ONLY_TRIGGER)?;
+    }
+    tx.commit()
+}
 
 fn sha256_hex(data: &[u8]) -> String {
     format!("{:x}", Sha256::digest(data))
@@ -1392,10 +1386,31 @@ mod tests {
         );
     }
 
-    /// Every history-enabled open re-applies [`HISTORY_POST_MIGRATION`] so the
-    /// trigger bodies stay authoritative. Without a write lock around that
-    /// drop-then-create pair, two openers can interleave and the second
-    /// `CREATE TRIGGER` fails with "already exists".
+    #[test]
+    fn history_open_preserves_current_schema_and_repairs_a_stale_trigger() {
+        let (_dir, _path, provider) = ledger_with_three_entries();
+        let conn = provider.connection().unwrap();
+        let schema_version = || {
+            conn.query_row("PRAGMA schema_version", [], |r| r.get::<_, i64>(0))
+                .unwrap()
+        };
+        let before = schema_version();
+        drop(provider.connection().unwrap());
+        assert_eq!(schema_version(), before);
+
+        conn.execute_batch(
+            "DROP TRIGGER captured_values_is_append_only;
+             CREATE TRIGGER captured_values_is_append_only BEFORE DELETE ON captured_values
+             BEGIN SELECT RAISE(ABORT, 'obsolete definition'); END;",
+        )
+        .unwrap();
+        assert!(!history_objects_current(&conn).unwrap());
+        drop(provider.connection().unwrap());
+        assert!(history_objects_current(&conn).unwrap());
+    }
+
+    /// Concurrent openers of an initialized ledger must not contend for a
+    /// schema write lock just to use the existing triggers.
     #[test]
     fn concurrent_history_opens_finish_schema_without_trigger_races() {
         let temp = TempDir::new().unwrap();

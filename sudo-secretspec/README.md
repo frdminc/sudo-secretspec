@@ -222,6 +222,24 @@ If its bytes do not match, it is left in place with a warning: the path is
 predictable and other vendors keep drop-ins in the same directory, so a file
 sitting there is not proof this installer wrote it.
 
+### Rolling back from 0.21.1-sudo.8 to 0.21.1-sudo.7
+
+Before upgrading, retain the verified .7 installer media, the original
+declarations, and the operator name. Rehearse with a disposable vault.
+Use the single-pool lifecycle procedure above if you have named pools.
+
+1. Run `sudo sudo-secretspec rollback "$snapshot"` using the exact snapshot
+   path printed by the .8 installer. It restores the .7 files and preserves the
+   runtime vault. The restored broker and routing file initially belong to root.
+2. Run the bootstrap **from the verified .7 media** with the same declarations
+   and operator, for example
+   `sudo "$OLD_MEDIA/libexec/sudo-secretspec" install --declarations "$DECLARATIONS" --operator "$OPERATOR"`.
+   This adopts the existing vault and restores the single-pool ownership that
+   .7 expects. The routing file may now record `adopted_vault = true`.
+3. Confirm the installed client reports .7. Run `sudo-secretspec doctor` and
+   `sudo-secretspec audit-verify`, then check that a consumer can use a known
+   value. Keep the previous installer available until rollback has been verified.
+
 ## Security model
 
 - Singular mediated path for credential CRUD/use
