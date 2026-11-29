@@ -1,5 +1,16 @@
-"""Deterministic scheduler acceptance: no sleeps, real signals, or live vault."""
+"""Deterministic scheduler acceptance: no sleeps, real signals, or live vault.
+
+The watcher classes at the end use synthetic temporary directories only; the
+kernel-backed ones run on Linux.
+"""
+import os
+from pathlib import Path
+import select
 import signal
+import sqlite3
+import sys
+import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -148,6 +159,173 @@ class WatchSchedulerTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, 'synthetic fatal'):
             self.run_scheduler(on_capture=fail_capture)
         self.assertTrue(self.watcher.closed)
+
+
+class WatcherSelectionTests(unittest.TestCase):
+    def choose(self, queue, platform):
+        modules = SimpleNamespace(kqueue=object()) if queue else SimpleNamespace()
+        with patch.object(backup, 'select', modules), \
+                patch.object(backup.sys, 'platform', platform), \
+                patch.object(backup, 'VnodeWatch', return_value='vnode'), \
+                patch.object(backup, 'InotifyWatch', return_value='inotify'):
+            return backup.change_watcher('/synthetic-vault')
+
+    def test_kqueue_keeps_the_vnode_watcher(self):
+        self.assertEqual(self.choose(True, 'darwin'), 'vnode')
+
+    def test_linux_uses_inotify(self):
+        self.assertEqual(self.choose(False, 'linux'), 'inotify')
+
+    def test_other_systems_are_refused(self):
+        with self.assertRaisesRegex(backup.BackupError, 'VNODE_WATCH_UNAVAILABLE'):
+            self.choose(False, 'sunos5')
+
+
+@unittest.skipUnless(hasattr(select, 'poll'), 'poll(2) required')
+class InotifyDecodingTests(unittest.TestCase):
+    """Feed synthetic kernel records through a pipe on any POSIX system."""
+    PARENT, VAULT = 1, 2
+
+    def setUp(self):
+        read_end, self.write_end = os.pipe()
+        os.set_blocking(read_end, False)
+        self.watcher = object.__new__(backup.InotifyWatch)
+        self.watcher.fd = read_end
+        self.watcher.parent_wd = self.PARENT
+        self.watcher.vault = Path('/synthetic-parent/vault')
+        self.watcher.identity = (1, 1)
+        self.identity = (1, 1)
+        self.watcher.vault_identity = lambda: self.identity
+
+    def tearDown(self):
+        self.watcher.close()
+        os.close(self.write_end)
+
+    def emit(self, wd, mask, name=b''):
+        os.write(self.write_end, backup.INOTIFY_EVENT.pack(wd, mask, 0, len(name)) + name)
+
+    def test_quiet_queue_reports_nothing(self):
+        self.assertFalse(self.watcher.poll(0))
+
+    def test_vault_event_is_a_change_and_the_queue_is_drained(self):
+        self.emit(self.VAULT, backup.IN_MODIFY, b'secrets.db\0\0\0\0\0\0')
+        self.emit(self.VAULT, backup.IN_ATTRIB)
+        self.assertTrue(self.watcher.poll(0))
+        self.assertFalse(self.watcher.poll(0))
+
+    def test_busy_parent_matters_only_when_vault_identity_changes(self):
+        self.emit(self.PARENT, backup.IN_CREATE, b'neighbour\0\0\0')
+        self.assertFalse(self.watcher.poll(0))
+        self.identity = None
+        self.emit(self.PARENT, backup.IN_MOVED_FROM, b'vault\0\0\0')
+        self.assertTrue(self.watcher.poll(0))
+
+    def test_lost_events_and_unmount_force_a_capture(self):
+        for wd, mask in ((-1, backup.IN_Q_OVERFLOW), (self.PARENT, backup.IN_UNMOUNT)):
+            self.emit(wd, mask)
+            self.assertTrue(self.watcher.poll(0))
+
+    def test_removed_watch_bookkeeping_alone_is_not_a_change(self):
+        self.emit(self.VAULT, backup.IN_IGNORED)
+        self.assertFalse(self.watcher.poll(0))
+
+    def test_one_poll_drains_a_bounded_amount_and_keeps_the_rest(self):
+        for _ in range(5):
+            self.emit(self.VAULT, backup.IN_MODIFY)
+        reads = []
+        real_read = os.read
+        def counting_read(fd, size):
+            reads.append(size)
+            return real_read(fd, size)
+        size = backup.INOTIFY_EVENT.size
+        with patch.object(backup, 'INOTIFY_READ_BYTES', size), \
+                patch.object(backup, 'INOTIFY_MAX_READS', 2), \
+                patch.object(backup.os, 'read', counting_read):
+            self.assertTrue(self.watcher.poll(0))
+            self.assertEqual(len(reads), 2)
+            self.assertTrue(self.watcher.poll(0))
+
+
+@unittest.skipUnless(sys.platform.startswith('linux'), 'Linux inotify integration')
+class InotifyKernelTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp.name)
+        self.vault = self.root / 'vault'
+        self.vault.mkdir(mode=0o700)
+        (self.vault / 'secretspec.toml').write_text('synthetic')
+        (self.vault / 'nested').mkdir()
+        (self.vault / 'nested' / 'file').write_text('synthetic')
+        self.watcher = backup.change_watcher(self.vault)
+
+    def tearDown(self):
+        self.watcher.close()
+        self.temp.cleanup()
+
+    def assert_change(self, action):
+        action()
+        self.assertTrue(self.watcher.poll(2))
+        self.watcher.refresh()
+        self.assertFalse(self.watcher.poll(0))
+
+    def test_selected_on_linux(self):
+        self.assertIsInstance(self.watcher, backup.InotifyWatch)
+
+    def test_content_metadata_and_nested_changes(self):
+        target = self.vault / 'nested' / 'file'
+        self.assert_change(lambda: target.write_text('rewritten in place'))
+        self.assert_change(lambda: os.chmod(target, 0o400))
+        self.assert_change(lambda: os.chmod(self.vault, 0o500))
+        os.chmod(self.vault, 0o700)
+        self.watcher.refresh()
+        self.assert_change(lambda: (self.vault / 'added').mkdir())
+        # The directory created above is watched after the refresh.
+        self.assert_change(lambda: (self.vault / 'added' / 'inside').write_text('x'))
+        self.assert_change(target.unlink)
+
+    def test_write_through_an_outside_hard_link_is_seen(self):
+        alias = self.root / 'alias'
+        os.link(self.vault / 'secretspec.toml', alias)
+        self.watcher.refresh()
+        self.assert_change(lambda: alias.write_text('changed through alias'))
+
+    def test_replacement_removal_and_recreation(self):
+        def replace():
+            staged = self.root / 'staged'
+            staged.write_text('replacement')
+            os.replace(staged, self.vault / 'secretspec.toml')
+        self.assert_change(replace)
+        self.assert_change(lambda: self.vault.rename(self.root / 'moved'))
+        self.assert_change(lambda: self.vault.mkdir(mode=0o700))
+
+    def test_unrelated_parent_activity_is_ignored(self):
+        (self.root / 'neighbour').write_text('unrelated')
+        self.assertFalse(self.watcher.poll(0.2))
+
+    def test_reading_the_vault_does_not_schedule_another_capture(self):
+        database = self.vault / 'secrets.db'
+        db = sqlite3.connect(database)
+        db.execute('CREATE TABLE t (x)')
+        db.commit()
+        db.close()
+        self.watcher.refresh()
+        for path in self.vault.rglob('*'):
+            if path.is_file():
+                path.read_bytes()
+        reader = backup.open_db(database)
+        reader.execute('SELECT count(*) FROM t').fetchone()
+        reader.close()
+        self.assertFalse(self.watcher.poll(0.2))
+
+    def test_exhausted_watch_limit_fails_closed_and_keeps_the_old_queue(self):
+        old = self.watcher.fd
+        def refuse(fd, path, mask):
+            backup.ctypes.set_errno(backup.errno.ENOSPC)
+            return -1
+        with patch.object(self.watcher, '_add', refuse):
+            with self.assertRaisesRegex(backup.BackupError, 'CHANGE_WATCH_FAILED'):
+                self.watcher.refresh()
+        self.assertEqual(self.watcher.fd, old)
 
 
 if __name__ == '__main__':

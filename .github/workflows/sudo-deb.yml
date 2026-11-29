@@ -47,7 +47,8 @@ jobs:
           curl --proto '=https' --tlsv1.2 -fsSL https://sh.rustup.rs -o /tmp/install-rustup
           sh /tmp/install-rustup -y --profile minimal --default-toolchain none
           source "$HOME/.cargo/env"
-          cargo build --locked --release -p secretspec -p sudo-secretspec-cli
+          cargo build --locked --release -p secretspec
+          cargo build --locked --release -p sudo-secretspec-cli
       - name: Build and test the installable package
         env:
           ARCH: ${{ matrix.arch }}

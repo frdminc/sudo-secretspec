@@ -1,6 +1,7 @@
 #!/usr/bin/python3
 """Explicit privileged installation; package installation never invokes this."""
 import argparse
+import datetime
 import hashlib
 import json
 import os
@@ -14,12 +15,60 @@ import subprocess
 import sys
 import tempfile
 import time
+from typing import NamedTuple
 
 HERE = Path(__file__).resolve().parent
-PREFIX = Path('/usr/local/libexec/sudo-secretspec-backup')
-STATE = Path('/var/db/sudo-secretspec-backup')
-KEYS = Path('/var/root/.config/sudo-secretspec-backup')
-CONFIG = Path('/usr/local/etc/sudo-secretspec-backup.json')
+
+
+class Layout(NamedTuple):
+    prefix: Path
+    state: Path
+    keys: Path
+    config: Path
+    vault: Path
+    health: Path
+    service_user: str
+    helpers: tuple
+
+
+MACOS = Layout(
+    prefix=Path('/usr/local/libexec/sudo-secretspec-backup'),
+    state=Path('/var/db/sudo-secretspec-backup'),
+    keys=Path('/var/root/.config/sudo-secretspec-backup'),
+    config=Path('/usr/local/etc/sudo-secretspec-backup.json'),
+    vault=Path('/var/db/sudo-secretspec'),
+    health=Path('/usr/local/var/run/sudo-secretspec-backup/status.json'),
+    service_user='_sudo_secretspec',
+    helpers=('backup.py', 'observer.py', 'benchmark.py'))
+# Debian and Ubuntu. The observer and its benchmark are macOS-only.
+LINUX = Layout(
+    prefix=Path('/usr/libexec/sudo-secretspec-backup'),
+    state=Path('/var/lib/sudo-secretspec-backup'),
+    keys=Path('/root/.config/sudo-secretspec-backup'),
+    config=Path('/etc/sudo-secretspec-backup.json'),
+    vault=Path('/var/lib/sudo-secretspec'),
+    health=Path('/run/sudo-secretspec-backup/status.json'),
+    service_user='sudo-secretspec',
+    helpers=('backup.py',))
+
+NIXOS_MARKERS = ('/run/current-system', '/etc/NIXOS')
+OS_RELEASE = Path('/etc/os-release')
+SYSTEMD_RUNTIME = Path('/run/systemd/system')
+SYSTEMD_DIR = Path('/etc/systemd/system')
+TMPFILES_DIR = Path('/etc/tmpfiles.d')
+BROKER_CONFIG = Path('/etc/sudo-secretspec.toml')
+UNIT = 'sudo-secretspec-backup.service'
+TMPFILES = 'sudo-secretspec-backup.conf'
+LINUX_PROGRAMS = ('/usr/bin/git', '/usr/bin/ssh', '/usr/bin/ssh-keygen', '/usr/bin/sudo',
+                  '/usr/bin/python3', '/usr/bin/systemctl', '/usr/bin/systemd-tmpfiles')
+
+NIXOS_REFUSAL = ('imperative backup installation is not supported on NixOS: enable and configure '
+                 'services.sudo-secretspec.backup in your NixOS configuration (the sudo-secretspec '
+                 'NixOS module) and rebuild')
+OBSERVER_UNSUPPORTED = ('deletion attribution is macOS-only: it relies on Endpoint Security (eslogger), '
+                        'and no equivalent Linux process attribution has been qualified. Filesystem '
+                        'change notifications do not identify the deleting process. Encrypted backups '
+                        'work without it; omit --enable-observer')
 
 
 def command(argv, data=None, timeout=60):
@@ -92,6 +141,175 @@ def validate_key(path):
         raise RuntimeError('unsafe existing key')
 
 
+def require_protected(path):
+    """Every existing component must be root-owned, not writable by others, not a symlink.
+
+    Components that do not exist yet are created later under a protected parent.
+    """
+    path = Path(path)
+    for component in (*reversed(path.parents), path):
+        try:
+            info = os.lstat(component)
+        except FileNotFoundError:
+            return
+        kind_ok = stat.S_ISDIR(info.st_mode) or (component == path and stat.S_ISREG(info.st_mode))
+        if not kind_ok or info.st_uid != 0 or info.st_mode & 0o022:
+            raise RuntimeError('unprotected path component: ' + str(component))
+
+
+def os_release_id():
+    for line in OS_RELEASE.read_text().splitlines():
+        key, sep, value = line.partition('=')
+        if sep and key == 'ID':
+            return value.strip().strip('"\'')
+    return None
+
+
+def linux_unsupported_reason():
+    try:
+        distribution = os_release_id()
+    except OSError:
+        distribution = None
+    if distribution not in ('debian', 'ubuntu'):
+        return 'automated backup installation on Linux supports Debian and Ubuntu only'
+    if not SYSTEMD_RUNTIME.is_dir():
+        return 'automated backup installation on Linux requires a system booted with systemd'
+    return None
+
+
+def protected_program(path):
+    """Resolve a program that will be copied into a root-executed location."""
+    try:
+        resolved = Path(path).resolve(strict=True)
+    except FileNotFoundError:
+        raise RuntimeError('missing program %s; apt install age git openssh-client' % path) from None
+    require_protected(resolved)
+    return str(resolved)
+
+
+def check_linux_boundary():
+    """The installed boundary must use the default layout this backup service protects."""
+    try:
+        import tomllib
+    except ImportError:
+        raise RuntimeError('Python 3.11 or newer is required') from None
+    require_protected(BROKER_CONFIG)
+    if not BROKER_CONFIG.is_file():
+        raise RuntimeError('install the sudo-secretspec boundary before configuring backups')
+    broker = tomllib.loads(BROKER_CONFIG.read_text())
+    if broker.get('vault') != str(LINUX.vault) or broker.get('service_user') != LINUX.service_user:
+        raise RuntimeError('automated backups support only the default vault %s and service user %s'
+                           % (LINUX.vault, LINUX.service_user))
+    try:
+        account = pwd.getpwnam(LINUX.service_user)
+        root = LINUX.vault.lstat()
+    except (KeyError, FileNotFoundError):
+        raise RuntimeError('service user or vault is missing; install the sudo-secretspec boundary first') from None
+    if (account.pw_uid == 0 or not stat.S_ISDIR(root.st_mode) or root.st_mode & 0o077
+            or (root.st_uid, root.st_gid) != (account.pw_uid, account.pw_gid)):
+        raise RuntimeError('vault ownership or mode does not match the service user')
+
+
+def linux_preflight(user, age, age_keygen):
+    """Fail before creating keys, files, or anything on the remote host."""
+    for program in LINUX_PROGRAMS:
+        if not Path(program).exists():
+            raise RuntimeError('missing program %s; apt install age git openssh-client sudo systemd python3'
+                               % program)
+    programs = protected_program(age), protected_program(age_keygen)
+    check_linux_boundary()
+    if not (Path(user.pw_dir) / '.ssh/known_hosts').is_file():
+        raise RuntimeError('operator has no ~/.ssh/known_hosts; connect to the remote host once '
+                           'and verify its host key before setup')
+    for path in (LINUX.prefix, LINUX.state, LINUX.keys, LINUX.config, LINUX.health.parent,
+                 SYSTEMD_DIR / UNIT, TMPFILES_DIR / TMPFILES):
+        require_protected(path)
+    return programs
+
+
+def systemd_unit():
+    helper = LINUX.prefix / 'backup.py'
+    return '''[Unit]
+Description=sudo-secretspec encrypted vault backups
+Wants=network-online.target
+After=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 -I %s --config %s watch
+Restart=always
+RestartSec=30
+UMask=0077
+RuntimeDirectory=%s
+RuntimeDirectoryMode=0755
+RuntimeDirectoryPreserve=yes
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=full
+ProtectHome=read-only
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+
+[Install]
+WantedBy=multi-user.target
+''' % (helper, LINUX.config, LINUX.health.parent.name)
+
+
+def tmpfiles_rule():
+    # /run is emptied at boot; recreate the public health parent even when the
+    # service is not enabled, so an explicit "backup run" can publish health.
+    return 'd %s 0755 root root -\n' % LINUX.health.parent
+
+
+def install_systemd(activate_service):
+    for parent in (SYSTEMD_DIR, TMPFILES_DIR):
+        if not parent.exists():
+            directory(parent, 0o755)
+    rule = TMPFILES_DIR / TMPFILES
+    write(rule, tmpfiles_rule().encode(), 0o644)
+    command(['/usr/bin/systemd-tmpfiles', '--create', str(rule)])
+    write(SYSTEMD_DIR / UNIT, systemd_unit().encode(), 0o644)
+    command(['/usr/bin/systemctl', 'daemon-reload'])
+    if activate_service:
+        # Stop first so an older helper cannot supply the "fresh" health below.
+        command(['/usr/bin/systemctl', 'stop', UNIT], timeout=180)
+        started = datetime.datetime.now(datetime.timezone.utc)
+        command(['/usr/bin/systemctl', 'enable', UNIT])
+        command(['/usr/bin/systemctl', 'start', UNIT], timeout=180)
+        verify_backup_health(LINUX.health, started)
+
+
+def verify_backup_health(path, since, attempts=180):
+    """Require a capture and a verified mirror made by the newly started service."""
+    def fresh(value):
+        try:
+            return datetime.datetime.fromisoformat(value) >= since
+        except (TypeError, ValueError):
+            return False
+
+    for _ in range(attempts):
+        try:
+            report = json.loads(path.read_text())
+        except (OSError, ValueError):
+            report = {}
+        if not isinstance(report, dict):
+            report = {}
+        # Errors persisted by an earlier run clear only after a successful
+        # retry, so keep waiting instead of failing on the first one seen.
+        if (fresh(report.get('last_check_at')) and fresh(report.get('last_mirror_at'))
+                and not report.get('capture_error') and not report.get('mirror_error')
+                and report.get('commit') and report.get('commit') == report.get('mirrored_commit')
+                and subprocess.run(['/usr/bin/systemctl', 'is-active', '--quiet', UNIT]).returncode == 0):
+            return
+        time.sleep(1)
+    raise RuntimeError('service did not report a fresh mirrored backup; it remains enabled and retries. '
+                       'Inspect: journalctl -u %s and %s' % (UNIT, path))
+
+
 REMOTE_SETUP = r'''
 import json,sys,os,pathlib,subprocess,shlex,stat
 d=json.load(sys.stdin)
@@ -121,7 +339,15 @@ for k,v in [('receive.denyDeletes','true'),('receive.denyNonFastForwards','true'
     subprocess.run(['/usr/bin/git','--git-dir',str(repo),'config',k,v],check=True)
 wrapper=keys/'git-only'
 if wrapper.is_symlink(): raise SystemExit('wrapper symlink refused')
-allowed={shlex.join(['git-receive-pack',str(repo)]):'git-receive-pack',shlex.join(['git-upload-pack',str(repo)]):'git-upload-pack'}
+# Accept exactly two encodings of each fixed command: Git always single-quotes
+# the path it sends, while shlex.join leaves a simple path bare. The path is
+# matched as configured in the remote URL. The received string is only a lookup key.
+def git_quote(value):
+    return "'"+value.replace("'","'\\''").replace('!',"'\\!'")+"'"
+allowed={}
+for verb in ('git-receive-pack','git-upload-pack'):
+    for encoded in (shlex.join([verb,d['repo']]),verb+' '+git_quote(d['repo'])):
+        allowed[encoded]=verb
 script='#!/usr/bin/python3\nimport os,sys\ncommands='+repr(allowed)+'\ncmd=commands.get(os.environ.get("SSH_ORIGINAL_COMMAND", ""))\nif not cmd: sys.exit(126)\nos.execv("/usr/bin/git", ["git",cmd[4:],'+repr(str(repo))+'])\n'
 wrapper.write_text(script);os.chmod(wrapper,0o700)
 ssh=home/'.ssh';ssh.mkdir(exist_ok=True,mode=0o700)
@@ -138,19 +364,34 @@ print(json.dumps({'identity':str(identity)}))
 '''
 
 
-def main():
+def main(argv=None):
+    argv = sys.argv[1:] if argv is None else argv
     p = argparse.ArgumentParser(description=__doc__)
+    linux = sys.platform.startswith('linux')
+    # Give NixOS users the module guidance even when arguments are incomplete.
+    if (linux and any(os.path.lexists(m) for m in NIXOS_MARKERS)
+            and not {'-h', '--help'}.intersection(argv)):
+        p.error(NIXOS_REFUSAL)
     p.add_argument('--operator', required=True)
-    p.add_argument('--remote-host', required=True)
+    p.add_argument('--remote-host', required=True,
+                   help='setup creates the bare repository on this host as the operator, stores a copy '
+                        'of the recovery key there, and adds a restricted replication key to the '
+                        'operator\'s authorized_keys')
     p.add_argument('--remote-repo', required=True)
-    p.add_argument('--age', default=shutil.which('age') or '/opt/homebrew/bin/age')
-    p.add_argument('--age-keygen', default=shutil.which('age-keygen') or '/opt/homebrew/bin/age-keygen')
+    p.add_argument('--age')
+    p.add_argument('--age-keygen')
     p.add_argument('--activate', action='store_true')
     p.add_argument('--enable-observer', action='store_true',
-                   help='enable attribution only after benchmark.py passed on this host')
-    args = p.parse_args()
-    if sys.platform != 'darwin':
-        p.error('automated backup installation currently supports macOS only')
+                   help='macOS only: enable attribution only after benchmark.py passed on this host')
+    args = p.parse_args(argv)
+    if linux:
+        reason = linux_unsupported_reason()
+        if reason:
+            p.error(reason)
+        if args.enable_observer:
+            p.error(OBSERVER_UNSUPPORTED)
+    elif sys.platform != 'darwin':
+        p.error('automated backup installation supports macOS, Debian, and Ubuntu only')
     if args.remote_host.startswith('-') or any(c.isspace() for c in args.remote_host):
         p.error('remote host must be a hostname or configured SSH alias')
     if not args.remote_repo.startswith('/') or '\n' in args.remote_repo or '\r' in args.remote_repo:
@@ -159,19 +400,27 @@ def main():
         p.error('run this installer with sudo-ask')
     os.umask(0o077)
     user = pwd.getpwnam(args.operator)
-    for path in (PREFIX, STATE, KEYS):
+    layout = LINUX if linux else MACOS
+    prefix, state, keys, config = layout.prefix, layout.state, layout.keys, layout.config
+    if linux:
+        age, age_keygen = linux_preflight(user, args.age or '/usr/bin/age',
+                                          args.age_keygen or '/usr/bin/age-keygen')
+    else:
+        age = args.age or shutil.which('age') or '/opt/homebrew/bin/age'
+        age_keygen = args.age_keygen or shutil.which('age-keygen') or '/opt/homebrew/bin/age-keygen'
+    for path in (prefix, state, keys):
         directory(path)
     print('Installing protected helpers and independent keys', flush=True)
-    for name in ('backup.py', 'observer.py', 'benchmark.py'):
-        write(PREFIX / name, (HERE / name).read_bytes(), 0o700)
-    write(PREFIX / 'age', Path(args.age).resolve().read_bytes(), 0o700)
-    write(PREFIX / 'age-keygen', Path(args.age_keygen).resolve().read_bytes(), 0o700)
-    identity = KEYS / 'recovery.agekey'
+    for name in layout.helpers:
+        write(prefix / name, (HERE / name).read_bytes(), 0o700)
+    write(prefix / 'age', Path(age).resolve().read_bytes(), 0o700)
+    write(prefix / 'age-keygen', Path(age_keygen).resolve().read_bytes(), 0o700)
+    identity = keys / 'recovery.agekey'
     if not identity.exists():
-        command([str(PREFIX / 'age-keygen'), '-o', str(identity)])
+        command([str(prefix / 'age-keygen'), '-o', str(identity)])
     validate_key(identity)
-    recipient = command([str(PREFIX / 'age-keygen'), '-y', str(identity)]).decode().strip()
-    sshkey = KEYS / 'mirror_ed25519'
+    recipient = command([str(prefix / 'age-keygen'), '-y', str(identity)]).decode().strip()
+    sshkey = keys / 'mirror_ed25519'
     if not sshkey.exists():
         command(['/usr/bin/ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-f', str(sshkey),
                  '-C', 'sudo-secretspec-backup'])
@@ -192,46 +441,54 @@ def main():
     # using the remote copy. Never display key bytes or put them in argv.
     remote_identity = remote_info['identity']
     remote_key = command(ssh + [shlex.join(['/bin/cat', remote_identity])])
-    with tempfile.TemporaryDirectory(prefix='.key-test-', dir=STATE) as tmp:
+    with tempfile.TemporaryDirectory(prefix='.key-test-', dir=state) as tmp:
         tmp = Path(tmp)
         key = tmp / 'remote.agekey'
         key.write_bytes(remote_key)
         challenge = os.urandom(32)
-        encrypted = command([str(PREFIX / 'age'), '-r', recipient], challenge)
+        encrypted = command([str(prefix / 'age'), '-r', recipient], challenge)
         for candidate in (identity, key):
-            if command([str(PREFIX / 'age'), '-d', '-i', str(candidate)], encrypted) != challenge:
+            if command([str(prefix / 'age'), '-d', '-i', str(candidate)], encrypted) != challenge:
                 raise RuntimeError('recovery key verification failed')
     print('Both recovery key copies passed the decryption challenge', flush=True)
     known = Path(user.pw_dir) / '.ssh/known_hosts'
-    write(KEYS / 'known_hosts', known.read_bytes())
+    write(keys / 'known_hosts', known.read_bytes())
     ssh_command = shlex.join(['/usr/bin/ssh', '-i', str(sshkey), '-o', 'IdentitiesOnly=yes',
          '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', '-o', 'StrictHostKeyChecking=yes',
-         '-o', 'UserKnownHostsFile=' + str(KEYS / 'known_hosts')])
-    health_dir = Path('/usr/local/var/run/sudo-secretspec-backup')
-    directory(Path('/usr/local/var'), 0o755)
-    directory(Path('/usr/local/var/run'), 0o755)
+         '-o', 'UserKnownHostsFile=' + str(keys / 'known_hosts')])
+    health_dir = layout.health.parent
+    if not linux:
+        directory(Path('/usr/local/var'), 0o755)
+        directory(Path('/usr/local/var/run'), 0o755)
     directory(health_dir, 0o755)
-    vault_user = pwd.getpwnam('_sudo_secretspec')
-    cfg = dict(vault='/var/db/sudo-secretspec', state=str(STATE), identity=str(identity),
-               recipient=recipient, age=str(PREFIX / 'age'), git='/usr/bin/git',
+    vault_user = pwd.getpwnam(layout.service_user)
+    cfg = dict(vault=str(layout.vault), state=str(state), identity=str(identity),
+               recipient=recipient, age=str(prefix / 'age'), git='/usr/bin/git',
                remote=remote + ':' + args.remote_repo, ssh_command=ssh_command,
-               health_file=str(health_dir / 'status.json'), min_free_bytes=1024 ** 3,
+               health_file=str(layout.health), min_free_bytes=1024 ** 3,
                vault_uid=vault_user.pw_uid, vault_gid=vault_user.pw_gid,
-               expected_databases=['secrets.db','broker-audit.sqlite3','broker-history.sqlite3'],
-               notify_argv=['/bin/launchctl','asuser',str(user.pw_uid),'/usr/bin/sudo','-u',args.operator,
-                   '/usr/bin/osascript','-e','on run argv\ndisplay notification (item 1 of argv) with title "Vault backup"\nend run'])
-    if CONFIG.exists():
-        validate_key(CONFIG)
-        prior_config = json.loads(CONFIG.read_text())
+               expected_databases=['secrets.db','broker-audit.sqlite3','broker-history.sqlite3'])
+    # Linux alerts go to syslog/journal only; there is no desktop notifier.
+    if not linux:
+        cfg['notify_argv'] = ['/bin/launchctl','asuser',str(user.pw_uid),'/usr/bin/sudo','-u',args.operator,
+            '/usr/bin/osascript','-e','on run argv\ndisplay notification (item 1 of argv) with title "Vault backup"\nend run']
+    if config.exists():
+        validate_key(config)
+        prior_config = json.loads(config.read_text())
         # Explicit offline-recovery evidence must survive service upgrades.
         # Never derive or advance this acknowledgement from the live vault.
         if 'audit_anchor' in prior_config:
             cfg['audit_anchor'] = prior_config['audit_anchor']
-    write(CONFIG, (json.dumps(cfg, indent=2) + '\n').encode())
-    logs = STATE / 'logs'
+    write(config, (json.dumps(cfg, indent=2) + '\n').encode())
+    if linux:
+        install_systemd(args.activate)
+        print(json.dumps({'installed': True, 'activated': args.activate, 'remote_key_decryption_verified': True,
+                          'service': UNIT, 'observer': 'unsupported on Linux'}))
+        return
+    logs = state / 'logs'
     directory(logs)
     label = 'com.djbclark.sudo-secretspec-backup'
-    plist = dict(Label=label, ProgramArguments=['/usr/bin/python3', '-I', str(PREFIX / 'backup.py'), 'watch'],
+    plist = dict(Label=label, ProgramArguments=['/usr/bin/python3', '-I', str(prefix / 'backup.py'), 'watch'],
                  RunAtLoad=True, KeepAlive=True, ThrottleInterval=30, Umask=0o077,
                  StandardOutPath=str(logs / 'backup.log'), StandardErrorPath=str(logs / 'backup-error.log'))
     target = Path('/Library/LaunchDaemons') / (label + '.plist')
@@ -240,7 +497,7 @@ def main():
     if args.activate:
         activate(label, target)
     if args.enable_observer:
-        benchmark = STATE / 'observer/benchmark.json'
+        benchmark = state / 'observer/benchmark.json'
         validate_key(benchmark)
         report = json.loads(benchmark.read_text())
         if not (report.get('passed') and report.get('coverage_verified') and
@@ -255,11 +512,11 @@ def main():
         # responsible identity. Discover it at install time, never pin a version.
         observer_python = str(Path(sys.executable).resolve())
         observer_plist = dict(plist, Label=observer_label,
-            ProgramArguments=[observer_python, '-I', str(PREFIX / 'observer.py'), 'observe'],
+            ProgramArguments=[observer_python, '-I', str(prefix / 'observer.py'), 'observe'],
             StandardOutPath=str(logs / 'observer.log'), StandardErrorPath=str(logs / 'observer-error.log'))
         observer_target = Path('/Library/LaunchDaemons') / (observer_label + '.plist')
         write(observer_target, plistlib.dumps(observer_plist), 0o644)
-        health = STATE / 'observer/health.json'
+        health = state / 'observer/health.json'
         previous_mtime = health.stat().st_mtime_ns if health.exists() else None
         activate(observer_label, observer_target)
         try:

@@ -27,7 +27,8 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Cmd {
-    /// Encrypted whole-vault backup status, capture, and isolated recovery (0.21.1-sudo.6+, macOS).
+    /// Encrypted whole-vault backup status, capture, and isolated recovery (macOS 0.21.1-sudo.6+;
+    /// Linux and NixOS 0.21.1-sudo.10+).
     ///
     /// Requires explicit backup setup; installing the package never creates keys,
     /// schedules a backup, or provisions a remote mirror. Backup failures are
@@ -503,12 +504,6 @@ fn main() {
 
 fn backup_command(command: BackupCmd) {
     use sudo_secretspec_cli::backup;
-    if platform::host() != platform::Host::MacOs {
-        eprintln!(
-            "sudo-secretspec backup: automated backup integration currently supports macOS only (0.21.1-sudo.6+)"
-        );
-        std::process::exit(2);
-    }
     if matches!(command, BackupCmd::Status) {
         match backup::read_health() {
             Ok(health) => {
@@ -585,16 +580,7 @@ fn backup_command(command: BackupCmd) {
         eprintln!("backup unavailable: {message}");
         std::process::exit(2);
     }
-    let status = Command::new("/usr/bin/python3")
-        .env_clear()
-        .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
-        .env("HOME", "/var/root")
-        .arg("-I")
-        .arg(backup::HELPER_PATH)
-        .arg("--config")
-        .arg(backup::CONFIG_PATH)
-        .args(helper_args)
-        .status();
+    let status = backup::helper_command(platform::host(), &helper_args).status();
     match status {
         Ok(s) => std::process::exit(s.code().unwrap_or(1)),
         Err(_) => {

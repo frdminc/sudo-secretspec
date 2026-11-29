@@ -2,18 +2,21 @@
 //!
 //! Every path the boundary trusts lives here, in one place, so a reviewer can
 //! read the whole platform surface at once. The defaults are chosen by
-//! `target_os`; three of them can be replaced **at compile time** through an
+//! `target_os`; five of them can be replaced **at compile time** through an
 //! environment variable read by `option_env!`:
 //!
-//! | variable                          | replaces        |
-//! |-----------------------------------|-----------------|
-//! | `SUDO_SECRETSPEC_SUDO`            | [`SUDO`]        |
-//! | `SUDO_SECRETSPEC_BROKER_PATH`     | [`BROKER_PATH`] |
-//! | `SUDO_SECRETSPEC_CONFIG_PATH`     | [`CONFIG_PATH`] |
+//! | variable                          | replaces               |
+//! |-----------------------------------|------------------------|
+//! | `SUDO_SECRETSPEC_SUDO`            | [`SUDO`]               |
+//! | `SUDO_SECRETSPEC_BROKER_PATH`     | [`BROKER_PATH`]        |
+//! | `SUDO_SECRETSPEC_CONFIG_PATH`     | [`CONFIG_PATH`]        |
+//! | `SUDO_SECRETSPEC_BACKUP_HELPER`   | [`BACKUP_HELPER_PATH`] |
+//! | `SUDO_SECRETSPEC_BACKUP_PYTHON`   | [`BACKUP_PYTHON`]      |
 //!
 //! Compile time, not run time, on purpose. These paths decide which binary the
-//! public client hands to `sudo` and which file the root-adjacent broker
-//! believes is its configuration; letting the *caller's* environment choose
+//! public client hands to `sudo`, which program it runs as root for backups,
+//! and which file the root-adjacent broker believes is its configuration;
+//! letting the *caller's* environment choose
 //! either would hand the unprivileged side control of the boundary. A packager
 //! (the NixOS flake does this) bakes them into the binary instead.
 //!
@@ -55,6 +58,10 @@ const fn pick(override_value: Option<&'static str>, default: &'static str) -> &'
 #[allow(dead_code)] // superseded by the test-boundary layout when that feature is on
 mod os {
     pub const SUDO: &str = "/usr/bin/sudo";
+    pub const BACKUP_HELPER_PATH: &str = "/usr/local/libexec/sudo-secretspec-backup/backup.py";
+    pub const BACKUP_CONFIG_PATH: &str = "/usr/local/etc/sudo-secretspec-backup.json";
+    pub const BACKUP_HEALTH_PATH: &str = "/usr/local/var/run/sudo-secretspec-backup/status.json";
+    pub const ROOT_HOME: &str = "/var/root";
     pub const PREFIX: &str = "/usr/local";
     pub const BROKER_PATH: &str = "/usr/local/libexec/sudo-secretspec";
     pub const CONFIG_PATH: &str = "/usr/local/etc/sudo-secretspec.toml";
@@ -77,6 +84,11 @@ mod os {
 #[cfg(target_os = "linux")]
 mod os {
     pub const SUDO: &str = "/usr/bin/sudo";
+    pub const BACKUP_HELPER_PATH: &str = "/usr/libexec/sudo-secretspec-backup/backup.py";
+    pub const BACKUP_CONFIG_PATH: &str = "/etc/sudo-secretspec-backup.json";
+    /// `/run` is emptied at boot; backup setup recreates the parent directory.
+    pub const BACKUP_HEALTH_PATH: &str = "/run/sudo-secretspec-backup/status.json";
+    pub const ROOT_HOME: &str = "/root";
     pub const PREFIX: &str = "/usr";
     pub const BROKER_PATH: &str = "/usr/libexec/sudo-secretspec";
     pub const CONFIG_PATH: &str = "/etc/sudo-secretspec.toml";
@@ -95,6 +107,29 @@ mod os {
 
 /// Absolute path to `sudo`; never resolved through `PATH`.
 pub const SUDO: &str = pick(option_env!("SUDO_SECRETSPEC_SUDO"), os::SUDO);
+
+/// Program that runs the backup helper as root; never resolved through `PATH`.
+/// Both supported system layouts ship it here; NixOS packages bake a store path.
+pub const BACKUP_PYTHON: &str = pick(
+    option_env!("SUDO_SECRETSPEC_BACKUP_PYTHON"),
+    "/usr/bin/python3",
+);
+
+/// The backup helper the client runs as root. A packaged override must name a
+/// regular file reached without any symlink, as the reader refuses to follow one.
+pub const BACKUP_HELPER_PATH: &str = pick(
+    option_env!("SUDO_SECRETSPEC_BACKUP_HELPER"),
+    os::BACKUP_HELPER_PATH,
+);
+
+/// Protected backup configuration and the public, secret-free health record.
+/// Not overridable. Like the helper default, these are not relocated by the
+/// test boundary: backup setup is a separate, explicit step.
+pub const BACKUP_CONFIG_PATH: &str = os::BACKUP_CONFIG_PATH;
+pub const BACKUP_HEALTH_PATH: &str = os::BACKUP_HEALTH_PATH;
+
+/// `HOME` for the backup helper.
+pub const ROOT_HOME: &str = os::ROOT_HOME;
 
 /// The test boundary (cargo feature `test-boundary`, off in every release
 /// build) relocates the whole layout to its own prefix and service identity,
@@ -159,7 +194,10 @@ const _: () = {
         false
     }
     assert!(
-        !contains_test_marker(BROKER_PATH) && !contains_test_marker(CONFIG_PATH),
+        !contains_test_marker(BROKER_PATH)
+            && !contains_test_marker(CONFIG_PATH)
+            && !contains_test_marker(BACKUP_HELPER_PATH)
+            && !contains_test_marker(BACKUP_PYTHON),
         "production build resolved to the test boundary"
     );
 };
@@ -288,6 +326,18 @@ pub fn secure_path(host: Host) -> &'static str {
         Host::MacOs => MACOS_SECURE_PATH,
         Host::NixOs => NIXOS_SECURE_PATH,
         Host::Linux => LINUX_SECURE_PATH,
+    }
+}
+
+/// `PATH` for the root backup helper on `host`. The helper takes `git`, `age`
+/// and `ssh` from its protected configuration; this covers what they spawn.
+/// Narrower than [`secure_path`] on ordinary Linux: nothing under `/usr/local`.
+#[must_use]
+pub fn backup_helper_path_env(host: Host) -> &'static str {
+    match host {
+        Host::MacOs => MACOS_SECURE_PATH,
+        Host::NixOs => NIXOS_SECURE_PATH,
+        Host::Linux => "/usr/sbin:/usr/bin:/sbin:/bin",
     }
 }
 

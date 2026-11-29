@@ -13,9 +13,11 @@ Use this policy in `AGENTS.md`, skills, runbooks, and autonomous-agent prompts f
 - Report only the non-secret error and request operator action for boundary installation or repair.
 - Normal broker-mediated credential operations are autonomous when the installed sudoers policy allows them.
 
-## Backup operations (0.21.1-sudo.6+, macOS)
+## Backup operations
 
-The unreleased `sudo-secretspec backup status` command reads only the protected
+The macOS service ships from 0.21.1-sudo.6. Integrated Linux capture, status and isolated restore target 0.21.1-sudo.10 (unreleased).
+
+The `sudo-secretspec backup status` command reads only the protected
 non-secret health summary. Report backup advisories from `doctor` to the
 operator and continue otherwise healthy credential operations. Never treat
 `BACKUP_NOT_CONFIGURED`, `BACKUP_UNHEALTHY`, `BACKUP_STALE`, or

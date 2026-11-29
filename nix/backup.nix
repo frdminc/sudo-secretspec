@@ -1,0 +1,340 @@
+# Declarative encrypted vault backups (0.21.1-sudo.10+): the NixOS counterpart
+# of `sudo-secretspec/backup/install.py`, running the same unmodified
+# `backup.py` shipped inside the package.
+#
+# Opt-in through `services.sudo-secretspec.backup.enable`. Nothing here is
+# declared while that is false.
+#
+# Nothing secret enters the Nix store. The module takes *paths* to private keys
+# and the public age recipient (or derives it on the host). The protected
+# configuration, `/etc/sudo-secretspec-backup.json`, is assembled on the host by
+# a oneshot unit because it also needs the service account's numeric ids, which
+# NixOS allocates at activation. It is a regular root-owned 0600 file (the
+# client refuses a symlink, so `environment.etc`'s default cannot be used), it
+# exists only while that unit is active, and it is rebuilt on every boot.
+#
+# The module does not create keys, trust a host key, or bootstrap the mirror:
+# those are explicit operator actions.
+{
+  config,
+  lib,
+  pkgs,
+  ...
+}:
+
+let
+  cfg = config.services.sudo-secretspec;
+  backup = cfg.backup;
+  inherit (lib) mkOption mkEnableOption mkIf optionalAttrs types;
+
+  # Fixed: the client compiles in the configuration and health paths.
+  configPath = "/etc/sudo-secretspec-backup.json";
+  stateDir = "/var/lib/sudo-secretspec-backup";
+  healthDir = "/run/sudo-secretspec-backup";
+  keyDir = "/root/.config/sudo-secretspec-backup";
+
+  # The same immutable store paths the client was compiled to execute.
+  helper = "${cfg.package}/${cfg.package.passthru.backupHelper}";
+  python = cfg.package.passthru.backupPython;
+
+  # git hands this string to a shell, hence the quoting.
+  sshCommand = lib.escapeShellArgs [
+    "${config.programs.ssh.package}/bin/ssh"
+    "-i"
+    backup.sshIdentityFile
+    "-o"
+    "IdentitiesOnly=yes"
+    "-o"
+    "BatchMode=yes"
+    "-o"
+    "ConnectTimeout=10"
+    "-o"
+    "StrictHostKeyChecking=yes"
+    "-o"
+    "UserKnownHostsFile=${backup.knownHostsFile}"
+  ];
+
+  # Everything in the configuration that is known at evaluation time. This file
+  # is world-readable in the store: paths and public values only.
+  template = (pkgs.formats.json { }).generate "sudo-secretspec-backup-template.json" (
+    {
+      vault = cfg.vault;
+      state = stateDir;
+      identity = backup.identityFile;
+      age = "${pkgs.age}/bin/age";
+      git = "${pkgs.gitMinimal}/bin/git";
+      remote = backup.remote;
+      ssh_command = sshCommand;
+      health_file = "${healthDir}/status.json";
+      min_free_bytes = backup.minFreeBytes;
+      snapshot_memory_limit_bytes = backup.snapshotMemoryLimitBytes;
+      expected_databases = [
+        "secrets.db"
+        "broker-audit.sqlite3"
+        "broker-history.sqlite3"
+      ];
+    }
+    // optionalAttrs (backup.auditAnchorFile != null) { audit_anchor = backup.auditAnchorFile; }
+    // optionalAttrs (backup.notifyCommand != [ ]) { notify_argv = backup.notifyCommand; }
+  );
+
+  # An absolute runtime path, outside both the world-readable store and the
+  # vault (a key inside the vault would be captured into its own backup).
+  hostPath =
+    path:
+    lib.hasPrefix "/" path
+    && !(lib.hasInfix "\n" path)
+    && !(lib.hasPrefix "${builtins.storeDir}/" path)
+    && !(lib.hasInfix "/../" "${path}/")
+    && !(lib.hasPrefix "${cfg.vault}/" path);
+
+  pathAssertion = name: path: {
+    assertion = hostPath path;
+    message = "services.sudo-secretspec.backup.${name} must be an absolute path on the host, outside ${builtins.storeDir} and outside the vault.";
+  };
+in
+{
+  options.services.sudo-secretspec.backup = {
+    enable = mkEnableOption "encrypted, append-only backups of the sudo-secretspec vault (0.21.1-sudo.10+)";
+
+    remote = mkOption {
+      type = types.str;
+      example = "backup@mirror.example.net:/srv/backup/vault.git";
+      description = ''
+        Git remote that receives every encrypted snapshot (0.21.1-sudo.10+):
+        an SSH `user@host:/path` or `ssh://` URL, or an absolute local path.
+        Create it as a bare repository beforehand, with
+        `receive.denyDeletes` and `receive.denyNonFastForwards` set to `true`.
+        The value is stored in the world-readable Nix store, so it must not
+        carry a password or token.
+      '';
+    };
+
+    recipient = mkOption {
+      type = types.nullOr types.str;
+      default = null;
+      example = "age1qqqsyqcyq5rqwzqfpg9scrgwpugpzysnzs23v9ccrydpk8qarc0sjxs63r";
+      description = ''
+        Public age (or SSH) recipient that snapshots are encrypted to
+        (0.21.1-sudo.10+). When null it is derived on the host from
+        `identityFile`. Set it to keep the private identity off this machine
+        until a restore.
+      '';
+    };
+
+    identityFile = mkOption {
+      type = types.str;
+      default = "${keyDir}/recovery.agekey";
+      description = ''
+        Path on the host to the private age identity used by
+        `sudo-secretspec backup restore` (0.21.1-sudo.10+). A root-owned file
+        that group and others cannot access. Give a string, never a Nix path
+        literal, which would copy the key into the store. Keep an independent
+        copy off this machine: without it no snapshot can be decrypted.
+      '';
+    };
+
+    sshIdentityFile = mkOption {
+      type = types.str;
+      default = "${keyDir}/mirror_ed25519";
+      description = ''
+        Path on the host to the private SSH key for the mirror
+        (0.21.1-sudo.10+), root-owned and inaccessible to group and others.
+        Unused when `remote` is a local path.
+      '';
+    };
+
+    knownHostsFile = mkOption {
+      type = types.str;
+      default = "${keyDir}/known_hosts";
+      description = ''
+        Path on the host to the `known_hosts` file that pins the mirror's host
+        key (0.21.1-sudo.10+). Host key checking is always strict.
+      '';
+    };
+
+    auditAnchorFile = mkOption {
+      type = types.nullOr types.str;
+      default = null;
+      description = ''
+        Path on the host to an explicit offline-recovery audit anchor
+        (0.21.1-sudo.10+). Root-owned, mode 0600, in root-controlled
+        directories, outside the vault. Leave null unless a recovery produced
+        one.
+      '';
+    };
+
+    minFreeBytes = mkOption {
+      type = types.ints.unsigned;
+      default = 1073741824;
+      description = "Free space required on the state filesystem before a capture (0.21.1-sudo.10+).";
+    };
+
+    snapshotMemoryLimitBytes = mkOption {
+      type = types.ints.positive;
+      default = 536870912;
+      description = "Largest database captured through the in-memory snapshot (0.21.1-sudo.10+).";
+    };
+
+    notifyCommand = mkOption {
+      type = types.listOf types.str;
+      default = [ ];
+      description = ''
+        Optional command run as root with one incident message appended
+        (0.21.1-sudo.10+). Incidents always reach the journal. The arguments
+        are stored in the world-readable Nix store, so they must hold no
+        credential.
+      '';
+    };
+  };
+
+  config = mkIf backup.enable {
+    assertions = [
+      {
+        assertion = cfg.enable;
+        message = "services.sudo-secretspec.backup needs services.sudo-secretspec.enable.";
+      }
+      {
+        assertion = cfg.vault != stateDir;
+        message = "services.sudo-secretspec.vault must differ from the backup state directory (${stateDir}).";
+      }
+      (pathAssertion "identityFile" backup.identityFile)
+      (pathAssertion "sshIdentityFile" backup.sshIdentityFile)
+      (pathAssertion "knownHostsFile" backup.knownHostsFile)
+      {
+        assertion = backup.auditAnchorFile == null || hostPath backup.auditAnchorFile;
+        message = "services.sudo-secretspec.backup.auditAnchorFile must be an absolute path on the host, outside ${builtins.storeDir} and outside the vault.";
+      }
+      {
+        assertion =
+          backup.remote != ""
+          && !(lib.hasPrefix "-" backup.remote)
+          && !(lib.hasInfix "\n" backup.remote)
+          # `scheme://user:password@host`, or any userinfo on HTTP(S).
+          && builtins.match "[A-Za-z][A-Za-z0-9+.-]*://[^/@]*:[^/]*@.*" backup.remote == null
+          && builtins.match "[Hh][Tt][Tt][Pp][Ss]?://[^/]*@.*" backup.remote == null;
+        message = "services.sudo-secretspec.backup.remote must be a git remote without an embedded password or token.";
+      }
+      {
+        assertion =
+          backup.recipient == null
+          || builtins.match "(age1[0-9a-z]+|ssh-(ed25519|rsa) [^\n]+)" backup.recipient != null;
+        message = "services.sudo-secretspec.backup.recipient must be a public `age1…` or SSH recipient, never a private identity.";
+      }
+    ];
+
+    # Recreated on every boot, so the public health parent survives reboots even
+    # before the services run.
+    systemd.tmpfiles.rules = [
+      "d ${stateDir} 0700 root root -"
+      "d ${healthDir} 0755 root root -"
+    ];
+
+    systemd.services.sudo-secretspec-backup-config = {
+      description = "sudo-secretspec protected backup configuration";
+      wantedBy = [ "multi-user.target" ];
+      after = [ "systemd-tmpfiles-setup.service" ];
+      path = [
+        pkgs.age
+        pkgs.coreutils
+        pkgs.getent
+        pkgs.jq
+      ];
+      serviceConfig = {
+        Type = "oneshot";
+        RemainAfterExit = true;
+        UMask = "0077";
+      };
+      script = ''
+        set -euo pipefail
+
+        fail() {
+          echo "sudo-secretspec backup: $1" >&2
+          exit 1
+        }
+
+        # A key that is present must be private. A symlink (as secret managers
+        # create) is followed, but never into the world-readable store.
+        check_private_key() {
+          local path=$1 real owner mode
+          [[ -e $path ]] || return 0
+          real=$(realpath -e -- "$path")
+          [[ $real != ${builtins.storeDir}/* ]] || fail "private key resolves into the Nix store: $path"
+          [[ -f $real ]] || fail "private key is not a regular file: $path"
+          read -r owner mode < <(stat -c '%u %a' -- "$real")
+          [[ $owner == 0 ]] && (( (8#$mode & 8#077) == 0 )) \
+            || fail "private key must be root-owned and inaccessible to group and others: $path"
+        }
+        identity=${lib.escapeShellArg backup.identityFile}
+        check_private_key "$identity"
+        check_private_key ${lib.escapeShellArg backup.sshIdentityFile}
+
+        recipient=${lib.escapeShellArg (toString backup.recipient)}
+        if [[ -z $recipient ]]; then
+          [[ -f $identity ]] \
+            || fail "no recovery identity at $identity; create it or set services.sudo-secretspec.backup.recipient"
+          recipient=$(age-keygen -y "$identity")
+        fi
+
+        install -d -m 0700 -o root -g root ${stateDir}
+        install -d -m 0755 -o root -g root ${healthDir}
+
+        vault_uid=$(id -u ${lib.escapeShellArg cfg.serviceUser})
+        vault_gid=$(getent group ${lib.escapeShellArg cfg.serviceGroup} | cut -d: -f3)
+
+        temporary=$(mktemp /etc/.sudo-secretspec-backup.XXXXXX)
+        trap 'rm -f -- "$temporary"' EXIT
+        jq --arg recipient "$recipient" --argjson uid "$vault_uid" --argjson gid "$vault_gid" \
+          '. + {recipient: $recipient, vault_uid: $uid, vault_gid: $gid}' \
+          ${template} > "$temporary"
+        chown root:root "$temporary"
+        chmod 0600 "$temporary"
+        mv -fT -- "$temporary" ${configPath}
+      '';
+      # Disabling backups stops this unit, which removes what it wrote. Keys,
+      # state and history are never deleted.
+      preStop = ''
+        rm -f -- ${configPath}
+      '';
+    };
+
+    systemd.services.sudo-secretspec-backup = {
+      description = "sudo-secretspec encrypted vault backups";
+      wantedBy = [ "multi-user.target" ];
+      wants = [ "network-online.target" ];
+      requires = [ "sudo-secretspec-backup-config.service" ];
+      after = [
+        "network-online.target"
+        "sudo-secretspec-backup-config.service"
+      ];
+      # The helper reads its configuration once, at start.
+      restartTriggers = [
+        template
+        (toString backup.recipient)
+      ];
+      startLimitIntervalSec = 0;
+      # The same settings as the unit the Debian/Ubuntu installer writes.
+      serviceConfig = {
+        Type = "simple";
+        ExecStart = "${python} -I ${helper} --config ${configPath} watch";
+        Restart = "always";
+        RestartSec = 30;
+        UMask = "0077";
+        NoNewPrivileges = true;
+        PrivateTmp = true;
+        ProtectSystem = "full";
+        ProtectHome = "read-only";
+        ProtectKernelTunables = true;
+        ProtectKernelModules = true;
+        ProtectControlGroups = true;
+        RestrictSUIDSGID = true;
+        LockPersonality = true;
+      }
+      # A local mirror may live under a directory `ProtectHome` makes
+      # read-only. `-`: an absent mirror must not stop local capture.
+      // optionalAttrs (lib.hasPrefix "/" backup.remote) {
+        ReadWritePaths = [ "-${backup.remote}" ];
+      };
+    };
+  };
+}

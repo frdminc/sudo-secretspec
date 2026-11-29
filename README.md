@@ -29,7 +29,9 @@ upstream documentation carry a `0.22+` label even though this fork is stamped
 `secretspec` CLI reference, is kept unchanged in this tree at
 [`secretspec/README.md`](secretspec/README.md).
 
-## Independent encrypted backups (0.21.1-sudo.6+, macOS)
+## Independent encrypted backups
+
+The macOS service ships from 0.21.1-sudo.6. Integrated Linux capture, status and isolated restore target 0.21.1-sudo.10 (unreleased).
 
 The downstream companion adds opt-in whole-vault backups with encrypted local
 Git history, an append-only SSH mirror, hourly and filesystem-change capture,
@@ -52,6 +54,8 @@ macOS, through the Homebrew tap (the bottle is built on a GitHub macOS runner):
 ```bash
 brew install frdminc/sudo-secretspec/sudo-secretspec
 ```
+
+For the upcoming 0.21.1-sudo.10 release, Debian/Ubuntu amd64 and arm64 packages include the `secretspec` engine and broker installer media. On NixOS, the flake exposes the engine as `#secretspec` and the broker as `#sudo-secretspec`. Enable `services.sudo-secretspec.cli.enable` to install the engine alongside a declared broker. [Debian package instructions](packaging/README.md#debian-packages-target-0211-sudo10-unreleased) · [NixOS module](nix/module.nix)
 
 Linux x86_64 (Debian 12/13, Ubuntu 24.04 or newer): extract
 `sudo-secretspec-<version>-x86_64-unknown-linux-gnu.tar.gz` from the

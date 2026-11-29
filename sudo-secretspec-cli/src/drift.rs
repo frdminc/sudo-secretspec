@@ -1416,14 +1416,22 @@ pub fn inspect_for_host(host: Host, layout: &Layout, opts: &InspectOptions) -> R
     Report::from_findings(findings)
 }
 
-/// Backup health belongs to the canonical macOS installation, not to whichever
+/// Backup health belongs to the canonical installation, not to whichever
 /// alternate config or isolated test vault a caller is inspecting. In
 /// particular, a fixture must never read health from the machine running CI.
+/// NixOS has no `doctor`; `backup status` reports health there.
 fn backup_health_is_for_layout(host: Host, layout: &Layout) -> bool {
-    host == Host::MacOs
-        && layout.config == Path::new(platform::CONFIG_PATH)
-        && layout.client == Path::new("/usr/local/bin/sudo-secretspec")
-        && layout.broker == Path::new("/usr/local/libexec/sudo-secretspec")
+    let (client, broker) = match host {
+        Host::MacOs => (
+            "/usr/local/bin/sudo-secretspec",
+            "/usr/local/libexec/sudo-secretspec",
+        ),
+        Host::Linux => ("/usr/bin/sudo-secretspec", "/usr/libexec/sudo-secretspec"),
+        Host::NixOs => return false,
+    };
+    layout.config == Path::new(platform::CONFIG_PATH)
+        && layout.client == Path::new(client)
+        && layout.broker == Path::new(broker)
 }
 
 #[cfg(test)]
@@ -1660,6 +1668,14 @@ service_group = "{group}"
         assert!(!backup_health_is_for_layout(Host::NixOs, &layout));
         layout.config = tmp.path().join("alternate.toml");
         assert!(!backup_health_is_for_layout(Host::MacOs, &layout));
+        layout.config = platform::CONFIG_PATH.into();
+        layout.client = "/usr/bin/sudo-secretspec".into();
+        layout.broker = "/usr/libexec/sudo-secretspec".into();
+        assert!(backup_health_is_for_layout(Host::Linux, &layout));
+        assert!(!backup_health_is_for_layout(Host::MacOs, &layout));
+        assert!(!backup_health_is_for_layout(Host::NixOs, &layout));
+        layout.config = tmp.path().join("alternate.toml");
+        assert!(!backup_health_is_for_layout(Host::Linux, &layout));
     }
 
     fn findings_for<'a>(report: &'a Report, path: &Path) -> Vec<&'a str> {

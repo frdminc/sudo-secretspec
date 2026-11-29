@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import ctypes
 import datetime
+import errno
 import fcntl
 import hashlib
 import json
@@ -15,6 +17,7 @@ import shutil
 import signal
 import sqlite3
 import stat
+import struct
 import subprocess
 import sys
 import syslog
@@ -25,7 +28,11 @@ import uuid
 
 DATABASES = ('secrets.db', 'broker-audit.sqlite3', 'broker-history.sqlite3')
 REQUIRED = ('secretspec.toml', 'secrets.db', 'broker-audit.sqlite3')
-DEFAULT_CONFIG = '/usr/local/etc/sudo-secretspec-backup.json'
+LINUX = sys.platform.startswith('linux')
+DEFAULT_CONFIG = ('/etc/sudo-secretspec-backup.json' if LINUX
+                  else '/usr/local/etc/sudo-secretspec-backup.json')
+DEFAULT_AGE = ('/usr/libexec/sudo-secretspec-backup/age' if LINUX
+               else '/usr/local/libexec/sudo-secretspec-backup/age')
 
 
 class BackupError(Exception):
@@ -415,7 +422,7 @@ class Backup:
         self.status = json.loads(self.status_path.read_text()) if self.status_path.exists() else {'format': 1}
         self.capture_inventory = None
         self.git = cfg.get('git', '/usr/bin/git')
-        self.age = cfg.get('age', '/usr/local/libexec/sudo-secretspec-backup/age')
+        self.age = cfg.get('age', DEFAULT_AGE)
         self.git_env = dict(os.environ, GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_GLOBAL='/dev/null',
                             GIT_TERMINAL_PROMPT='0')
         for key in list(self.git_env):
@@ -564,6 +571,14 @@ class Backup:
             lock.close()
 
 
+def vault_identity(vault):
+    try:
+        info = Path(vault).lstat()
+        return info.st_dev, info.st_ino
+    except FileNotFoundError:
+        return None
+
+
 class VnodeWatch:
     """Watch file content as well as directory entries, and retain parent watch."""
     def __init__(self, vault):
@@ -575,11 +590,7 @@ class VnodeWatch:
         self.refresh()
 
     def vault_identity(self):
-        try:
-            info = self.vault.lstat()
-            return info.st_dev, info.st_ino
-        except FileNotFoundError:
-            return None
+        return vault_identity(self.vault)
 
     def refresh(self):
         for fd in self.fds:
@@ -616,10 +627,130 @@ class VnodeWatch:
         self.queue.close()
 
 
+# <sys/inotify.h>; identical on every Linux architecture.
+IN_MODIFY = 0x00000002
+IN_ATTRIB = 0x00000004
+IN_MOVED_FROM = 0x00000040
+IN_MOVED_TO = 0x00000080
+IN_CREATE = 0x00000100
+IN_DELETE = 0x00000200
+IN_DELETE_SELF = 0x00000400
+IN_MOVE_SELF = 0x00000800
+IN_UNMOUNT = 0x00002000
+IN_Q_OVERFLOW = 0x00004000
+IN_IGNORED = 0x00008000
+IN_DONT_FOLLOW = 0x02000000
+# Never subscribe to access, open or close: capture itself opens every vault
+# file, so those events would make each capture schedule the next one.
+INOTIFY_MASK = (IN_MODIFY | IN_ATTRIB | IN_MOVED_FROM | IN_MOVED_TO | IN_CREATE |
+                IN_DELETE | IN_DELETE_SELF | IN_MOVE_SELF)
+INOTIFY_EVENT = struct.Struct('iIII')  # wd, mask, cookie, name length
+# One poll drains at most this many buffers, so a continuous writer cannot hold
+# the scheduler inside poll(); anything left is reported by the next poll.
+INOTIFY_READ_BYTES = 64 * 1024
+INOTIFY_MAX_READS = 16
+
+
+class InotifyWatch:
+    """Linux counterpart of VnodeWatch, with the same refresh/poll contract."""
+    def __init__(self, vault):
+        self.vault = Path(vault)
+        try:
+            libc = ctypes.CDLL(None, use_errno=True)
+            self._init = libc.inotify_init1
+            self._add = libc.inotify_add_watch
+        except (OSError, AttributeError):
+            raise BackupError('CHANGE_WATCH_UNAVAILABLE') from None
+        self._init.argtypes = [ctypes.c_int]
+        self._add.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_uint32]
+        self.fd = None
+        self.parent_wd = None
+        self.identity = None
+        self.refresh()
+
+    def vault_identity(self):
+        return vault_identity(self.vault)
+
+    def tree(self):
+        """Yield the vault parent, the vault, then entries, directories before listing."""
+        yield self.vault.parent
+        if not self.vault.is_dir() or self.vault.is_symlink():
+            return
+        yield self.vault
+
+        def failed(error):
+            if error.errno not in (errno.ENOENT, errno.ENOTDIR):
+                raise error
+        for directory, dirs, files in os.walk(self.vault, onerror=failed, followlinks=False):
+            for name in dirs + files:
+                yield Path(directory) / name
+
+    def refresh(self):
+        # IN_NONBLOCK and IN_CLOEXEC share their values with the open flags.
+        fd = self._init(os.O_NONBLOCK | os.O_CLOEXEC)
+        if fd < 0:
+            raise BackupError('CHANGE_WATCH_FAILED')
+        try:
+            identity = self.vault_identity()
+            parent_wd = None
+            for path in self.tree():
+                wd = self._add(fd, os.fsencode(path), INOTIFY_MASK | IN_DONT_FOLLOW)
+                if wd < 0:
+                    # A path that vanished is a change the parent watch or the
+                    # post-capture inventory reports. Anything else, notably an
+                    # exhausted watch limit, would leave silent blind spots.
+                    if ctypes.get_errno() in (errno.ENOENT, errno.ENOTDIR):
+                        continue
+                    raise BackupError('CHANGE_WATCH_FAILED')
+                if path == self.vault.parent:
+                    parent_wd = wd
+        except BaseException:
+            os.close(fd)
+            raise
+        self.close()
+        self.fd, self.parent_wd, self.identity = fd, parent_wd, identity
+
+    def poll(self, timeout):
+        poller = select.poll()
+        poller.register(self.fd, select.POLLIN)
+        if not poller.poll(int(timeout * 1000)):
+            return False
+        changed = parent_changed = False
+        for _ in range(INOTIFY_MAX_READS):
+            try:
+                data = os.read(self.fd, INOTIFY_READ_BYTES)
+            except BlockingIOError:
+                break
+            offset = 0
+            while offset < len(data):
+                wd, mask, _cookie, length = INOTIFY_EVENT.unpack_from(data, offset)
+                offset += INOTIFY_EVENT.size + length
+                if mask & (IN_Q_OVERFLOW | IN_UNMOUNT):
+                    changed = True  # events were lost, or the filesystem left
+                elif wd == self.parent_wd:
+                    parent_changed = True
+                elif not mask & IN_IGNORED:  # bookkeeping after a removed watch
+                    changed = True
+        # /var/lib is busy. Parent changes matter only if our vault's identity
+        # changed; file/directory events inside the vault always trigger.
+        return changed or (parent_changed and self.vault_identity() != self.identity)
+
+    def close(self):
+        if self.fd is not None:
+            os.close(self.fd)
+            self.fd = None
+
+
+def change_watcher(vault):
+    if hasattr(select, 'kqueue'):
+        return VnodeWatch(vault)
+    if sys.platform.startswith('linux'):
+        return InotifyWatch(vault)
+    raise BackupError('VNODE_WATCH_UNAVAILABLE')
+
+
 def watch(backup):
-    if not hasattr(select, 'kqueue'):
-        raise BackupError('VNODE_WATCH_UNAVAILABLE')
-    watcher = VnodeWatch(backup.cfg['vault'])
+    watcher = change_watcher(backup.cfg['vault'])
     running = True
     def stop(*args):
         nonlocal running
@@ -678,7 +809,7 @@ def restore(cfg, revision, destination, *, repo=None):
         encrypted.write_bytes(run([cfg.get('git', '/usr/bin/git'), '-C', str(repo or state / 'history'),
                                    'show', revision + ':vault.tar.age']))
         archive = tmp / 'vault.tar'
-        run([cfg.get('age', '/usr/local/libexec/sudo-secretspec-backup/age'), '-d',
+        run([cfg.get('age', DEFAULT_AGE), '-d',
              '-i', cfg['identity'], '-o', str(archive), str(encrypted)])
         extracted = tmp / 'extracted'
         extracted.mkdir(mode=0o700)

@@ -69,6 +69,19 @@
       start_all()
       machine.wait_for_unit("multi-user.target")
 
+      # ---- backups and the user CLI are opt-in ------------------------------
+      # `backup-test.nix` covers the enabled side. Here neither is configured,
+      # so nothing of theirs may exist.
+      for absent in [
+          "systemctl cat sudo-secretspec-backup.service",
+          "systemctl cat sudo-secretspec-backup-config.service",
+          "test -e /etc/sudo-secretspec-backup.json",
+          "test -e /var/lib/sudo-secretspec-backup",
+          "test -e /run/sudo-secretspec-backup",
+          "command -v secretspec",
+      ]:
+          machine.fail(absent)
+
       # ---- the emitted policy, verbatim ------------------------------------
       # `security.sudo.extraConfig` lands in /etc/sudoers, appended LAST (after
       # the `%wheel` extraRules block in /etc/sudoers.d), so our NOPASSWD grants

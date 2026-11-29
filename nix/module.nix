@@ -74,8 +74,25 @@ let
   manifest = "${cfg.vault}/secretspec.toml";
 in
 {
+  # Opt-in encrypted vault backups (`services.sudo-secretspec.backup`).
+  imports = [ ./backup.nix ];
+
   options.services.sudo-secretspec = {
     enable = mkEnableOption "the sudo-secretspec privilege boundary (sudo + sudoers, no daemon)";
+
+    cli = {
+      enable = mkEnableOption "the fork's `secretspec` user CLI on the system path (0.21.1-sudo.10+)";
+
+      package = mkOption {
+        type = types.package;
+        default = self.packages.${pkgs.stdenv.hostPlatform.system}.secretspec;
+        defaultText = lib.literalExpression "sudo-secretspec.packages.\${system}.secretspec";
+        description = ''
+          The `secretspec` user CLI build (0.21.1-sudo.10+). It runs as the
+          calling user and is no part of the privilege boundary.
+        '';
+      };
+    };
 
     package = mkOption {
       type = types.package;
@@ -204,7 +221,7 @@ in
       shell = "${pkgs.shadow}/bin/nologin";
     };
 
-    environment.systemPackages = [ cfg.package ];
+    environment.systemPackages = [ cfg.package ] ++ lib.optional cfg.cli.enable cfg.cli.package;
 
     # Root-owned, mode 0444, a real file (a `mode` other than "symlink" makes
     # the etc builder copy rather than link): the broker reads it as the

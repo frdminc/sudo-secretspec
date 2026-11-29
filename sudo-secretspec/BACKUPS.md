@@ -1,8 +1,6 @@
-# Encrypted vault backups (0.21.1-sudo.6+, macOS)
+# Encrypted vault backups
 
-This downstream feature is **unreleased; requires 0.21.1-sudo.6 or later**.
-The automated backup service currently supports macOS. Linux and NixOS backup
-integration is not implemented; the backup CLI refuses on those platforms.
+The backup commands ship on macOS from 0.21.1-sudo.6. Debian/Ubuntu and NixOS support targets 0.21.1-sudo.10 (unreleased). On .9 and earlier Linux releases, use the host’s existing backup system and verify an isolated restore before changing the broker.
 
 ## What is protected (0.21.1-sudo.6+)
 
@@ -32,7 +30,7 @@ pruned; storage exhaustion produces a warning/failure, not history deletion.
 Deleting or destroying a secret in the live vault does **not** erase it from
 previous encrypted backups. Backups and their recovery keys are sensitive.
 
-The root-owned launchd service captures at startup, hourly, and after debounced
+The root-owned backup service captures at startup, hourly, and after debounced
 filesystem changes. Parent-directory watches detect removal and recreation;
 file watches detect content updates and replacement. Missing vaults generate an
 incident and preserve the last valid backup. Backups do not recreate a missing
@@ -71,6 +69,21 @@ Installed macOS paths (0.21.1-sudo.6+):
 | Local encrypted history and private state | `/var/db/sudo-secretspec-backup/` |
 | Local recovery identity | `/var/root/.config/sudo-secretspec-backup/recovery.agekey` |
 | Public non-secret health summary | `/usr/local/var/run/sudo-secretspec-backup/status.json` |
+
+## Linux setup (target 0.21.1-sudo.10, unreleased)
+
+**Debian and Ubuntu with systemd.** Install the fork’s Debian package, provision the broker, and confirm that the backup operator can reach the mirror over SSH using a verified host key. Review the backup installer from the package. Run it explicitly to provision the encrypted history and start the backup service.
+
+```sh
+sudo /usr/bin/python3 -I /usr/lib/sudo-secretspec/installer/share/sudo-secretspec/backup/install.py \
+  --operator YOUR_LOCAL_USER --remote-host YOUR_BACKUP_HOST \
+  --remote-repo /absolute/path/to/vault.git --activate
+sudo-secretspec backup status
+```
+
+**NixOS.** Use the fork’s flake module. Provision a protected recovery identity outside the Nix store and an append-only bare Git mirror. Set `services.sudo-secretspec.backup.enable` and `services.sudo-secretspec.backup.remote`, and configure the runtime key and known-hosts paths for the chosen mirror. The module builds the protected configuration at runtime. [Module options](../nix/backup.nix)
+
+**Verification.** Run `sudo-secretspec backup status` before and after a broker change. A nonzero exit calls for investigation even when the local and mirrored commits match. A failed capture leaves both repositories at the last good snapshot. Restore a known revision to a fresh directory in an isolated guest and verify both its contents and audit ledger. The optional Endpoint Security deletion observer described below is specific to macOS.
 
 ## Commands and health (0.21.1-sudo.6+)
 

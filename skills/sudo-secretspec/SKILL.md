@@ -16,7 +16,7 @@ backing files directly, and never invoke `secretspec` itself for a managed
 deployment.
 
 Platforms: macOS and Linux. Credential commands are the same on both; the
-optional backup integration (0.21.1-sudo.6+) is macOS-only. The install layout differs (Linux client `/usr/bin/sudo-secretspec`, broker
+optional backup integration ships on macOS from 0.21.1-sudo.6. Linux support targets 0.21.1-sudo.10 (unreleased). The install layout differs (Linux client `/usr/bin/sudo-secretspec`, broker
 `/usr/libexec/sudo-secretspec`; NixOS declares the boundary with
 `services.sudo-secretspec` and refuses `install`/`uninstall`/`rollback`/
 `doctor`). Where this file says Touch ID or macOS paths, read "the operator's
@@ -28,12 +28,12 @@ and `sudo-secretspec/AI-GUIDANCE.md` in the distribution is the full policy
 contract. If your client is older than a flag's marked version, that flag
 will be rejected by your client — check `--help` before assuming a flag exists.
 
-## Independent backups (0.21.1-sudo.6+, macOS)
+## Independent backups
 
-This unreleased companion feature adds `sudo-secretspec backup status` for a
+The companion provides `sudo-secretspec backup status` for a
 non-secret health report, and authenticated `sudo-secretspec backup run` and
 `sudo-secretspec backup restore` for operator-authorized capture and isolated
-recovery. It is macOS-only; ordinary credential commands still support Linux.
+recovery. The backup commands ship on macOS from 0.21.1-sudo.6. Debian/Ubuntu and NixOS support targets 0.21.1-sudo.10 (unreleased).
 Read [the backup guide](../../sudo-secretspec/BACKUPS.md) before setup/recovery.
 
 Missing, unhealthy, stale, or unreplicated backups are advisory `doctor`

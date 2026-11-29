@@ -17,21 +17,31 @@
     {
       packages = forAllSystems (pkgs: rec {
         sudo-secretspec = pkgs.callPackage ./nix/package.nix { };
+        # The fork's user CLI, built separately so its provider features never
+        # reach the privileged companion.
+        secretspec = pkgs.callPackage ./nix/secretspec.nix { };
         default = sudo-secretspec;
       });
 
       nixosModules.default = import ./nix/module.nix self;
       nixosModules.sudo-secretspec = self.nixosModules.default;
 
-      # The VM test boots a NixOS machine and drives sudo, so it is Linux-only
-      # (needs QEMU) and runs in CI, not on a macOS dev box. Evaluating it also
+      # The VM tests boot NixOS machines and drive sudo, so they are Linux-only
+      # (need QEMU) and run in CI, not on a macOS dev box. Evaluating them also
       # forces the module's import-from-derivation, so CI must set
       # `allow-import-from-derivation = true`.
-      checks = nixpkgs.lib.genAttrs [ "x86_64-linux" "aarch64-linux" ] (system: {
-        sudo-secretspec-vm = import ./nix/test.nix {
-          pkgs = nixpkgs.legacyPackages.${system};
-          inherit self;
-        };
-      });
+      checks = nixpkgs.lib.genAttrs [ "x86_64-linux" "aarch64-linux" ] (
+        system:
+        let
+          args = {
+            pkgs = nixpkgs.legacyPackages.${system};
+            inherit self;
+          };
+        in
+        {
+          sudo-secretspec-vm = import ./nix/test.nix args;
+          sudo-secretspec-backup-vm = import ./nix/backup-test.nix args;
+        }
+      );
     };
 }
