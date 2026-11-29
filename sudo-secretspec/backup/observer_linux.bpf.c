@@ -420,7 +420,9 @@ static __always_inline int begin(__u32 op, struct dentry *src, struct dentry *ds
 #define EMIT_PATH(slot)								\
 	do {									\
 		__u32 n = p->h.meta[slot].len;					\
-		if (n > 0 && n <= sizeof(p->buf[slot].data)) {			\
+		/* One bound on one register: 6.1 loses it across copies. */	\
+		barrier_var(n);							\
+		if (n <= sizeof(p->buf[slot].data)) {				\
 			bpf_dynptr_write(&ptr, off, p->buf[slot].data, n, 0);	\
 			off += n;						\
 		}								\
