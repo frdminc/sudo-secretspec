@@ -408,7 +408,9 @@ if not repo.exists():
 if repo.is_symlink(): raise SystemExit('repository symlink refused')
 subprocess.run(['/usr/bin/git','--git-dir',str(repo),'symbolic-ref','HEAD','refs/heads/main'],check=True)
 os.chmod(repo,0o700)
-for k,v in [('receive.denyDeletes','true'),('receive.denyNonFastForwards','true'),('gc.auto','0')]:
+# receive-pack can detach maintenance outside the sender's process group.
+for k,v in [('receive.denyDeletes','true'),('receive.denyNonFastForwards','true'),
+            ('gc.auto','0'),('receive.autogc','false'),('maintenance.auto','false')]:
     subprocess.run(['/usr/bin/git','--git-dir',str(repo),'config',k,v],check=True)
 wrapper=keys/'git-only'
 if wrapper.is_symlink(): raise SystemExit('wrapper symlink refused')

@@ -85,6 +85,17 @@ sudo-secretspec backup status
 
 **Mirror resource use (next downstream release after .10).** Each changed capture still appends an encrypted snapshot. The helper streams large ciphertexts, disables Git delta search and uses one pack thread. On a command timeout or service stop it kills the command’s local process group. After a failed push the running watcher continues local captures and waits five minutes before another mirror attempt. The watcher catches up one snapshot per push, verifies the remote ref, then schedules another attempt after five seconds while behind. Health continues to report the mirror as stale until it reaches the current local commit. A link too slow to deliver even one snapshot within the 60-second push timeout still needs attention. Check `mirror_error` and the last verified mirror time before relying on the remote copy.
 
+For an existing or manually provisioned mirror, run the following on the receiving host as the repository owner before resuming replication. Replace the example path with the bare backup repository. These repository-local settings prevent a push from launching a detached automatic repack of the encrypted history. Preserve the existing delete and non-fast-forward protections.
+
+```sh
+git -C "/path/to/history.git" config --local receive.autogc false
+git -C "/path/to/history.git" config --local maintenance.auto false
+git -C "/path/to/history.git" config --local --get receive.autogc
+git -C "/path/to/history.git" config --local --get maintenance.auto
+```
+
+Both reads should print `false`. The updated backup installer sets these on mirrors that it provisions.
+
 **Verification.** Run `sudo-secretspec backup status` before and after a broker change. A nonzero exit calls for investigation even when the local and mirrored commits match. A failed capture leaves both repositories at the last good snapshot. Restore a known revision to a fresh directory in an isolated guest and verify both its contents and audit ledger. Deletion attribution is a separate opt-in, [described below](#deletion-attribution-on-linux).
 
 ## Commands and health (0.21.1-sudo.6+)

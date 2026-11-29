@@ -439,6 +439,17 @@ class ForcedCommandTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr.decode())
         return home / '.config/sudo-secretspec-backup/git-only', env
 
+    def test_setup_disables_detached_maintenance_on_an_existing_mirror(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = str(Path(tmp) / 'mirror.git')
+            subprocess.run(['git', 'init', '--bare', repo], check=True, capture_output=True)
+            git = ['git', '-C', repo, 'config', '--local']
+            for key in ('receive.autogc', 'maintenance.auto'):
+                subprocess.run(git + [key, 'true'], check=True)
+            self.setup_remote(Path(tmp), repo)
+            for key in ('receive.autogc', 'maintenance.auto'):
+                self.assertEqual(subprocess.check_output(git + ['--bool', key], text=True).strip(), 'false')
+
     def test_real_git_client_can_push_and_list_through_the_wrapper(self):
         # A stand-in for ssh and sshd: no network, but the command string is the
         # one the installed Git really sends.
