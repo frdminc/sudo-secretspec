@@ -99,7 +99,7 @@ jobs:
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
           . "$HOME/.cargo/env"
           rustup toolchain install --profile minimal
-          rustup component add clippy
+          rustup component add clippy rustfmt
       - name: Test downstream companion crate
         run: cargo test -p sudo-secretspec-cli --locked
       - name: Lint downstream companion crate
