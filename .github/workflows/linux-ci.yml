@@ -268,5 +268,9 @@ jobs:
         run: |
           set -euo pipefail
           . /nix/var/nix/profiles/default/etc/profile.d/nix-daemon.sh
+          ls -l /dev/kvm || true
+          nix config show system-features
           nix flake lock
-          nix flake check
+          # The shared runner must boot a test guest within the driver's shell
+          # timeout. Avoid competing with another VM or the full Rust build.
+          nix flake check -L --max-jobs 1 --keep-going
