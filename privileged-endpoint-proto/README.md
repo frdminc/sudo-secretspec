@@ -12,17 +12,47 @@ cargo build --locked --manifest-path privileged-endpoint-proto/Cargo.toml
 cargo test --locked --manifest-path privileged-endpoint-proto/Cargo.toml
 ```
 
-The endpoint requires a client path and pool name at startup. A managed
-launcher selects one pool explicitly:
+## Register with SecretSpec 0.21+
+
+On Linux, an operator can install a root-owned executable launcher at
+`/usr/local/libexec/sudo-secretspec-blue` to bind the provider to the installed
+`blue` pool:
 
 ```sh
-exec /absolute/path/to/sudo-secretspec-endpoint \
-  --client /absolute/path/to/sudo-secretspec --pool example
+#!/bin/sh
+[ "$#" -eq 1 ] && [ "$1" = provider ] || exit 2
+exec /usr/local/libexec/sudo-secretspec-endpoint \
+  --client /usr/bin/sudo-secretspec --pool blue
 ```
 
-Install and register the launcher using the operator's trusted provider
-registration. Keep the client executable, launcher, and their paths under
-operator control. The endpoint passes the fixed pool to the public client,
+Register that launcher as scheme `ssblue` in the root-owned stock SecretSpec
+claim `/etc/secretspec/providers.d/ssblue.secretspec.json`:
+
+```json
+{"executable":"/usr/local/libexec/sudo-secretspec-blue"}
+```
+
+A consumer `secretspec.toml` can address the pool's declared `PROOF_BYTES`
+item by native reference:
+
+```toml
+[project]
+name = "consumer"
+revision = "1.0"
+
+[providers]
+blue = "ssblue://system"
+
+[profiles.default]
+PROOF_BYTES = { description = "Pool credential", providers = ["blue"], ref = { item = "PROOF_BYTES" }, encoding = "base64" }
+```
+
+```sh
+secretspec --reason "read pool credential" get PROOF_BYTES
+```
+
+Keep the client executable, launcher, and their paths under operator control.
+The endpoint passes the fixed pool to the public client,
 which uses the installed sudo broker and the broker's protected pool registry.
 The caller's provider URI, project, profile, working directory, and other
 session fields cannot select that pool or its vault. The initialize request
@@ -31,6 +61,8 @@ audit record. Supply a reason suitable for a local process argument.
 
 The endpoint advertises address resolution and reads. Address resolution maps
 a convention key or native item to the corresponding declared secret name.
+A native reference may supply only `item`. The endpoint rejects any explicit
+`field`, `vault`, `section`, or `version`.
 The broker authorizes each read. A successful missing response represents a
 declared secret without a value. The endpoint encodes all values in standard
 Base64 for the provider/1 string transport. **Set `encoding = "base64"` in each

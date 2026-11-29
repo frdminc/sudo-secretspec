@@ -4,13 +4,16 @@ use crate::broker;
 use async_trait::async_trait;
 use secretspec_ipc::error::{ErrorKind, RpcError};
 use secretspec_ipc::protocol::provider::{
-    self as wire, Address, Coordinates, InitializeApplication, Metadata, Persistence,
-    ResolveAddressResult,
+    self as wire, Address, CoordinateName, Coordinates, InitializeApplication, Metadata,
+    Persistence, ResolveAddressResult,
 };
 use secretspec_ipc::provider::{ProvidedSecret, ProviderHandler};
 use secretspec_ipc::server::{RequestContext, RpcResult};
 use std::path::PathBuf;
 use std::sync::OnceLock;
+
+// Native addresses name a declared item without optional coordinates.
+const SUPPORTED_COORDINATES: &[CoordinateName] = &[];
 
 /// Where a `provider.get` actually goes.
 pub enum Backend {
@@ -50,7 +53,12 @@ impl PrivilegedEndpoint {
     fn declared_name(address: &Address) -> RpcResult<&str> {
         let name = match address {
             Address::Convention { key, .. } => key,
-            Address::Native { coordinates } => &coordinates.item,
+            Address::Native { coordinates } => {
+                if coordinates.unsupported(SUPPORTED_COORDINATES).is_some() {
+                    return Err(RpcError::new(ErrorKind::InvalidParams));
+                }
+                &coordinates.item
+            }
         };
         if !broker::is_safe_name(name) {
             return Err(RpcError::new(ErrorKind::InvalidParams));
@@ -99,8 +107,7 @@ impl ProviderHandler for PrivilegedEndpoint {
         Ok(Metadata {
             name: application.scheme,
             display_uri: identity.clone(),
-            // Only the declared item name is addressable.
-            supported_coordinates: Vec::new(),
+            supported_coordinates: SUPPORTED_COORDINATES.to_vec(),
             generated_value_persistence: Persistence::Persist,
             prompted_value_persistence: Persistence::Persist,
             storage_identity: identity.clone(),
@@ -188,6 +195,46 @@ mod tests {
                 !capabilities.iter().any(|capability| capability == write),
                 "{write} must not be advertised"
             );
+        }
+    }
+
+    #[test]
+    fn native_addresses_require_only_the_declared_item() {
+        let native = Coordinates {
+            item: "TOKEN".into(),
+            field: None,
+            vault: None,
+            section: None,
+            version: None,
+        };
+        assert_eq!(
+            PrivilegedEndpoint::declared_name(&Address::Native {
+                coordinates: native.clone(),
+            })
+            .unwrap(),
+            "TOKEN"
+        );
+        for coordinates in [
+            Coordinates {
+                field: Some("password".into()),
+                ..native.clone()
+            },
+            Coordinates {
+                vault: Some("another-pool".into()),
+                ..native.clone()
+            },
+            Coordinates {
+                section: Some("settings".into()),
+                ..native.clone()
+            },
+            Coordinates {
+                version: Some("1".into()),
+                ..native
+            },
+        ] {
+            let error =
+                PrivilegedEndpoint::declared_name(&Address::Native { coordinates }).unwrap_err();
+            assert_eq!(error.data.kind, ErrorKind::InvalidParams);
         }
     }
 
