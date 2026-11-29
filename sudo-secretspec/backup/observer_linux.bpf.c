@@ -358,6 +358,19 @@ static __always_inline int begin(__u32 op, struct dentry *src, struct dentry *ds
 	}
 	/* Counted for every call, relevant or not, so returns pair up. */
 	depth = ++s->depth[op];
+	id = bpf_get_current_pid_tgid();
+	key.task = id;
+	key.op = op;
+	key.depth = depth;
+	/*
+	 * An entry already in this slot never saw its return program (a
+	 * kretprobe can run out of instances). Its outcome is unknown, and
+	 * this call's return must not publish it: drop it and count the loss,
+	 * for every call, relevant or not.
+	 */
+	if (bpf_map_lookup_elem(&pendings, &key) &&
+	    !bpf_map_delete_elem(&pendings, &key))
+		count_failure();
 	if (!src)
 		return 0;
 	src_mnt = stashed_mount(s, src);
@@ -368,10 +381,6 @@ static __always_inline int begin(__u32 op, struct dentry *src, struct dentry *ds
 	if (!hit)
 		return 0;
 
-	id = bpf_get_current_pid_tgid();
-	key.task = id;
-	key.op = op;
-	key.depth = depth;
 	template = bpf_map_lookup_elem(&blank, &zero);
 	if (!template || bpf_map_update_elem(&pendings, &key, template, BPF_ANY)) {
 		count_failure();
