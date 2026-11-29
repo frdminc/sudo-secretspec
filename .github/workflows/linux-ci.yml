@@ -79,6 +79,8 @@ jobs:
     runs-on: ubuntu-latest
     container: debian:12
     timeout-minutes: 60
+    outputs:
+      endpoint-artifact: ${{ steps.upload-endpoint.outputs.artifact-id }}
     defaults:
       run:
         shell: bash
@@ -132,6 +134,59 @@ jobs:
           path: target/release/sudo-secretspec
           if-no-files-found: error
           retention-days: 7
+
+      - name: Test and build the standalone provider
+        if: hashFiles('privileged-endpoint-proto/Cargo.toml') != ''
+        run: |
+          manifest=privileged-endpoint-proto/Cargo.toml
+          cargo fmt --manifest-path "$manifest" -- --check
+          cargo test --manifest-path "$manifest" --locked
+          cargo clippy --manifest-path "$manifest" --locked --all-targets -- -D warnings
+          cargo build --manifest-path "$manifest" --locked --release --target-dir target
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        id: upload-endpoint
+        if: hashFiles('privileged-endpoint-proto/Cargo.toml') != ''
+        with:
+          name: sudo-secretspec-endpoint-linux-x86_64
+          path: target/release/sudo-secretspec-endpoint
+          if-no-files-found: error
+          retention-days: 7
+
+  debian-endpoint:
+    name: debian (stock SecretSpec provider)
+    needs: debian
+    if: needs.debian.outputs.endpoint-artifact != ''
+    runs-on: ubuntu-latest
+    container: debian:12
+    timeout-minutes: 10
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Install fixture dependencies
+        run: |
+          apt-get update -qq
+          apt-get install -y --no-install-recommends ca-certificates curl git sudo sqlite3 xz-utils
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: sudo-secretspec-linux-x86_64
+          path: /tmp/companion
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: sudo-secretspec-endpoint-linux-x86_64
+          path: /tmp/endpoint
+      - name: Run the installed pool fixture with stock SecretSpec 0.21.1
+        run: |
+          set -euo pipefail
+          archive=secretspec-x86_64-unknown-linux-musl.tar.xz
+          curl -fsSL --retry 3 "https://github.com/cachix/secretspec/releases/download/v0.21.1/$archive" -o "/tmp/$archive"
+          echo "4751041b7035868cea41974abfebad8a72ebb8046e9115179c2c1faae35691e9  /tmp/$archive" | sha256sum -c -
+          tar -xJf "/tmp/$archive" -C /tmp secretspec-x86_64-unknown-linux-musl/secretspec
+          chmod 0755 /tmp/companion/sudo-secretspec /tmp/endpoint/sudo-secretspec-endpoint
+          bash scripts/debian-endpoint-smoke.sh /tmp/secretspec-x86_64-unknown-linux-musl/secretspec /tmp/companion/sudo-secretspec /tmp/endpoint/sudo-secretspec-endpoint
 
   macos:
     name: macos (companion crate, release helper, formula)
