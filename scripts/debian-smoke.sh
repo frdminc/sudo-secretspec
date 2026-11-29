@@ -18,6 +18,7 @@ binary=$(realpath "${1:-target/release/sudo-secretspec}")
 # Actions' root container need not trust the mounted checkout's Git owner.
 # Only source fixtures are needed here, so derive their root from this script.
 root=$(realpath "$(dirname "${BASH_SOURCE[0]}")/..")
+bash "$root/packaging/check-production-broker.sh" "$binary"
 work=$(mktemp -d /opt/sudo-secretspec-smoke.XXXXXX)
 trap 'rm -f /run/current-system /etc/NIXOS; rm -rf "$work"' EXIT
 ok() { printf 'PASS: %s\n' "$*"; }

@@ -144,6 +144,26 @@ pub const CONFIG_PATH: &str = pick(
     layout::CONFIG_PATH,
 );
 
+// Check the effective paths, including build-time overrides. Evaluating this
+// at compile time keeps the test marker out of a valid production binary.
+#[cfg(not(feature = "test-boundary"))]
+const _: () = {
+    const fn contains_test_marker(path: &str) -> bool {
+        let mut bytes = path.as_bytes();
+        while let Some((_, rest)) = bytes.split_first() {
+            if matches!(bytes.first_chunk(), Some(b"sudo-secretspec-test")) {
+                return true;
+            }
+            bytes = rest;
+        }
+        false
+    }
+    assert!(
+        !contains_test_marker(BROKER_PATH) && !contains_test_marker(CONFIG_PATH),
+        "production build resolved to the test boundary"
+    );
+};
+
 pub const PREFIX: &str = layout::PREFIX;
 pub const SUDOERS_DIR: &str = layout::SUDOERS_DIR;
 pub const SUDOERS_FILE: &str = layout::SUDOERS_FILE;

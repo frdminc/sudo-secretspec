@@ -26,6 +26,14 @@ jobs:
           persist-credentials: false
       - name: Build the test-boundary binary
         run: cargo build --release --locked -p sudo-secretspec-cli --features test-boundary
+      - name: Verify the release guard rejects the test-boundary binary
+        run: |
+          if bash packaging/check-production-broker.sh target/release/sudo-secretspec; then
+            echo "release guard accepted a test-boundary binary" >&2
+            exit 1
+          else
+            test "$?" -eq 1
+          fi
       - name: Run the lifecycle
         run: |
           set -euo pipefail
