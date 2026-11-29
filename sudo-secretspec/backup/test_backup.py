@@ -410,12 +410,45 @@ class EncryptionHistoryTests(CaptureTests):
         self.assertEqual(self.b.status['mirror_error'], 'MIRROR_FAILED')
         with patch.object(self.b, 'git_run', wraps=self.b.git_run) as git:
             self.assertTrue(self.b.once())
-            self.assertFalse(any(call.args[0] == 'push' for call in git.call_args_list))
+            self.assertFalse(any(call.args[0] in ('ls-remote', 'push') for call in git.call_args_list))
         subprocess.run(['git', 'init', '--bare', self.b.cfg['remote']], check=True, capture_output=True)
         with patch.object(backup.time, 'monotonic', return_value=self.b.mirror_retry_at + 1):
             self.assertTrue(self.b.once())
         self.assertEqual(self.b.status['mirrored_commit'], self.b.status['commit'])
         self.assertIsNone(self.b.status['mirror_error'])
+
+    def test_backlog_resumes_from_actual_remote_one_snapshot_at_a_time(self):
+        # Capture three distinct snapshots while the mirror has no commits.
+        with patch.dict(self.cfg, remote=None):
+            snapshots = []
+            for sequence in range(3):
+                (self.vault / 'secretspec.toml').write_text('generation = %d' % sequence)
+                self.assertTrue(self.b.once())
+                snapshots.append(self.b.status['commit'])
+        self.b.init_repo()
+        for sequence, target in enumerate(snapshots):
+            # A stale status file must not roll back a previously accepted push.
+            self.b.save_status(mirrored_commit=None)
+            self.b.replicate()
+            self.assertEqual(self.b.git_run('ls-remote', 'mirror', 'refs/heads/main').split()[0],
+                             target.encode())
+            self.assertEqual(self.b.status['mirrored_commit'], target)
+            self.assertEqual(self.b.status['commit'], snapshots[-1])
+            self.assertEqual(self.b.mirror_interval, 300 if sequence == 2 else 5)
+
+    def test_divergent_mirror_is_preserved(self):
+        self.assertTrue(self.b.once())
+        local_head = self.b.status['commit']
+        tree = self.b.git_run('rev-parse', 'HEAD^{tree}').decode().strip()
+        remote_git = ['git', '-C', str(self.remote), '-c', 'user.name=fixture',
+                      '-c', 'user.email=fixture@localhost']
+        other_root = subprocess.check_output(remote_git + ['commit-tree', tree, '-m', 'fixture'],
+                                             text=True).strip()
+        subprocess.run(remote_git + ['update-ref', 'refs/heads/main', other_root, local_head], check=True)
+        self.b.replicate()
+        self.assertEqual(self.b.status['mirror_error'], 'MIRROR_FAILED')
+        self.assertEqual(self.b.mirror_head(), other_root)
+        self.assertEqual(self.b.status['commit'], local_head)
 
     def test_missing_vault_preserves_last_good_history(self):
         self.assertTrue(self.b.once())

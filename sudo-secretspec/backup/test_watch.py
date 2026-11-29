@@ -64,6 +64,7 @@ class FakeBackup:
         self.capture_inventory = None
         self.captures = []
         self.replications = []
+        self.mirror_interval = 300
         self.on_capture = on_capture
         self.succeeds = succeeds
 
@@ -113,6 +114,12 @@ class WatchSchedulerTests(unittest.TestCase):
         worker = self.run_scheduler(stop_at=901)
         self.assertEqual(worker.captures, [0])
         self.assertEqual(worker.replications, [300, 600, 900])
+
+    def test_partial_mirror_progress_schedules_next_push_promptly(self):
+        def partial(worker):
+            worker.mirror_interval = 5
+        worker = self.run_scheduler(on_capture=partial, stop_at=12)
+        self.assertEqual(worker.replications, [5, 10])
 
     def test_failed_capture_does_not_disable_replication_or_hourly_retry(self):
         worker = self.run_scheduler(stop_at=3601, succeeds=False)

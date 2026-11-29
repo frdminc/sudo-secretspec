@@ -465,6 +465,7 @@ class Backup:
         self.status = json.loads(self.status_path.read_text()) if self.status_path.exists() else {'format': 1}
         self.capture_inventory = None
         self.mirror_retry_at = 0.0
+        self.mirror_interval = 300
         self.git = cfg.get('git', '/usr/bin/git')
         self.age = cfg.get('age', DEFAULT_AGE)
         self.git_env = dict(os.environ, GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_GLOBAL='/dev/null',
@@ -536,6 +537,15 @@ class Backup:
             self.status = json.loads(self.status_path.read_text()) if self.status_path.exists() else {'format': 1}
             self._replicate_locked(force=True)
 
+    def mirror_head(self):
+        refs = self.git_run('ls-remote', 'mirror', 'refs/heads/main', timeout=30).split()
+        if not refs:
+            return None
+        if (len(refs) != 2 or refs[1] != b'refs/heads/main' or
+                len(refs[0]) not in (40, 64) or any(c not in b'0123456789abcdef' for c in refs[0])):
+            raise BackupError('MIRROR_HEAD_MISMATCH')
+        return refs[0].decode('ascii')
+
     def _replicate_locked(self, *, force=False):
         if not force and time.monotonic() < self.mirror_retry_at:
             return
@@ -545,14 +555,28 @@ class Backup:
             current = self.git_run('rev-parse', 'HEAD').decode().strip()
             if current != self.status['commit']:
                 self.save_status(commit=current, fingerprint=None)
-            self.git_run('push', 'mirror', 'HEAD:refs/heads/main', timeout=60)
-            refs = self.git_run('ls-remote', 'mirror', 'refs/heads/main', timeout=30).decode().split()
-            if not refs or refs[0] != self.status['commit']:
-                raise BackupError('MIRROR_HEAD_MISMATCH')
+            remote = self.mirror_head()
+            target = current
+            if remote != current:
+                # The backup history is a linear chain of full snapshots.
+                # Resume at the actual remote ref even if a prior push succeeded
+                # but its acknowledgement was lost. Never force an update.
+                revision_range = current
+                if remote:
+                    self.git_run('merge-base', '--is-ancestor', remote, current)
+                    revision_range = remote + '..' + current
+                count = int(self.git_run('rev-list', '--first-parent', '--count', revision_range))
+                if count > 1:
+                    target = self.git_run('rev-parse', current + '~' + str(count - 1)).decode().strip()
+                self.git_run('push', 'mirror', target + ':refs/heads/main', timeout=60)
+                if self.mirror_head() != target:
+                    raise BackupError('MIRROR_HEAD_MISMATCH')
             self.mirror_retry_at = 0.0
-            self.save_status(last_mirror_at=utc(), mirrored_commit=refs[0], mirror_error=None)
+            self.mirror_interval = 5 if target != current else 300
+            self.save_status(last_mirror_at=utc(), mirrored_commit=target, mirror_error=None)
         except (BackupError, OSError):
-            self.mirror_retry_at = time.monotonic() + 300
+            self.mirror_interval = 300
+            self.mirror_retry_at = time.monotonic() + self.mirror_interval
             if not self.status.get('mirror_error'):
                 self.event('MIRROR_FAILED')
             self.save_status(mirror_error='MIRROR_FAILED')
@@ -831,11 +855,11 @@ def watch(backup):
                     except (BackupError, OSError):
                         dirty = True
                 next_hour = time.monotonic() + 3600
-                next_mirror = time.monotonic() + 300
+                next_mirror = time.monotonic() + backup.mirror_interval
                 first_event = last_event = time.monotonic() if dirty else None
             elif now >= next_mirror:
                 backup.replicate()
-                next_mirror = time.monotonic() + 300
+                next_mirror = time.monotonic() + backup.mirror_interval
             if watcher.poll(1):
                 last_event = time.monotonic()
                 if first_event is None:
