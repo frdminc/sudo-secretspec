@@ -55,11 +55,12 @@ ENGINE = "usr/bin/secretspec"
 MEDIA = "usr/lib/sudo-secretspec/installer"
 BROKER = f"{MEDIA}/libexec/sudo-secretspec"
 SHARE = f"{MEDIA}/share/sudo-secretspec"
+OBSERVER = f"{SHARE}/backup/sudo-secretspec-fsobserve"
+EXECUTABLES = (ENGINE, BROKER, OBSERVER)
 DOC = "usr/share/doc/sudo-secretspec"
 REQUIRED_FILES = frozenset(
     {
-        ENGINE,
-        BROKER,
+        *EXECUTABLES,
         f"{SHARE}/AI-GUIDANCE.md",
         f"{SHARE}/sudo-secretspec-retired.toml",
         f"{SHARE}/skills/secretspec/SKILL.md",
@@ -70,6 +71,9 @@ REQUIRED_FILES = frozenset(
         f"{SHARE}/skills/sudo-secretspec/scripts/secrets-collect.py",
         f"{SHARE}/backup/install.py",
         f"{SHARE}/backup/backup.py",
+        f"{SHARE}/backup/observer.py",
+        f"{SHARE}/backup/observer_linux.py",
+        f"{SHARE}/backup/benchmark.py",
         f"{DOC}/copyright",
     }
 )
@@ -277,7 +281,7 @@ def inspect_deb(deb: Path, version: str, arch: str) -> None:
     missing = sorted(REQUIRED_FILES - set(files))
     if missing:
         refuse(f"package is missing files: {missing}")
-    for path in (ENGINE, BROKER):
+    for path in EXECUTABLES:
         mode, body = files[path]
         if not mode & 0o100:
             refuse(f"{path} is not executable")

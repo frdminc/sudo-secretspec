@@ -152,7 +152,7 @@ def make_deb(
     stage = directory / "stage"
     files = {}
     for name in sorted(aptrepo.REQUIRED_FILES):
-        binary = name in (aptrepo.ENGINE, aptrepo.BROKER)
+        binary = name in aptrepo.EXECUTABLES
         files[name] = (elf(arch) if binary else b"text\n", 0o755 if binary else 0o644)
     files.update(replace or {})
     files.update(extra or {})
@@ -206,6 +206,7 @@ def test_good_package(tmp_path, arch, compression):
             "unsafe mode",
         ),
         ({"replace": {aptrepo.BROKER: None}}, "missing files"),
+        ({"replace": {aptrepo.OBSERVER: (elf("arm64"), 0o755)}}, "ELF"),
         ({"replace": {aptrepo.ENGINE: (elf("arm64"), 0o755)}}, "ELF"),
         ({"replace": {aptrepo.ENGINE: (elf("amd64"), 0o644)}}, "not executable"),
         (

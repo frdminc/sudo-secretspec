@@ -40,7 +40,7 @@ MACOS = Layout(
     health=Path('/usr/local/var/run/sudo-secretspec-backup/status.json'),
     service_user='_sudo_secretspec',
     helpers=('backup.py', 'observer.py', 'benchmark.py'))
-# Debian and Ubuntu. The observer and its benchmark are macOS-only.
+# Debian and Ubuntu (0.21.1-sudo.10+).
 LINUX = Layout(
     prefix=Path('/usr/libexec/sudo-secretspec-backup'),
     state=Path('/var/lib/sudo-secretspec-backup'),
@@ -49,7 +49,7 @@ LINUX = Layout(
     vault=Path('/var/lib/sudo-secretspec'),
     health=Path('/run/sudo-secretspec-backup/status.json'),
     service_user='sudo-secretspec',
-    helpers=('backup.py',))
+    helpers=('backup.py', 'observer.py', 'observer_linux.py', 'benchmark.py'))
 
 NIXOS_MARKERS = ('/run/current-system', '/etc/NIXOS')
 OS_RELEASE = Path('/etc/os-release')
@@ -59,16 +59,17 @@ TMPFILES_DIR = Path('/etc/tmpfiles.d')
 BROKER_CONFIG = Path('/etc/sudo-secretspec.toml')
 UNIT = 'sudo-secretspec-backup.service'
 TMPFILES = 'sudo-secretspec-backup.conf'
+OBSERVER_UNIT = 'sudo-secretspec-backup-observer.service'
+# The compiled kernel tracer, shipped beside the helpers by architecture-specific media.
+OBSERVER_PROGRAM = 'sudo-secretspec-fsobserve'
+# The kernel backend may take this long to attach after the service starts.
+OBSERVER_STARTUP_ATTEMPTS = 100
 LINUX_PROGRAMS = ('/usr/bin/git', '/usr/bin/ssh', '/usr/bin/ssh-keygen', '/usr/bin/sudo',
                   '/usr/bin/python3', '/usr/bin/systemctl', '/usr/bin/systemd-tmpfiles')
 
 NIXOS_REFUSAL = ('imperative backup installation is not supported on NixOS: enable and configure '
                  'services.sudo-secretspec.backup in your NixOS configuration (the sudo-secretspec '
                  'NixOS module) and rebuild')
-OBSERVER_UNSUPPORTED = ('deletion attribution is macOS-only: it relies on Endpoint Security (eslogger), '
-                        'and no equivalent Linux process attribution has been qualified. Filesystem '
-                        'change notifications do not identify the deleting process. Encrypted backups '
-                        'work without it; omit --enable-observer')
 
 
 def command(argv, data=None, timeout=60):
@@ -95,15 +96,16 @@ def activate(label, target):
         time.sleep(1)
 
 
-def verify_observer_health(path, previous_mtime):
-    # An interactive benchmark may inherit Full Disk Access that launchd lacks.
+def verify_observer_health(path, previous_mtime, attempts=10,
+                           unavailable='observer unavailable in launchd context; check Full Disk Access and observer health'):
+    # An interactive benchmark may inherit access that the service context lacks.
     # Require a fresh daemon health record before reporting activation success.
     time.sleep(2)
-    for _ in range(10):
+    for _ in range(attempts):
         if path.exists() and path.stat().st_mtime_ns != previous_mtime:
             report = json.loads(path.read_text())
             if report.get('errors') or report.get('status') in ('failed', 'unavailable', 'stopped', 'degraded'):
-                raise RuntimeError('observer unavailable in launchd context; check Full Disk Access and observer health')
+                raise RuntimeError(unavailable)
             if report.get('status') in ('observing', 'waiting_for_events'):
                 return
         time.sleep(1)
@@ -283,6 +285,77 @@ def install_systemd(activate_service):
         verify_backup_health(LINUX.health, started)
 
 
+def observer_unit():
+    return '''[Unit]
+Description=sudo-secretspec vault deletion attribution
+After=local-fs.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 -I %s observe --state %s --vault %s
+Restart=on-failure
+RestartSec=30
+RestartPreventExitStatus=2
+KillMode=mixed
+TimeoutStopSec=30
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=full
+ProtectHome=read-only
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+
+[Install]
+WantedBy=multi-user.target
+''' % (LINUX.prefix / 'observer.py', LINUX.state / 'observer', LINUX.vault)
+
+
+def require_observer_qualified():
+    """Refuse opt-in, before any change, without a passing benchmark of these helpers.
+
+    The media copies are byte-identical to the ones about to be installed, so
+    their fingerprint is the one the service will check.
+    """
+    result = subprocess.run(['/usr/bin/python3', '-I', str(HERE / 'observer.py'), 'gate',
+                             '--state', str(LINUX.state / 'observer')],
+                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=120)
+    if result.returncode == 0:
+        return
+    try:
+        reason = str(json.loads(result.stdout)['reason'])
+    except (ValueError, KeyError, TypeError):
+        reason = 'gate_failed'
+    raise RuntimeError('deletion attribution is not qualified on this host (%s). Install without '
+                       '--enable-observer, stop %s if present, run: sudo /usr/bin/python3 -I %s ; '
+                       'then repeat setup with --enable-observer. The package must provide %s'
+                       % (reason, OBSERVER_UNIT, LINUX.prefix / 'benchmark.py', OBSERVER_PROGRAM))
+
+
+def install_observer():
+    target = SYSTEMD_DIR / OBSERVER_UNIT
+    health = LINUX.state / 'observer/health.json'
+    previous_mtime = health.stat().st_mtime_ns if health.exists() else None
+    write(target, observer_unit().encode(), 0o644)
+    try:
+        command(['/usr/bin/systemctl', 'daemon-reload'])
+        command(['/usr/bin/systemctl', 'enable', OBSERVER_UNIT])
+        command(['/usr/bin/systemctl', 'restart', OBSERVER_UNIT], timeout=180)
+        unavailable = 'observer unavailable under systemd; inspect journalctl -u %s and %s' % (
+            OBSERVER_UNIT, health)
+        verify_observer_health(health, previous_mtime, OBSERVER_STARTUP_ATTEMPTS, unavailable)
+        command(['/usr/bin/systemctl', 'is-active', '--quiet', OBSERVER_UNIT])
+    except (RuntimeError, OSError, ValueError, subprocess.SubprocessError):
+        subprocess.run(['/usr/bin/systemctl', 'disable', '--now', OBSERVER_UNIT],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=180)
+        target.unlink(missing_ok=True)
+        subprocess.run(['/usr/bin/systemctl', 'daemon-reload'],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=180)
+        raise
+
+
 def verify_backup_health(path, since, attempts=180):
     """Require a capture and a verified mirror made by the newly started service."""
     def fresh(value):
@@ -382,14 +455,12 @@ def main(argv=None):
     p.add_argument('--age-keygen')
     p.add_argument('--activate', action='store_true')
     p.add_argument('--enable-observer', action='store_true',
-                   help='macOS only: enable attribution only after benchmark.py passed on this host')
+                   help='enable deletion attribution; only after benchmark.py passed on this host')
     args = p.parse_args(argv)
     if linux:
         reason = linux_unsupported_reason()
         if reason:
             p.error(reason)
-        if args.enable_observer:
-            p.error(OBSERVER_UNSUPPORTED)
     elif sys.platform != 'darwin':
         p.error('automated backup installation supports macOS, Debian, and Ubuntu only')
     if args.remote_host.startswith('-') or any(c.isspace() for c in args.remote_host):
@@ -405,6 +476,10 @@ def main(argv=None):
     if linux:
         age, age_keygen = linux_preflight(user, args.age or '/usr/bin/age',
                                           args.age_keygen or '/usr/bin/age-keygen')
+        if args.enable_observer:
+            require_protected(SYSTEMD_DIR / OBSERVER_UNIT)
+            require_protected(LINUX.state / 'observer')
+            require_observer_qualified()
     else:
         age = args.age or shutil.which('age') or '/opt/homebrew/bin/age'
         age_keygen = args.age_keygen or shutil.which('age-keygen') or '/opt/homebrew/bin/age-keygen'
@@ -413,6 +488,9 @@ def main(argv=None):
     print('Installing protected helpers and independent keys', flush=True)
     for name in layout.helpers:
         write(prefix / name, (HERE / name).read_bytes(), 0o700)
+    if linux and (HERE / OBSERVER_PROGRAM).is_file():
+        # Installed for the benchmark; nothing runs it without --enable-observer.
+        write(prefix / OBSERVER_PROGRAM, (HERE / OBSERVER_PROGRAM).read_bytes(), 0o755)
     write(prefix / 'age', Path(age).resolve().read_bytes(), 0o700)
     write(prefix / 'age-keygen', Path(age_keygen).resolve().read_bytes(), 0o700)
     identity = keys / 'recovery.agekey'
@@ -482,8 +560,11 @@ def main(argv=None):
     write(config, (json.dumps(cfg, indent=2) + '\n').encode())
     if linux:
         install_systemd(args.activate)
+        if args.enable_observer:
+            install_observer()
         print(json.dumps({'installed': True, 'activated': args.activate, 'remote_key_decryption_verified': True,
-                          'service': UNIT, 'observer': 'unsupported on Linux'}))
+                          'service': UNIT, 'observer': 'enabled' if args.enable_observer
+                          else 'not enabled by this run: benchmark required'}))
         return
     logs = state / 'logs'
     directory(logs)

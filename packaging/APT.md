@@ -63,6 +63,36 @@ sudo-secretspec`. Installing or upgrading the package never configures a vault
 or edits sudoers; run the broker installer explicitly, as documented for the
 Linux installer media.
 
+## Install a release package directly
+
+For 0.21.1-sudo.10 and later, download the package for the machine’s Debian
+architecture and verify its GitHub build attestation before giving it to APT.
+Use a recent authenticated GitHub CLI. Run these commands in Bash. This route
+installs one version. Configure the signed repository above to receive updates.
+
+```bash
+(
+    set -euo pipefail
+    repo=frdminc/sudo-secretspec
+    tag=v0.21.1-sudo.10
+    arch=$(dpkg --print-architecture)
+    case "$arch" in amd64|arm64) ;; *) exit 1 ;; esac
+    version=${tag#v}
+    deb="sudo-secretspec_${version/-sudo./+sudo.}_${arch}.deb"
+    work=$(mktemp -d)
+    trap 'rm -rf "$work"' EXIT
+    cd "$work"
+    gh release download "$tag" --repo "$repo" --pattern "$deb" --pattern "$deb.sha256"
+    sha256sum --check "$deb.sha256"
+    ref="refs/tags/$tag"
+    commit=$(gh api "repos/$repo/commits/$tag" --jq .sha)
+    gh attestation verify "$deb" --repo "$repo" --source-ref "$ref" --source-digest "$commit" \
+        --cert-identity "https://github.com/$repo/.github/workflows/sudo-deb.yml@$ref" \
+        --deny-self-hosted-runners
+    sudo apt-get install "./$deb"
+)
+```
+
 ## Operator provisioning (once)
 
 Nothing below is done by any script in this repository.

@@ -170,8 +170,24 @@ LINUX_MEDIA_FILES = LINUX_MEDIA_FILES_THROUGH_SUDO_9 | {
         "sudo-secretspec/scripts/secrets-collect.py",
     )
 }
+LINUX_BACKUP_MEDIA = "share/sudo-secretspec/backup"
+LINUX_OBSERVER = f"{LINUX_BACKUP_MEDIA}/sudo-secretspec-fsobserve"
+LINUX_MEDIA_FILES |= {
+    "share/sudo-secretspec/BACKUPS.md",
+    LINUX_OBSERVER,
+    *(
+        f"{LINUX_BACKUP_MEDIA}/{name}"
+        for name in (
+            "install.py",
+            "backup.py",
+            "observer.py",
+            "observer_linux.py",
+            "benchmark.py",
+        )
+    ),
+}
 # Mode 0755 in the archive; every other member must be 0644.
-LINUX_MEDIA_EXECUTABLES = frozenset({"libexec/sudo-secretspec"})
+LINUX_MEDIA_EXECUTABLES = frozenset({"libexec/sudo-secretspec", LINUX_OBSERVER})
 # The sha256 of the source archive the CI build compiled, shipped in the artifact
 # so it can be compared with the archive hashed here for the formula.
 SOURCE_SHA_FILE = "source.sha256"

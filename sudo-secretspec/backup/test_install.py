@@ -119,10 +119,6 @@ class PlatformGateTests(Sandbox):
         for argv in (ARGS, []):
             self.assertIn('services.sudo-secretspec.backup', self.refusal(argv))
 
-    def test_observer_is_unsupported(self):
-        message = self.refusal(ARGS + ['--enable-observer'])
-        self.assertIn('no equivalent Linux process attribution', message)
-
     def test_other_distributions_and_non_systemd_hosts_are_refused(self):
         (self.root / 'os-release').write_text('ID="fedora"\nID_LIKE=debian\n')
         self.assertIn('Debian and Ubuntu only', self.refusal(ARGS))
@@ -319,7 +315,10 @@ class InstallFlowTests(Sandbox):
         self.assertIn('StrictHostKeyChecking=yes', config['ssh_command'])
         self.assertNotIn('notify_argv', config)
         installed = {Path(p).name for p in self.writes if Path(p).parent == self.linux.prefix}
-        self.assertEqual(installed, {'backup.py', 'age', 'age-keygen'})
+        self.assertEqual(installed, {'backup.py', 'observer.py', 'observer_linux.py',
+                                     'benchmark.py', 'age', 'age-keygen'})
+        # Installing never activates attribution.
+        self.assertNotIn(str(self.root / 'units' / install.OBSERVER_UNIT), self.writes)
         unit, mode = self.writes[str(self.root / 'units' / install.UNIT)]
         self.assertEqual(mode, 0o644)
         self.assertIn('ExecStart=/usr/bin/python3 -I %s --config %s watch\n'
@@ -343,6 +342,58 @@ class InstallFlowTests(Sandbox):
             ['start', install.UNIT]])
         verify.assert_called_once()
         self.assertEqual(verify.call_args[0][0], self.linux.health)
+
+    def test_linux_installs_packaged_tracer_without_activating_it(self):
+        argv = self.prepare_linux()
+        media = self.root / 'media'
+        media.mkdir()
+        for name in self.linux.helpers + (install.OBSERVER_PROGRAM,):
+            (media / name).write_bytes(name.encode())
+        self.patch('HERE', media)
+        self.run_main(argv)
+        self.assertEqual(self.writes[str(self.linux.prefix / install.OBSERVER_PROGRAM)],
+                         (install.OBSERVER_PROGRAM.encode(), 0o755))
+        self.assertNotIn(str(self.root / 'units' / install.OBSERVER_UNIT), self.writes)
+
+    def test_linux_observer_opt_in_without_benchmark_changes_nothing(self):
+        argv = self.prepare_linux()
+        gate = self.patch('subprocess.run', return_value=SimpleNamespace(
+            returncode=2, stdout=b'{"qualified": false, "reason": "benchmark_missing"}'))
+        with self.assertRaisesRegex(RuntimeError, 'benchmark_missing'):
+            self.run_main(argv + ['--enable-observer'])
+        self.assertEqual((self.commands, self.writes), ([], {}))
+        self.assertIn('gate', gate.call_args[0][0])
+
+    def test_linux_observer_opt_in_installs_and_verifies_the_service(self):
+        argv = self.prepare_linux()
+        self.patch('require_observer_qualified')
+        verify = self.patch('verify_observer_health')
+        self.assertEqual(self.run_main(argv + ['--enable-observer'])['observer'], 'enabled')
+        unit, mode = self.writes[str(self.root / 'units' / install.OBSERVER_UNIT)]
+        self.assertEqual(mode, 0o644)
+        self.assertIn('ExecStart=/usr/bin/python3 -I %s observe --state %s --vault %s\n' % (
+            self.linux.prefix / 'observer.py', self.linux.state / 'observer', self.linux.vault),
+            unit.decode())
+        for line in ('RestartPreventExitStatus=2', 'KillMode=mixed', 'UMask=0077'):
+            self.assertIn(line + '\n', unit.decode())
+        self.assertEqual(self.systemd_commands()[-3:], [
+            ['enable', install.OBSERVER_UNIT], ['restart', install.OBSERVER_UNIT],
+            ['is-active', '--quiet', install.OBSERVER_UNIT]])
+        verify.assert_called_once()
+
+    def test_linux_observer_failed_activation_is_removed(self):
+        argv = self.prepare_linux()
+        self.patch('require_observer_qualified')
+        self.patch('verify_observer_health', side_effect=RuntimeError('observer unavailable'))
+        run = self.patch('subprocess.run')
+        self.patch('write', lambda path, data, mode=0o600: (
+            path.parent.mkdir(parents=True, exist_ok=True), path.write_bytes(data))
+            if self.root in path.parents else None)
+        with self.assertRaisesRegex(RuntimeError, 'observer unavailable'):
+            self.run_main(argv + ['--enable-observer'])
+        self.assertFalse((self.root / 'units' / install.OBSERVER_UNIT).exists())
+        self.assertIn(['/usr/bin/systemctl', 'disable', '--now', install.OBSERVER_UNIT],
+                      [call.args[0] for call in run.call_args_list])
 
     def test_macos_default_paths_are_unchanged(self):
         self.assertEqual([str(value) for value in install.MACOS[:6]], [

@@ -19,6 +19,12 @@ install -Dm755 "$binary" "$media/libexec/sudo-secretspec"
 install -Dm644 "$root/sudo-secretspec/AI-GUIDANCE.md" "$media/share/sudo-secretspec/AI-GUIDANCE.md"
 install -Dm644 "$root/sudo-secretspec/sudo-secretspec-retired.toml" "$media/share/sudo-secretspec/sudo-secretspec-retired.toml"
 bash "$root/packaging/install-skills.sh" "$media/share/sudo-secretspec/skills"
+share="$media/share/sudo-secretspec"
+install -m644 "$root/sudo-secretspec/BACKUPS.md" "$share/"
+for helper in install.py backup.py observer.py observer_linux.py benchmark.py; do
+    install -Dm644 "$root/sudo-secretspec/backup/$helper" "$share/backup/$helper"
+done
+sh "$root/sudo-secretspec/backup/build_observer_linux.sh" "$share/backup"
 install -m644 "$root/README.downstream.md" "$media/README.md"
 install -m644 "$root/LICENSE" "$media/LICENSE"
 cat > "$media/INSTALL.txt" <<'INSTALL'
@@ -33,6 +39,9 @@ Use an ordinary operator account with interactive sudo permission.
 No passwordless sudo is needed to bootstrap. The installer creates the public
 client at /usr/bin/sudo-secretspec and the protected broker at
 /usr/libexec/sudo-secretspec.
+For optional encrypted backups and deletion attribution, see
+share/sudo-secretspec/BACKUPS.md. The Linux observer requires libbpf1 and a
+successful benchmark on the target host before activation.
 After installation:
   sudo-secretspec doctor
 Agent skills are in share/sudo-secretspec/skills/. Keep the two directories

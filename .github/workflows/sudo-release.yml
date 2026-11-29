@@ -354,7 +354,7 @@ jobs:
       - name: Install build dependencies
         run: |
           apt-get update -qq
-          apt-get install -y --no-install-recommends ca-certificates curl git build-essential pkg-config libsqlite3-dev
+          apt-get install -y --no-install-recommends ca-certificates curl git build-essential pkg-config libsqlite3-dev clang libbpf-dev linux-libc-dev
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false

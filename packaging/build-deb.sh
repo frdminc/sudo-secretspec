@@ -35,7 +35,11 @@ CONTROL
 media="$stage/usr/lib/sudo-secretspec/installer"
 install -Dm755 "$engine" "$stage/usr/bin/secretspec"
 install -Dm755 "$broker" "$media/libexec/sudo-secretspec"
-deps=$(dpkg-shlibdeps -O -e"$stage/usr/bin/secretspec" -e"$media/libexec/sudo-secretspec")
+share="$media/share/sudo-secretspec"
+observer="$share/backup/sudo-secretspec-fsobserve"
+mkdir -p "$share/backup"
+sh "$root/sudo-secretspec/backup/build_observer_linux.sh" "$share/backup"
+deps=$(dpkg-shlibdeps -O -e"$stage/usr/bin/secretspec" -e"$media/libexec/sudo-secretspec" -e"$observer")
 [[ "$deps" == shlibs:Depends=* ]]
 cat > "$stage/DEBIAN/control" <<CONTROL
 Package: sudo-secretspec
@@ -50,12 +54,11 @@ Recommends: git, age, python3, openssh-client, sudo
 Description: SecretSpec user CLI and privilege-separated broker installer media
  Includes the fork engine for SOPS/age sharing and explicit broker provisioning.
 CONTROL
-share="$media/share/sudo-secretspec"
 for doc in AI-GUIDANCE.md BACKUPS.md sudo-secretspec-retired.toml; do
     install -Dm644 "$root/sudo-secretspec/$doc" "$share/$doc"
 done
 bash "$root/packaging/install-skills.sh" "$share/skills"
-for helper in install.py backup.py; do
+for helper in install.py backup.py observer.py observer_linux.py benchmark.py; do
     install -Dm644 "$root/sudo-secretspec/backup/$helper" "$share/backup/$helper"
 done
 install -Dm644 "$root/LICENSE" "$stage/usr/share/doc/sudo-secretspec/copyright"

@@ -66,6 +66,9 @@
       specialisation.backup-disabled.configuration = {
         services.sudo-secretspec.backup.enable = lib.mkForce false;
       };
+      specialisation.backup-observer.configuration = {
+        services.sudo-secretspec.backup.observer.enable = true;
+      };
       system.switch.enable = true;
       virtualisation.diskSize = 4096;
     };
@@ -274,6 +277,80 @@
       check_mirrored(fourth)
       check_mirrored(before_reboot)
       machine.succeed("su dann -c 'sudo-secretspec backup status'")
+
+      # ---- deletion attribution is a second opt-in ---------------------------
+      observer_unit = "sudo-secretspec-backup-observer.service"
+      observer_state = f"{state}/observer"
+      machine.fail(f"systemctl cat {observer_unit}")
+      machine.fail("command -v sudo-secretspec-observer-benchmark")
+      observer_files = "${cfg.backup.observer.package}/libexec/sudo-secretspec-backup"
+      for name in ("observer.py", "observer_linux.py", "benchmark.py", "sudo-secretspec-fsobserve"):
+          machine.succeed(f"test -f {observer_files}/{name}")
+
+
+      def refused(reason: str) -> None:
+          machine.wait_until_succeeds(f"systemctl is-failed {observer_unit}", timeout=120)
+          status = machine.succeed(f"systemctl show -p ExecMainStatus --value {observer_unit}")
+          assert status.strip() == "2", status
+          record = json.loads(machine.succeed(f"cat {observer_state}/health.json"))
+          assert record["errors"] == [reason], record
+
+
+      base_system = machine.succeed("readlink -f /run/current-system").strip()
+      # The switch reports the unit that refuses to start without a benchmark.
+      machine.execute(
+          "/run/current-system/specialisation/backup-observer/bin/switch-to-configuration test"
+      )
+      refused("benchmark_missing")
+      # A short run exercises real attribution but never qualifies the host.
+      machine.fail("sudo-secretspec-observer-benchmark --seconds 90")
+      report = json.loads(machine.succeed(f"cat {observer_state}/benchmark.json"))
+      assert report["attribution_proof"]["passed"], report
+      assert report["errors"] == ["benchmark_too_short_for_acceptance"], report
+      assert not report["passed"], report
+      machine.succeed(f"systemctl reset-failed {observer_unit}")
+      machine.succeed(f"systemctl start {observer_unit}")
+      refused("benchmark_failed")
+
+      # ---- a real qualification, then the active service ---------------------
+      # The CPU limit is meaningless under software emulation, so a VM without
+      # KVM records that this leg did not run; it must then be exercised on a
+      # native x86_64 host.
+      virtualisation = machine.execute("systemd-detect-virt")[1].strip()
+      if virtualisation != "kvm":
+          print(f"OBSERVER_ACTIVATION_SKIPPED virtualisation={virtualisation}")
+      else:
+          machine.succeed(f"systemctl reset-failed {observer_unit}")
+          # The full ten minutes: the command itself fails unless it qualifies.
+          machine.succeed("sudo-secretspec-observer-benchmark", timeout=900)
+          report = json.loads(machine.succeed(f"cat {observer_state}/benchmark.json"))
+          print("OBSERVER_QUALIFICATION " + json.dumps(report, sort_keys=True))
+          assert report["passed"] and report["attribution_proof"]["passed"], report
+          assert report["duration_seconds"] >= 600 and report["errors"] == [], report
+          machine.succeed(f"systemctl start {observer_unit}")
+          machine.wait_until_succeeds(
+              "jq -e '.status == \"observing\" or .status == \"waiting_for_events\"' "
+              f"{observer_state}/health.json",
+              timeout=120,
+          )
+          machine.succeed(f"systemctl is-active {observer_unit}")
+          # One short-lived process against the real vault; `exec` keeps the PID.
+          probe = "${cfg.vault}/observer-probe"
+          pid = int(machine.succeed(
+              f"touch {probe} && sh -c 'echo $$; exec ${pkgs.coreutils}/bin/rm {probe}'"
+          ).strip())
+          select = f"select(.pid == {pid} and .event == \"unlink\")"
+          incidents = f"{observer_state}/incidents.jsonl"
+          machine.wait_until_succeeds(f"jq -e '{select}' {incidents}", timeout=60)
+          record = json.loads(machine.succeed(f"jq -c '{select}' {incidents}"))
+          assert record["uid"] == 0 and record["paths"] == [probe], record
+          expected = machine.succeed("readlink -f ${pkgs.coreutils}/bin/rm").strip()
+          assert record["executable"] == expected, record
+          live = json.loads(machine.succeed(f"cat {observer_state}/health.json"))
+          assert live["errors"] == [] and live["event_loss"] == 0, live
+          machine.succeed(f"systemctl is-active {observer_unit}")
+      machine.execute(f"{base_system}/bin/switch-to-configuration test")
+      machine.fail(f"systemctl cat {observer_unit}")
 
       # ---- disabling removes the service, never keys or history --------------
       machine.succeed(

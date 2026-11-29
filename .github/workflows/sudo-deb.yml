@@ -37,7 +37,7 @@ jobs:
       - name: Install Debian build dependencies
         run: |
           apt-get update -qq
-          apt-get install -y --no-install-recommends build-essential ca-certificates clang cmake curl git apt-utils gnupg gpgv pkg-config libsqlite3-dev libssl-dev python3
+          apt-get install -y --no-install-recommends build-essential ca-certificates clang cmake curl git apt-utils gnupg gpgv pkg-config libsqlite3-dev libssl-dev libbpf-dev linux-libc-dev python3
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false

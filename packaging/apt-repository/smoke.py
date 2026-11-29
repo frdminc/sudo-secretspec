@@ -67,7 +67,7 @@ def make_deb(directory: Path, version: str, arch: str) -> aptrepo.Package:
     for name in sorted(aptrepo.REQUIRED_FILES):
         path = stage / name
         path.parent.mkdir(parents=True, exist_ok=True)
-        binary = name in (aptrepo.ENGINE, aptrepo.BROKER)
+        binary = name in aptrepo.EXECUTABLES
         path.write_bytes(bytes(elf) if binary else f"{name} {version}\n".encode())
         path.chmod(0o755 if binary else 0o644)
     (stage / "DEBIAN").mkdir()

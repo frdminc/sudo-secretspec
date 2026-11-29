@@ -3390,7 +3390,9 @@ def linux_media(release, cut, dest, *, extra=None, omit=None):
     with tarfile.open(path, "w:gz") as archive:
         for relative in sorted(release.linux_media_files(cut) - {omit}):
             member = tarfile.TarInfo(f"{prefix}/{relative}")
-            member.mode = 0o755 if relative == "libexec/sudo-secretspec" else 0o644
+            member.mode = (
+                0o755 if relative in release.LINUX_MEDIA_EXECUTABLES else 0o644
+            )
             body = b"installer payload\n"
             member.size = len(body)
             archive.addfile(member, io.BytesIO(body))

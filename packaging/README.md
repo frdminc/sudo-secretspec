@@ -246,6 +246,8 @@ archives hold only `sudo-secretspec/SKILL.md`), `README.md`, `LICENSE`, and
 `INSTALL.txt`. Extracting the archive only writes the media; privilege
 changes require the explicit installer invocation below.
 
+For 0.21.1-sudo.10 and later, the archive also includes the backup guide, setup and recovery tools, and the optional Linux deletion observer under `share/sudo-secretspec/`. The observer needs the distribution’s libbpf runtime and a successful ten-minute benchmark on the target host.
+
 The `linux-artifact` job builds the locked companion crate for
 `x86_64-unknown-linux-gnu` inside `debian:12` on a GitHub-hosted Ubuntu x86_64
 runner. Debian 12 provides [glibc 2.36](https://packages.debian.org/bookworm/libc6);

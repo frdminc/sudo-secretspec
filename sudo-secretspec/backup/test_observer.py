@@ -3,6 +3,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -206,13 +207,21 @@ class StorageTests(unittest.TestCase):
             self.assertEqual(len(list(Path(tmp).iterdir())), 1)
 
     def test_unprivileged_run_explicitly_reports_unavailable(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            state = Path(tmp)
-            with patch.object(observer.os, 'geteuid', return_value=os.getuid()), patch.object(observer.sys, 'platform', 'linux'):
-                self.assertEqual(observer.run_observer(state, '/tmp/fixture', 0.01), 1)
-            health = json.loads((state / 'health.json').read_text())
-            self.assertEqual(health['status'], 'unavailable')
-            self.assertFalse(health['coverage_verified'])
+        for platform, reason in (('linux', 'requires_linux_root'),
+                                 ('darwin', 'requires_macos_root_and_full_disk_access'),
+                                 ('freebsd15', 'unsupported_platform')):
+            with self.subTest(platform=platform), tempfile.TemporaryDirectory() as tmp:
+                state = Path(tmp)
+                # A non-root identity that still owns the temporary state.
+                uid = os.getuid() or 4242
+                with patch.object(observer.os, 'geteuid', return_value=uid), \
+                        patch.object(observer.sys, 'platform', platform), \
+                        patch.object(observer, 'secure_directory'):
+                    self.assertEqual(observer.run_observer(state, '/tmp/fixture', 0.01), 1)
+                health = json.loads((state / 'health.json').read_text())
+                self.assertEqual(health['status'], 'unavailable')
+                self.assertEqual(health['errors'], [reason])
+                self.assertFalse(health['coverage_verified'])
 
 
 class MetricsTests(unittest.TestCase):
@@ -232,6 +241,198 @@ class MetricsTests(unittest.TestCase):
         with patch.object(observer.subprocess, 'run', return_value=result):
             with self.assertRaisesRegex(observer.ObserverError, 'metrics_process_missing'):
                 observer.process_tree_metrics(20, 10)
+
+
+FINGERPRINT = {'kernel': 'synthetic', 'helpers': {}, 'tools': {}}
+
+
+def qualified_report(**changes):
+    report = {'schema': 1, 'passed': True, 'coverage_verified': True, 'errors': [], 'event_loss': 0,
+              'duration_seconds': 600.5, 'cpu_percent_one_core': 0.4, 'max_rss_bytes': 50 * 1024 ** 2,
+              'attribution_proof': {'passed': True}, 'fingerprint': FINGERPRINT}
+    report.update(changes)
+    return report
+
+
+class GateTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.state = Path(temporary.name)
+
+    def problem(self, report, mode=0o600):
+        path = self.state / 'benchmark.json'
+        observer.atomic_json(path, report)
+        path.chmod(mode)
+        return observer.benchmark_problem(self.state, FINGERPRINT)
+
+    def test_only_a_complete_current_proof_qualifies(self):
+        self.assertIsNone(self.problem(qualified_report()))
+        for change, reason in (
+                ({'fingerprint': dict(FINGERPRINT, kernel='upgraded')}, 'benchmark_stale_for_this_host'),
+                ({'passed': False}, 'benchmark_failed'),
+                ({'event_loss': 1}, 'benchmark_failed'),
+                ({'errors': ['event_loss']}, 'benchmark_failed'),
+                ({'coverage_verified': False}, 'benchmark_failed'),
+                ({'attribution_proof': None}, 'benchmark_attribution_unproven'),
+                ({'attribution_proof': {'passed': False}}, 'benchmark_attribution_unproven'),
+                ({'duration_seconds': 599}, 'benchmark_limits_not_met'),
+                ({'cpu_percent_one_core': 1.01}, 'benchmark_limits_not_met'),
+                ({'max_rss_bytes': 100 * 1024 ** 2 + 1}, 'benchmark_limits_not_met'),
+                ({'duration_seconds': 'long'}, 'benchmark_report_invalid')):
+            with self.subTest(change=change):
+                self.assertEqual(self.problem(qualified_report(**change)), reason)
+
+    def test_missing_exposed_or_linked_report_does_not_qualify(self):
+        self.assertEqual(observer.benchmark_problem(self.state, FINGERPRINT), 'benchmark_missing')
+        self.assertEqual(self.problem(qualified_report(), mode=0o644), 'benchmark_report_unprotected')
+        (self.state / 'benchmark.json').rename(self.state / 'elsewhere')
+        (self.state / 'elsewhere').chmod(0o600)
+        (self.state / 'benchmark.json').symlink_to(self.state / 'elsewhere')
+        self.assertEqual(observer.benchmark_problem(self.state, FINGERPRINT),
+                         'benchmark_report_unprotected')
+
+    def test_second_observer_on_one_state_is_refused(self):
+        first = observer.lock_state(self.state)
+        try:
+            with self.assertRaisesRegex(observer.ObserverError, 'observer_already_running'):
+                observer.lock_state(self.state)
+        finally:
+            os.close(first)
+        os.close(observer.lock_state(self.state))
+
+
+class LinuxContractTests(unittest.TestCase):
+    RECORD = {'event': 'rename', 'paths': ['/var/lib/x/a', '/var/lib/x/b'], 'pid': 41, 'uid': 65534,
+              'executable': '/usr/bin/mv', 'event_time': '2026-11-29T00:00:00Z'}
+
+    def test_records_are_reduced_to_the_whitelist(self):
+        record = observer.checked_record(dict(self.RECORD, argv=['SECRET'], env={'A': 'SECRET'},
+                                              comm='mv'))
+        self.assertNotIn('SECRET', json.dumps(record))
+        self.assertEqual(set(record), {'observed_at', 'event', 'paths', 'pid', 'uid',
+                                       'executable', 'event_time'})
+
+    def test_unattributed_records_fail_closed(self):
+        for change in ({'pid': None}, {'pid': 0}, {'uid': '0'}, {'uid': -1}, {'executable': 'mv'},
+                       {'executable': None}, {'paths': []}, {'paths': ['relative']},
+                       {'event': 'open'}):
+            with self.subTest(change=change), self.assertRaises(observer.ObserverError):
+                observer.checked_record(dict(self.RECORD, **change))
+
+    def test_tools_never_use_path_lookup(self):
+        with self.assertRaisesRegex(observer.ObserverError, 'tool_missing:tracer'):
+            observer.resolve_tools(('tracer',), {'tracer': 'relative/tracer'})
+        self.assertEqual(observer.resolve_tools(('python',), {'python': __file__}),
+                         {'python': __file__})
+
+    def test_proc_metrics_include_reaped_time_and_peak_memory(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            proc = Path(tmp)
+
+            def process(pid, parent, times, peak):
+                (proc / str(pid)).mkdir()
+                fields = ['S', str(parent)] + ['0'] * 9 + [str(t) for t in times] + ['0'] * 10
+                (proc / str(pid) / 'stat').write_text('%d (a b) c) %s\n' % (pid, ' '.join(fields)))
+                (proc / str(pid) / 'status').write_text(
+                    'Name:\tx\nVmHWM:\t%d kB\nVmRSS:\t1 kB\n' % peak)
+
+            process(10, 1, (900, 0, 0, 0), 100)
+            process(20, 10, (10, 20, 30, 40), 200)
+            process(21, 20, (100, 0, 0, 0), 50)
+            process(30, 1, (500, 0, 0, 0), 900)
+            with patch.object(observer.os, 'sysconf', return_value=100):
+                cpu, rss = observer.linux_tree_metrics(20, 10, proc)
+                with self.assertRaisesRegex(observer.ObserverError, 'metrics_process_missing'):
+                    observer.linux_tree_metrics(99, 10, proc)
+        self.assertEqual(cpu, 2.0)
+        self.assertEqual(rss, 350 * 1024)
+
+
+# A stand-in backend: the child prints one line per synthetic kernel event.
+FAKE_BACKEND = '''
+class BackendError(Exception):
+    pass
+REQUIRED_PROGRAMS = ()
+class Parser:
+    def __init__(self, vault):
+        self.ready = False
+        self.events_seen = 0
+        self.event_loss = 0
+        self.bpf_run_time_ns = 3000000
+        self.bpf_map_bytes = 4096
+    def feed(self, line):
+        if line == b'ready':
+            self.ready = True
+        elif line == b'lost':
+            self.event_loss += 1
+        elif line == b'bad':
+            raise BackendError('backend_schema_invalid')
+        elif line == b'event':
+            self.events_seen += 1
+            return [{'event': 'unlink', 'paths': ['/synthetic/a'], 'pid': 7, 'uid': 0,
+                     'executable': '/usr/bin/rm', 'argv': ['SECRET']}]
+        return []
+def classify_stderr(data):
+    return None if data.startswith(b'warning') else 'backend_stderr'
+def command(vault, tools, bpf_stats=False):
+    assert bpf_stats  # Every run here is a benchmark.
+    return [PYTHON, '-c', SCRIPT]
+'''
+
+
+class LinuxRunTests(unittest.TestCase):
+    """The Linux consumer loop against a real child process and a fake backend."""
+
+    def run_backend(self, script, seconds=1.0):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        state = Path(os.path.realpath(temporary.name))
+        backend = type(observer)('fake_backend')
+        backend.PYTHON, backend.SCRIPT = sys.executable, script
+        exec(FAKE_BACKEND, backend.__dict__)
+        with patch.object(observer, 'load_backend', return_value=backend), \
+                patch.object(observer.sys, 'platform', 'linux'), \
+                patch.object(observer, 'ROOT_UID', os.geteuid()), \
+                patch.object(observer, 'fingerprint', return_value=FINGERPRINT), \
+                patch.object(observer, 'linux_tree_metrics', return_value=(0.0, 1024)), \
+                patch.object(observer, 'secure_directory'), \
+                patch('builtins.print'):
+            code = observer.run_observer(state, '/synthetic', seconds)
+        report = json.loads((state / 'benchmark.json').read_text())
+        return state, code, report
+
+    def test_events_and_flushed_loss_are_both_accounted(self):
+        script = ('import signal,sys,time\n'
+                  'def stop(*_):\n print("lost", flush=True); sys.exit(0)\n'
+                  'signal.signal(signal.SIGINT, stop)\n'
+                  'sys.stderr.write("warning: harmless\\n"); sys.stderr.flush()\n'
+                  'print("ready"); print("event", flush=True); time.sleep(60)\n')
+        state, code, report = self.run_backend(script, seconds=3)
+        self.assertEqual(code, 1)
+        self.assertEqual(report['matching_events'], 1)
+        self.assertEqual(report['event_loss'], 1)
+        self.assertIn('event_loss', report['errors'])
+        self.assertNotIn('bpf_stats_unavailable', report['errors'])
+        self.assertAlmostEqual(report['cpu_percent_one_core'], report['bpf_cpu_percent_one_core']
+                               + report['userspace_cpu_percent_one_core'])
+        self.assertGreater(report['bpf_cpu_percent_one_core'], 0)
+        self.assertFalse(report['passed'])
+        incidents = (state / 'incidents.jsonl').read_text()
+        self.assertIn('observer_gap', incidents)
+        self.assertNotIn('SECRET', incidents)
+
+    def test_dead_or_unreadable_backend_is_a_recorded_failure(self):
+        for script, error in (('print("ready")', 'backend_exited'),
+                              ('import time; print("ready"); print("bad", flush=True); time.sleep(60)',
+                               'backend_schema_invalid'),
+                              ('import sys,time; sys.stderr.write("boom"); sys.stderr.flush(); time.sleep(60)',
+                               'backend_stderr')):
+            with self.subTest(error=error):
+                state, code, report = self.run_backend(script, seconds=30)
+                self.assertEqual(code, 1)
+                self.assertIn(error, report['errors'])
+                self.assertIn('observer_gap', (state / 'incidents.jsonl').read_text())
 
 
 if __name__ == '__main__':

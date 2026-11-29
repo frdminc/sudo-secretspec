@@ -29,6 +29,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- In 0.21.1-sudo.10, Debian, Ubuntu and NixOS operators can opt into process attribution for successful vault deletions and renames. The observer records the process, user and affected paths and reports gaps. Activation requires a ten-minute benchmark on the target host.
+
 - Downstream 0.21.1-sudo.10 adds native Debian packages for amd64 and arm64 with the fork user CLI and broker installer media. Operators can publish the verified release packages to a signed APT repository on GitHub Pages. Linux operators can configure encrypted backup, SSH replication, status and isolated restore with systemd or the NixOS module. The Nix flake also packages the fork user CLI.
 
 - Rolling back to 0.21.1-sudo.7 now explains the final step to restore the ownership its health check expects.

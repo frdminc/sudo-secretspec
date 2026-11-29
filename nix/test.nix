@@ -75,6 +75,8 @@
       for absent in [
           "systemctl cat sudo-secretspec-backup.service",
           "systemctl cat sudo-secretspec-backup-config.service",
+          "systemctl cat sudo-secretspec-backup-observer.service",
+          "command -v sudo-secretspec-observer-benchmark",
           "test -e /etc/sudo-secretspec-backup.json",
           "test -e /var/lib/sudo-secretspec-backup",
           "test -e /run/sudo-secretspec-backup",

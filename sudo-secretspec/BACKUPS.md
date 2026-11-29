@@ -83,7 +83,7 @@ sudo-secretspec backup status
 
 **NixOS.** Use the fork’s flake module. Provision a protected recovery identity outside the Nix store and an append-only bare Git mirror. Set `services.sudo-secretspec.backup.enable` and `services.sudo-secretspec.backup.remote`, and configure the runtime key and known-hosts paths for the chosen mirror. The module builds the protected configuration at runtime. [Module options](../nix/backup.nix)
 
-**Verification.** Run `sudo-secretspec backup status` before and after a broker change. A nonzero exit calls for investigation even when the local and mirrored commits match. A failed capture leaves both repositories at the last good snapshot. Restore a known revision to a fresh directory in an isolated guest and verify both its contents and audit ledger. The optional Endpoint Security deletion observer described below is specific to macOS.
+**Verification.** Run `sudo-secretspec backup status` before and after a broker change. A nonzero exit calls for investigation even when the local and mirrored commits match. A failed capture leaves both repositories at the last good snapshot. Restore a known revision to a fresh directory in an isolated guest and verify both its contents and audit ledger. Deletion attribution is a separate opt-in, [described below](#deletion-attribution-on-linux-target-0211-sudo10-unreleased).
 
 ## Commands and health (0.21.1-sudo.6+)
 
@@ -186,6 +186,58 @@ current external capture protocol detects concurrent changes but is not a
 global transaction lock against arbitrary root writes or filesystem damage.
 An actor able to delete both repositories and their keys can defeat this
 protection; indefinite retention is a policy, not unlimited physical storage.
+
+### Deletion attribution on Linux (target 0.21.1-sudo.10, unreleased)
+
+Optional, off by default, and independent of backups. Installing a package or
+running backup setup never starts it. It records successful deletions and
+renames that involve the vault, with the PID, UID, executable and paths, using
+the fork's own eBPF tracer (`sudo-secretspec-fsobserve`). It needs Linux 5.19 or later
+with BTF, on x86_64 or arm64. Where the kernel cannot attach the preferred probe
+type, the tracer falls back to kprobes. Older kernels are refused. The benchmark
+on your own host decides whether attribution works there. Process arguments, environments and file contents are
+never recorded. Events are attributed in the kernel; a process that has already
+exited is not looked up afterwards.
+
+The observer starts only after a benchmark has passed on the same host. The
+benchmark runs for ten minutes. At the start, middle and end it makes disposable
+renames and removals with short-lived processes under UID 65534, including
+relative paths, renames into and out of the observed directory, directory
+removal, a burst of removals and one removal the kernel refuses. It passes only
+if every successful operation is recorded exactly once with the right PID, UID,
+executable and paths, the refused one is not recorded, no event was lost, average
+CPU stays at or below 1% of one core and peak resident memory at or below
+100 MiB. CPU includes the observer's processes and the run time of its in-kernel
+probes. Memory covers the processes; the report lists kernel map memory
+separately.
+
+A result is valid for the running kernel, the observer helpers and the tracer
+binary. **After a kernel, tracer or SecretSpec update the service refuses to
+start until the benchmark passes again**, and attribution is absent meanwhile.
+Check `systemctl status sudo-secretspec-backup-observer` after updates; `doctor`
+and `backup status` do not report observer health.
+
+**Debian and Ubuntu.** After backup setup:
+
+```sh
+# Only if the observer service already exists:
+sudo systemctl stop sudo-secretspec-backup-observer
+sudo /usr/bin/python3 -I /usr/libexec/sudo-secretspec-backup/benchmark.py
+```
+
+If it passes, repeat the backup setup command with `--enable-observer`. A failed
+activation removes the observer service; backups keep running.
+
+**NixOS.** Set
+`services.sudo-secretspec.backup.observer.installBenchmark = true`, rebuild, run
+`sudo sudo-secretspec-observer-benchmark`, then set
+`services.sudo-secretspec.backup.observer.enable = true` and rebuild. After an
+update, run the benchmark again (stop the service first), then start the service.
+
+Health is in `/var/lib/sudo-secretspec-backup/observer/health.json` and records
+are in `incidents.jsonl` beside it, both readable by root only. Lost events and
+observer failures are reported there and leave an `observer_gap` entry. Nothing
+is recorded while the observer is stopped.
 
 ### Protected capture memory
 

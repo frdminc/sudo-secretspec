@@ -269,11 +269,11 @@ enum Cmd {
 
 #[derive(Debug, Subcommand)]
 enum BackupCmd {
-    /// Read the root-owned health summary without opening the vault (0.21.1-sudo.6+).
+    /// Read the root-owned health summary without opening the vault (macOS 0.21.1-sudo.6+, Linux 0.21.1-sudo.10+).
     Status,
-    /// Capture and replicate a validated snapshot; requires sudo authentication (0.21.1-sudo.6+).
+    /// Capture and replicate a validated snapshot; requires sudo authentication (macOS 0.21.1-sudo.6+, Linux 0.21.1-sudo.10+).
     Run,
-    /// Decrypt one full commit into a new isolated directory; requires sudo (0.21.1-sudo.6+).
+    /// Decrypt one full commit into a new isolated directory; requires sudo (macOS 0.21.1-sudo.6+, Linux 0.21.1-sudo.10+).
     ///
     /// Never overwrites the live vault. Validate the isolated restore before an
     /// operator promotes it. COMMIT must be the full 40-character Git object ID.

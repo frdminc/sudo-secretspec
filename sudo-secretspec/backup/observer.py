@@ -1,14 +1,20 @@
 #!/usr/bin/env python3
-"""Best-effort Endpoint Security attribution, independent of vault backups.
+"""Best-effort deletion attribution, independent of vault backups.
 
-Requires root and Full Disk Access for /usr/bin/eslogger. eslogger is not a
-stable API: unknown schemas, sequence loss and startup failures are explicit
+macOS uses Endpoint Security through /usr/bin/eslogger and requires root and
+Full Disk Access. Linux (0.21.1-sudo.10+) uses the kernel backend in
+observer_linux.py, requires root, and observes only after benchmark.py has
+passed for this kernel, these helpers and these tools. Neither event source is
+a stable API: unknown schemas, event loss and startup failures are explicit
 health failures. Raw events, stderr, argv and environments are never persisted.
 """
 from __future__ import annotations
 
 import argparse
 import datetime as dt
+import fcntl
+import hashlib
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -21,6 +27,19 @@ import time
 import uuid
 
 DEFAULT_STATE = Path('/var/db/sudo-secretspec-backup/observer')
+DEFAULT_VAULT = '/var/db/sudo-secretspec'
+LINUX_STATE = Path('/var/lib/sudo-secretspec-backup/observer')
+LINUX_VAULT = '/var/lib/sudo-secretspec'
+LINUX_BACKEND = 'observer_linux.py'
+LINUX_HELPERS = ('observer.py', LINUX_BACKEND, 'benchmark.py')
+LINUX_TOOL_DIR = '/usr/bin'
+STARTUP_TIMEOUT = 90
+MIN_BENCHMARK_SECONDS = 600
+MAX_CPU_PERCENT = 1.0
+MAX_RSS_BYTES = 100 * 1024 * 1024
+# Exit status for "not qualified on this host": the service must not retry it.
+EXIT_UNQUALIFIED = 2
+ROOT_UID = 0
 MAX_LINE = 2 * 1024 * 1024
 ROTATE_BYTES = 4 * 1024 * 1024
 EVENTS = ('unlink', 'rename')  # macOS eslogger exposes directory removal as unlink.
@@ -202,9 +221,251 @@ def process_tree_metrics(root_pid: int, own_pid: int) -> tuple[float, int]:
             sum(rows[p][2] for p in pids | {own_pid} if p in rows))
 
 
-def run_observer(state: Path, vault: str, benchmark_seconds: float | None = None) -> int:
+def load_backend():
+    """Load the sibling backend by path: ``python -I`` omits the script directory."""
+    path = Path(__file__).resolve().with_name(LINUX_BACKEND)
+    spec = importlib.util.spec_from_file_location('observer_linux', path)
+    if spec is None or not path.is_file():
+        raise ObserverError('backend_missing')
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def resolve_tools(names, overrides: dict | None = None,
+                  directory: str = LINUX_TOOL_DIR) -> dict:
+    """Absolute program paths without any PATH lookup."""
+    overrides = overrides or {}
+    tools = {}
+    for name in names:
+        path = overrides.get(name, directory + '/' + name)
+        if not os.path.isabs(path) or not os.path.isfile(path):
+            raise ObserverError('tool_missing:' + name)
+        tools[name] = path
+    return tools
+
+
+def file_digest(path: Path) -> str:
+    digest = hashlib.sha256()
+    with open(path, 'rb') as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b''):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def backend_tools(backend, overrides: dict | None = None) -> dict:
+    """The backend's own programs are installed beside this file."""
+    return resolve_tools(backend.REQUIRED_PROGRAMS, overrides,
+                         str(Path(__file__).resolve().parent))
+
+
+def fingerprint(tools: dict) -> dict:
+    """What a benchmark result is valid for. Any change requires a new run."""
+    here = Path(__file__).resolve().parent
+    uname = os.uname()
+    return {'kernel': uname.release, 'machine': uname.machine,
+            'helpers': {name: file_digest(here / name) for name in LINUX_HELPERS},
+            'tools': {name: file_digest(Path(path)) for name, path in sorted(tools.items())}}
+
+
+def benchmark_problem(state: Path, current: dict) -> str | None:
+    """Why the saved benchmark does not authorize observation, or None."""
+    path = state / 'benchmark.json'
+    try:
+        meta = path.lstat()
+        if (not stat.S_ISREG(meta.st_mode) or meta.st_uid != os.geteuid()
+                or stat.S_IMODE(meta.st_mode) & 0o077):
+            return 'benchmark_report_unprotected'
+        report = json.loads(path.read_text())
+        proof = report.get('attribution_proof')
+        if report.get('fingerprint') != current:
+            return 'benchmark_stale_for_this_host'
+        if not (report.get('passed') is True and report.get('coverage_verified') is True
+                and report.get('errors') == [] and report.get('event_loss') == 0):
+            return 'benchmark_failed'
+        if not (isinstance(proof, dict) and proof.get('passed') is True):
+            return 'benchmark_attribution_unproven'
+        if not (report.get('duration_seconds', 0) >= MIN_BENCHMARK_SECONDS
+                and report.get('cpu_percent_one_core', 100) <= MAX_CPU_PERCENT
+                and report.get('max_rss_bytes', 2**63) <= MAX_RSS_BYTES):
+            return 'benchmark_limits_not_met'
+    except FileNotFoundError:
+        return 'benchmark_missing'
+    except (OSError, ValueError, TypeError, AttributeError):
+        return 'benchmark_report_invalid'
+    return None
+
+
+def linux_tree_metrics(root_pid: int, own_pid: int, proc: Path = Path('/proc')) -> tuple[float, int]:
+    """CPU seconds of the child tree (including reaped descendants) and the
+    summed peak resident size of that tree and this process."""
+    ticks = os.sysconf('SC_CLK_TCK')
+    rows = {}
+    for entry in proc.iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            fields = (entry / 'stat').read_text(errors='replace').rsplit(')', 1)[1].split()
+            rows[int(entry.name)] = (int(fields[1]), sum(int(v) for v in fields[11:15]) / ticks)
+        except (OSError, IndexError, ValueError):
+            continue  # Exited while being read.
+    if root_pid not in rows or own_pid not in rows:
+        raise ObserverError('metrics_process_missing')
+    pids = {root_pid}
+    while True:
+        new = {pid for pid, (parent, _) in rows.items() if parent in pids} - pids
+        if not new:
+            break
+        pids |= new
+    rss = 0
+    for pid in pids | {own_pid}:
+        try:
+            status = (proc / str(pid) / 'status').read_text(errors='replace')
+        except OSError:
+            if pid in (root_pid, own_pid):
+                raise ObserverError('metrics_process_missing') from None
+            continue
+        values = dict(line.split(':', 1) for line in status.splitlines() if ':' in line)
+        peak = values.get('VmHWM', values.get('VmRSS'))
+        if peak is not None:
+            rss += int(peak.split()[0]) * 1024
+        elif pid == own_pid:
+            raise ObserverError('metrics_memory_missing')
+    return sum(rows[p][1] for p in pids), rss
+
+
+def checked_record(record: object) -> dict:
+    """Persist only attributed events, and only these fields of them."""
+    if not isinstance(record, dict) or record.get('event') not in EVENTS:
+        raise ObserverError('event_record_invalid')
+    pid, uid, paths = record.get('pid'), record.get('uid'), record.get('paths')
+    if type(pid) is not int or pid <= 0 or type(uid) is not int or uid < 0:
+        raise ObserverError('process_identity_missing')
+    if not isinstance(paths, list) or not paths:
+        raise ObserverError('event_path_invalid')
+    clean = {'observed_at': utc_now(), 'event': record['event'],
+             'paths': [normal_path(p) for p in paths], 'pid': pid, 'uid': uid,
+             'executable': normal_path(record.get('executable'))}
+    for name in ('observed_at', 'event_time'):
+        if isinstance(record.get(name), str):
+            clean[name] = record[name][:128]
+    return clean
+
+
+class EndpointSecuritySource:
+    """The macOS eslogger event source."""
+    exited_error = 'eslogger_exited'
+    exit_field = 'eslogger_exit'
+    launch_error = 'eslogger_launch_failed'
+    errors = ()
+    stale_after = None
+
+    def __init__(self, vault: str):
+        self.argv = ['/usr/bin/eslogger', *EVENTS]
+        self.filter = EventFilter(vault)
+        self.ready = True
+
+    @property
+    def events_seen(self):
+        return self.filter.events_seen
+
+    @property
+    def event_loss(self):
+        return self.filter.event_loss
+
+    def feed(self, line: bytes) -> list:
+        if not line.strip():
+            return []
+        try:
+            record = self.filter.parse(json.loads(line))
+        except (ValueError, AttributeError, TypeError, KeyError):
+            raise ObserverError('event_schema_invalid') from None
+        return [] if record is None else [record]
+
+    def classify_stderr(self, data: bytes) -> str:
+        # eslogger errors may include paths; keep only a classification.
+        lowered = data.lower()
+        return ('permission_or_full_disk_access' if any(
+            x in lowered for x in (b'permission', b'not permitted', b'not_permitted', b'not_entitled', b'not authorized', b'full disk', b'failed to create'))
+            else 'eslogger_stderr')
+
+    def metrics(self, child_pid: int) -> tuple[float, int]:
+        return process_tree_metrics(child_pid, os.getpid())
+
+
+class LinuxSource:
+    """Adapter for the kernel backend in observer_linux.py."""
+    exited_error = 'backend_exited'
+    exit_field = 'backend_exit'
+    launch_error = 'backend_launch_failed'
+
+    def __init__(self, backend, vault: str, tools: dict, bpf_stats: bool = False):
+        # Kernel run-time accounting costs a little itself: benchmarks only.
+        self.argv = backend.command(vault, tools, bpf_stats=bpf_stats)
+        self.parser = backend.Parser(vault)
+        self.errors = (backend.BackendError,)
+        self.classify_stderr = backend.classify_stderr
+        # Seconds without any backend output that mean it stopped delivering.
+        self.stale_after = getattr(backend, 'HEARTBEAT_TIMEOUT_SECONDS', None)
+
+    @property
+    def ready(self):
+        return self.parser.ready
+
+    @property
+    def bpf_run_time_ns(self):
+        return getattr(self.parser, 'bpf_run_time_ns', None)
+
+    @property
+    def bpf_map_bytes(self):
+        return getattr(self.parser, 'bpf_map_bytes', None)
+
+    @property
+    def events_seen(self):
+        return self.parser.events_seen
+
+    @property
+    def event_loss(self):
+        return self.parser.event_loss
+
+    def feed(self, line: bytes) -> list:
+        if not line.strip():
+            return []
+        return [checked_record(r) for r in self.parser.feed(line)]
+
+    def metrics(self, child_pid: int) -> tuple[float, int]:
+        return linux_tree_metrics(child_pid, os.getpid())
+
+
+def lock_state(state: Path) -> int:
+    """One observer per state directory: a benchmark must not share it with the service."""
+    fd = os.open(state / 'observer.lock', os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        os.close(fd)
+        raise ObserverError('observer_already_running') from None
+    return fd
+
+
+def run_observer(state: Path, vault: str, benchmark_seconds: float | None = None,
+                 tool_overrides: dict | None = None) -> int:
     secure_directory(state)
-    filt = EventFilter(vault)
+    linux = sys.platform.startswith('linux')
+    lock = lock_state(state) if linux else None
+    try:
+        return observe(state, vault, benchmark_seconds, tool_overrides, linux)
+    finally:
+        if lock is not None:
+            os.close(lock)
+
+
+def observe(state: Path, vault: str, benchmark_seconds: float | None,
+            tool_overrides: dict | None, linux: bool) -> int:
+    if benchmark_seconds is not None:
+        # An interrupted run must never leave an earlier pass behind.
+        (state / 'benchmark.json').unlink(missing_ok=True)
     started = time.monotonic()
     start_cpu = time.process_time()
     health = {'schema': 1, 'started_at': utc_now(), 'status': 'starting',
@@ -217,8 +478,9 @@ def run_observer(state: Path, vault: str, benchmark_seconds: float | None = None
     for sig in (signal.SIGTERM, signal.SIGINT):
         signal.signal(sig, stopping)
     atomic_json(state / 'health.json', health)
-    if sys.platform != 'darwin' or os.geteuid() != 0:
-        health.update(status='unavailable', errors=['requires_macos_root_and_full_disk_access'], updated_at=utc_now())
+
+    def refuse(reason: str, status: int = 1) -> int:
+        health.update(status='unavailable', errors=[reason], updated_at=utc_now())
         atomic_json(state / 'health.json', health)
         if benchmark_seconds is not None:
             report = {'schema': 1, 'passed': False, 'duration_seconds': 0,
@@ -226,12 +488,36 @@ def run_observer(state: Path, vault: str, benchmark_seconds: float | None = None
                       'errors': health['errors'], 'measured_at': utc_now()}
             atomic_json(state / 'benchmark.json', report)
             print(json.dumps(report, sort_keys=True))
-        return 1
+        return status
+
+    if not linux and sys.platform != 'darwin':
+        return refuse('unsupported_platform')
+    if os.geteuid() != ROOT_UID:
+        return refuse('requires_linux_root' if linux
+                      else 'requires_macos_root_and_full_disk_access')
+    measured = None
+    if linux:
+        try:
+            backend = load_backend()
+            tools = backend_tools(backend, tool_overrides)
+            measured = fingerprint(tools)
+            if benchmark_seconds is None:
+                problem = benchmark_problem(state, measured)
+                if problem:
+                    return refuse(problem, EXIT_UNQUALIFIED)
+            source = LinuxSource(backend, vault, tools,
+                                 bpf_stats=benchmark_seconds is not None)
+        except ObserverError as exc:
+            return refuse(str(exc))
+        except Exception as exc:  # Backend code; report its class, never its text.
+            return refuse('backend_setup_failed:' + type(exc).__name__)
+    else:
+        source = EndpointSecuritySource(vault)
     try:
-        child = subprocess.Popen(['/usr/bin/eslogger', *EVENTS], stdout=subprocess.PIPE,
+        child = subprocess.Popen(source.argv, stdout=subprocess.PIPE,
                                  stderr=subprocess.PIPE, start_new_session=True)
     except OSError:
-        health.update(status='failed', errors=['eslogger_launch_failed'], updated_at=utc_now())
+        health.update(status='failed', errors=[source.launch_error], updated_at=utc_now())
         atomic_json(state / 'health.json', health)
         return 1
     selector = selectors.DefaultSelector()
@@ -240,9 +526,35 @@ def run_observer(state: Path, vault: str, benchmark_seconds: float | None = None
         selector.register(stream, selectors.EVENT_READ, name)
     buffer = b''
     next_sample = started
+    last_output = started
+    published_ready = False
     max_rss, child_cpu = 0, 0.0
     metrics_samples = 0
     fatal = False
+
+    def consume(data: bytes) -> None:
+        nonlocal buffer
+        buffer += data
+        if len(buffer) > MAX_LINE and b'\n' not in buffer:
+            raise ObserverError('event_line_too_large')
+        while b'\n' in buffer:
+            line, buffer = buffer.split(b'\n', 1)
+            if len(line) > MAX_LINE:
+                raise ObserverError('event_line_too_large')
+            for record in source.feed(line):
+                append_incident(state, record)
+                health['matching_events'] += 1
+                health['coverage_verified'] = True
+
+    def sample_loss() -> None:
+        health.update(updated_at=utc_now(), events_seen=source.events_seen,
+                      event_loss=source.event_loss)
+        if source.event_loss and 'event_loss' not in health['errors']:
+            health['errors'].append('event_loss')
+            if linux:  # health.json is replaced on restart; keep the gap on record.
+                append_incident(state, {'observed_at': utc_now(), 'event': 'observer_gap',
+                                        'reason': 'event_loss'})
+
     try:
         while not stop:
             now = time.monotonic()
@@ -254,89 +566,127 @@ def run_observer(state: Path, vault: str, benchmark_seconds: float | None = None
                     selector.unregister(key.fileobj)
                     continue
                 if key.data == 'stderr':
-                    # eslogger errors may include paths; keep only a classification.
-                    lowered = data.lower()
-                    reason = ('permission_or_full_disk_access' if any(
-                        x in lowered for x in (b'permission', b'not permitted', b'not_permitted', b'not_entitled', b'not authorized', b'full disk', b'failed to create'))
-                        else 'eslogger_stderr')
+                    reason = source.classify_stderr(data)
+                    if reason is None:
+                        continue
                     if reason not in health['errors']:
                         health['errors'].append(reason)
                     fatal = True
                     break
-                buffer += data
-                if len(buffer) > MAX_LINE and b'\n' not in buffer:
-                    raise ObserverError('event_line_too_large')
-                while b'\n' in buffer:
-                    line, buffer = buffer.split(b'\n', 1)
-                    if len(line) > MAX_LINE:
-                        raise ObserverError('event_line_too_large')
-                    if not line.strip():
-                        continue
-                    try:
-                        record = filt.parse(json.loads(line))
-                    except (ValueError, AttributeError, TypeError, KeyError):
-                        raise ObserverError('event_schema_invalid') from None
-                    if record is not None:
-                        append_incident(state, record)
-                        health['matching_events'] += 1
-                        health['coverage_verified'] = True
+                last_output = now
+                consume(data)
             if fatal:
                 break
-            if now >= next_sample:
-                cpu, rss = process_tree_metrics(child.pid, os.getpid())
+            if not source.ready and now - started >= STARTUP_TIMEOUT:
+                raise ObserverError('backend_startup_timeout')
+            if source.stale_after and source.ready and now - last_output > source.stale_after:
+                raise ObserverError('backend_stale')
+            # Publish readiness at once: callers wait for it before testing coverage.
+            if now >= next_sample or (source.ready and not published_ready):
+                cpu, rss = source.metrics(child.pid)
                 child_cpu = max(child_cpu, cpu)
                 max_rss = max(max_rss, rss)
                 metrics_samples += 1
-                health.update(updated_at=utc_now(), events_seen=filt.events_seen,
-                              event_loss=filt.event_loss, max_rss_bytes=max_rss,
-                              status='degraded' if filt.event_loss else ('observing' if filt.events_seen else 'waiting_for_events'))
-                if filt.event_loss and 'event_loss' not in health['errors']:
-                    health['errors'].append('event_loss')
+                sample_loss()
+                health.update(max_rss_bytes=max_rss, status=(
+                    'degraded' if source.event_loss else 'starting' if not source.ready
+                    else 'observing' if source.events_seen else 'waiting_for_events'))
+                published_ready = source.ready
                 atomic_json(state / 'health.json', health)
                 next_sample = now + 10
             if child.poll() is not None:
-                health['errors'].append('eslogger_exited')
-                health['eslogger_exit'] = child.returncode
+                if linux and stop:
+                    break
+                health['errors'].append(source.exited_error)
+                health[source.exit_field] = child.returncode
                 fatal = True
                 break
-    except (ObserverError, OSError, subprocess.SubprocessError) as exc:
+    except (ObserverError, OSError, subprocess.SubprocessError, *source.errors) as exc:
         # OSError messages may contain sensitive unrelated paths; use class only.
-        health['errors'].append(str(exc) if isinstance(exc, ObserverError) else type(exc).__name__)
+        coded = isinstance(exc, (ObserverError, *source.errors))
+        health['errors'].append(str(exc) if coded else type(exc).__name__)
         fatal = True
     finally:
         if child.poll() is None:
             try:
-                cpu, rss = process_tree_metrics(child.pid, os.getpid())
+                cpu, rss = source.metrics(child.pid)
                 child_cpu = max(child_cpu, cpu)
                 max_rss = max(max_rss, rss)
             except (ObserverError, OSError, subprocess.SubprocessError, ValueError):
                 health['errors'].append('final_metrics_unavailable')
-            child.terminate()
-            try:
-                child.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                child.kill()
-                child.wait(timeout=5)
+            child.send_signal(signal.SIGINT if linux else signal.SIGTERM)
+            if linux and not fatal:
+                # The kernel tracer reports buffered events and loss while exiting.
+                try:
+                    out, err = child.communicate(timeout=10)
+                    consume(out or b'')
+                    if err:
+                        reason = source.classify_stderr(err)
+                        if reason is not None:
+                            health['errors'].append(reason)
+                            fatal = True
+                except subprocess.TimeoutExpired:
+                    health['errors'].append('backend_stop_timeout')
+                    fatal = True
+                    child.kill()
+                    child.wait(timeout=5)
+                except (ObserverError, OSError, *source.errors) as exc:
+                    health['errors'].append(str(exc) if isinstance(exc, (ObserverError, *source.errors))
+                                            else type(exc).__name__)
+                    fatal = True
+                    child.kill()
+                    child.wait(timeout=5)
+            else:
+                try:
+                    child.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    child.kill()
+                    child.wait(timeout=5)
         selector.close()
         child.stdout.close()
         child.stderr.close()
     elapsed = time.monotonic() - started
-    health.update(updated_at=utc_now(), events_seen=filt.events_seen,
-                  event_loss=filt.event_loss, status='failed' if fatal else 'stopped')
+    # Without its closing totals a clean stop could be hiding lost events.
+    if linux and not fatal and getattr(source.parser, 'final', True) is False:
+        health['errors'].append('backend_final_stats_missing')
+        fatal = True
+    sample_loss()
+    health.update(status='failed' if fatal else 'stopped')
     atomic_json(state / 'health.json', health)
+    if linux and fatal:
+        append_incident(state, {'observed_at': utc_now(), 'event': 'observer_gap',
+                                'reason': health['errors'][-1] if health['errors'] else 'failed'})
     if benchmark_seconds is not None:
         cpu_percent = 100 * (time.process_time() - start_cpu + child_cpu) / max(elapsed, 0.001)
-        if benchmark_seconds < 600:
+        measured_cpu = {}
+        if linux:
+            # In-kernel probe time is charged to the tasks that unlink or
+            # rename, so userspace accounting alone would miss it.
+            run_ns = source.bpf_run_time_ns
+            if type(run_ns) is int and run_ns > 0:
+                bpf_percent = 100 * run_ns / 1e9 / max(elapsed, 0.001)
+                measured_cpu = {'userspace_cpu_percent_one_core': cpu_percent,
+                                'bpf_cpu_percent_one_core': bpf_percent,
+                                'bpf_map_bytes': source.bpf_map_bytes}
+                cpu_percent += bpf_percent
+            else:
+                health['errors'].append('bpf_stats_unavailable')
+        if benchmark_seconds < MIN_BENCHMARK_SECONDS:
             health['errors'].append('benchmark_too_short_for_acceptance')
-        passed = (not fatal and not stop and not health['errors'] and
+        passed = (not fatal and not stop and not health['errors'] and source.ready and
                   elapsed >= benchmark_seconds and metrics_samples >= 2 and
-                  filt.events_seen > 0 and cpu_percent <= 1.0 and max_rss <= 100 * 1024 * 1024)
+                  source.events_seen > 0 and cpu_percent <= MAX_CPU_PERCENT and
+                  max_rss <= MAX_RSS_BYTES)
         report = {'schema': 1, 'passed': passed, 'duration_seconds': elapsed,
                   'requested_seconds': benchmark_seconds, 'cpu_percent_one_core': cpu_percent,
-                  'max_rss_bytes': max_rss, 'events_seen': filt.events_seen,
+                  'max_rss_bytes': max_rss, 'events_seen': source.events_seen,
                   'matching_events': health['matching_events'],
                   'coverage_verified': health['coverage_verified'], 'errors': health['errors'],
                   'measured_at': utc_now()}
+        if linux:
+            report.update(measured_cpu, event_loss=source.event_loss, fingerprint=measured,
+                          metrics_scope='CPU: observer process tree and BPF program run time; '
+                                        'memory: process tree, kernel maps listed separately')
         atomic_json(state / 'benchmark.json', report)
         print(json.dumps(report, sort_keys=True))
         return 0 if passed else 1
@@ -345,17 +695,35 @@ def run_observer(state: Path, vault: str, benchmark_seconds: float | None = None
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('mode', choices=['observe', 'benchmark'])
-    parser.add_argument('--state', type=Path, default=DEFAULT_STATE)
-    parser.add_argument('--vault', default='/var/db/sudo-secretspec')
+    linux = sys.platform.startswith('linux')
+    parser.add_argument('mode', choices=['observe', 'benchmark', 'gate'],
+                        help='gate (Linux): report whether the saved benchmark authorizes observation')
+    parser.add_argument('--state', type=Path, default=LINUX_STATE if linux else DEFAULT_STATE)
+    parser.add_argument('--vault', default=LINUX_VAULT if linux else DEFAULT_VAULT)
     parser.add_argument('--seconds', type=float, default=600,
                         help='benchmark duration; production acceptance requires at least 600 seconds')
+    parser.add_argument('--tool', action='append', default=[], metavar='NAME=PATH',
+                        help='Linux: absolute path of a backend program (default: beside this file)')
     args = parser.parse_args()
     if args.seconds <= 0:
         parser.error('--seconds must be positive')
+    tools = {}
+    for item in args.tool:
+        name, sep, path = item.partition('=')
+        if not (sep and name and os.path.isabs(path)):
+            parser.error('--tool must be NAME=/absolute/path')
+        tools[name] = path
     os.umask(0o077)
     try:
-        return run_observer(args.state, args.vault, args.seconds if args.mode == 'benchmark' else None)
+        if args.mode == 'gate':
+            if not linux:
+                parser.error('gate is Linux only')
+            current = fingerprint(backend_tools(load_backend(), tools))
+            problem = benchmark_problem(args.state, current)
+            print(json.dumps({'qualified': problem is None, 'reason': problem}))
+            return EXIT_UNQUALIFIED if problem else 0
+        return run_observer(args.state, args.vault,
+                            args.seconds if args.mode == 'benchmark' else None, tools)
     except (ObserverError, OSError) as exc:
         print('observer: ' + (str(exc) if isinstance(exc, ObserverError) else type(exc).__name__), file=sys.stderr)
         return 1
