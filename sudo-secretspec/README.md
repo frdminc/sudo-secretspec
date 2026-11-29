@@ -142,6 +142,15 @@ single-pool configuration, template and baseline with their original ownership.
 The lifecycle commands refuse a registry containing named pools. Manage the
 named vaults, backups and service accounts separately.
 
+### Reading a pool with stock SecretSpec (0.21.1-sudo.8+)
+
+The standalone, read-only provider lets a stock SecretSpec installation read
+from an existing pool. Each registration fixes a client path and pool. The
+companion uses its existing sudoers grant and records the read in that pool's
+audit ledger. Consumer declarations use `encoding = "base64"` so binary values
+can cross the provider protocol's text field. The endpoint is built and
+registered separately. See the [endpoint build and registration instructions](../privileged-endpoint-proto/README.md).
+
 ## What gets installed
 
 | Path | Role |

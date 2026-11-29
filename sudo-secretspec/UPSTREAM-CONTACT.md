@@ -55,11 +55,13 @@ changed state since "last verified" is the session's first order of business.
 
 Not yet filed. Track here so they don't get lost.
 
-- For the proposed external provider, the [prototype notes](../docs/design/upstream-ipc-v1-and-the-fork.md)
-  record the August IPC lifecycle proof and remaining broker error and value-framing issues.
-  Before submitting an integration example, verify the endpoint against the
-  released provider protocol and the current broker. Track placement feedback
-  in the existing #362 discussion.
+- The [external read-only provider](../privileged-endpoint-proto/README.md)
+  now lives with the companion in this fork. It uses upstream's public IPC
+  crate. The [disposable stock-client fixture](../scripts/debian-endpoint-smoke.sh)
+  exercises pool routing, exact bytes, missing values and denied access through
+  the installed broker. The [original notes](../docs/design/upstream-ipc-v1-and-the-fork.md)
+  document the earlier prototype. Track placement feedback in the existing
+  #362 discussion before proposing an upstream integration example.
 - For a possible registration-hardening contribution, compare the current
   upstream trust checks with the fork's ancestor-chain checks before proposing
   a change.

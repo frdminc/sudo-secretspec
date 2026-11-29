@@ -1,5 +1,10 @@
 # Upstream IPC v1 (PR #362) and what it means for this fork
 
+For the current endpoint implementation, stock-client fixture and supported
+read operations, see the [standalone provider](../../privileged-endpoint-proto/README.md).
+The notes below describe the original prototype and the IPC API as it existed
+in August 2026.
+
 Written 2026-08-16, against `cachix/secretspec` PR
 [#362](https://github.com/cachix/secretspec/pull/362) (`feat/ipc-v1`, open,
 authored by the maintainer) and `sudo-main` at `0a0e250`.
