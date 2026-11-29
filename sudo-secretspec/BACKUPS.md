@@ -83,6 +83,8 @@ sudo-secretspec backup status
 
 **NixOS.** Use the fork’s flake module. Provision a protected recovery identity outside the Nix store and an append-only bare Git mirror. Set `services.sudo-secretspec.backup.enable` and `services.sudo-secretspec.backup.remote`, and configure the runtime key and known-hosts paths for the chosen mirror. The module builds the protected configuration at runtime. [Module options](../nix/backup.nix)
 
+**Mirror resource use (next downstream release after .10).** Each changed capture still appends an encrypted snapshot. The helper streams large ciphertexts, disables Git delta search and uses one pack thread. On a command timeout or service stop it kills the command’s local process group. After a failed push the running watcher continues local captures and waits five minutes before another mirror attempt. A persistent backlog can still exceed the push timeout. Check `mirror_error` and the last verified mirror time before relying on the remote copy.
+
 **Verification.** Run `sudo-secretspec backup status` before and after a broker change. A nonzero exit calls for investigation even when the local and mirrored commits match. A failed capture leaves both repositories at the last good snapshot. Restore a known revision to a fresh directory in an isolated guest and verify both its contents and audit ledger. Deletion attribution is a separate opt-in, [described below](#deletion-attribution-on-linux).
 
 ## Commands and health (0.21.1-sudo.6+)

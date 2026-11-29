@@ -58,18 +58,54 @@ def atomic_json(path, value):
             os.unlink(temporary)
 
 
+# The backup CLI runs one external command at a time. A stop can arrive while
+# Popen is starting it, before the new process group is available to the parent.
+_active_group = None
+_stop_signal = None
+
+
+def kill_command_group():
+    if _active_group is not None:
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(_active_group, signal.SIGKILL)
+
+
+def request_stop(signum, frame):
+    global _stop_signal
+    _stop_signal = signum
+    kill_command_group()
+
+
+def check_stop():
+    if _stop_signal is not None:
+        raise SystemExit(128 + _stop_signal)
+
+
 def run(argv, *, cwd=None, input=None, timeout=120, env=None):
     # Command errors can contain secret material (age, SQLite, restore input).
     # Return only the command basename and exit code; never raw subprocess output.
-    try:
-        result = subprocess.run(argv, cwd=cwd, input=input, stdout=subprocess.PIPE,
-                                stderr=subprocess.PIPE, timeout=timeout, env=env)
-    except subprocess.TimeoutExpired:
-        raise BackupError('command timed out: ' + Path(argv[0]).name) from None
-    if result.returncode:
-        raise BackupError('command failed: %s (exit %s)' %
-                          (Path(argv[0]).name, result.returncode))
-    return result.stdout
+    global _active_group
+    check_stop()
+    with subprocess.Popen(argv, cwd=cwd, env=env, start_new_session=True,
+                          stdin=subprocess.PIPE if input is not None else None,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE) as child:
+        _active_group = child.pid
+        try:
+            check_stop()
+            stdout, _ = child.communicate(input, timeout=timeout)
+            check_stop()
+        except subprocess.TimeoutExpired:
+            kill_command_group()
+            raise BackupError('command timed out: ' + Path(argv[0]).name) from None
+        except BaseException:
+            kill_command_group()
+            raise
+        finally:
+            _active_group = None
+        if child.returncode:
+            raise BackupError('command failed: %s (exit %s)' %
+                              (Path(argv[0]).name, child.returncode))
+        return stdout
 
 
 def digest(path):
@@ -421,6 +457,7 @@ class Backup:
         self.status_path = self.state / 'status.json'
         self.status = json.loads(self.status_path.read_text()) if self.status_path.exists() else {'format': 1}
         self.capture_inventory = None
+        self.mirror_retry_at = 0.0
         self.git = cfg.get('git', '/usr/bin/git')
         self.age = cfg.get('age', DEFAULT_AGE)
         self.git_env = dict(os.environ, GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_GLOBAL='/dev/null',
@@ -432,9 +469,16 @@ class Backup:
             self.git_env['GIT_SSH_COMMAND'] = cfg['ssh_command']
 
     def git_run(self, *args, timeout=120):
+        if args[0] == 'push':
+            # All payloads are independent ciphertext. Limit mapped pack
+            # windows too: disabling delta search alone can still retain
+            # mappings for the entire backlog in the sender's working set.
+            args = ('-c', 'core.bigFileThreshold=1m', '-c', 'core.packedGitWindowSize=8m',
+                    '-c', 'core.packedGitLimit=32m', '-c', 'pack.compression=0',
+                    '-c', 'pack.window=0', '-c', 'pack.threads=1', *args)
         return run([self.git, '-c', 'core.hooksPath=/dev/null', '-c', 'commit.gpgsign=false',
-                    '-c', 'gc.auto=0', '-c', 'maintenance.auto=false', *args],
-                   cwd=self.repo, env=self.git_env, timeout=timeout)
+                    '-c', 'gc.auto=0', '-c', 'maintenance.auto=false', '-c', 'core.compression=0',
+                    *args], cwd=self.repo, env=self.git_env, timeout=timeout)
 
     def save_status(self, **fields):
         self.status.update(fields, updated_at=utc())
@@ -483,9 +527,11 @@ class Backup:
             except BlockingIOError:
                 return
             self.status = json.loads(self.status_path.read_text()) if self.status_path.exists() else {'format': 1}
-            self._replicate_locked()
+            self._replicate_locked(force=True)
 
-    def _replicate_locked(self):
+    def _replicate_locked(self, *, force=False):
+        if not force and time.monotonic() < self.mirror_retry_at:
+            return
         if not self.status.get('commit') or not self.cfg.get('remote'):
             return
         try:
@@ -496,8 +542,10 @@ class Backup:
             refs = self.git_run('ls-remote', 'mirror', 'refs/heads/main', timeout=30).decode().split()
             if not refs or refs[0] != self.status['commit']:
                 raise BackupError('MIRROR_HEAD_MISMATCH')
+            self.mirror_retry_at = 0.0
             self.save_status(last_mirror_at=utc(), mirrored_commit=refs[0], mirror_error=None)
         except (BackupError, OSError):
+            self.mirror_retry_at = time.monotonic() + 300
             if not self.status.get('mirror_error'):
                 self.event('MIRROR_FAILED')
             self.save_status(mirror_error='MIRROR_FAILED')
@@ -751,10 +799,12 @@ def change_watcher(vault):
 
 def watch(backup):
     watcher = change_watcher(backup.cfg['vault'])
+    global _stop_signal
     running = True
-    def stop(*args):
+    def stop(signum, frame):
         nonlocal running
         running = False
+        request_stop(signum, frame)
     signal.signal(signal.SIGTERM, stop)
     signal.signal(signal.SIGINT, stop)
     next_hour = 0.0
@@ -785,6 +835,7 @@ def watch(backup):
                     first_event = last_event
     finally:
         watcher.close()
+        _stop_signal = None
 
 
 def restore(cfg, revision, destination, *, repo=None):
@@ -902,6 +953,8 @@ def main():
     p.add_argument('destination')
     p.add_argument('--repo')
     args = parser.parse_args()
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(sig, request_stop)
     try:
         cfg = json.loads(Path(args.config).read_text())
         if args.command == 'restore':

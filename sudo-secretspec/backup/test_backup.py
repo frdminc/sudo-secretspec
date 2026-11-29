@@ -1,18 +1,88 @@
 import contextlib
+import fcntl
 import hashlib
 import json
 import os
 from pathlib import Path
 import select
 import shutil
+import signal
 import sqlite3
 import subprocess
+import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 import uuid
 
 import backup
+
+
+class CommandCleanupTests(unittest.TestCase):
+    # The direct child exits immediately. Its grandchild keeps the pipes open,
+    # as an orphaned packer or SSH client can, and holds a lock while alive.
+    def check_cleanup(self, stop):
+        with tempfile.TemporaryDirectory() as tmp:
+            ready = Path(tmp) / 'ready'
+            lock = Path(tmp) / 'lock'
+            grandchild = """
+import fcntl, os, pathlib, sys, time
+with open(sys.argv[1], 'a') as lock:
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    pathlib.Path(sys.argv[2]).write_text(str(os.getpgrp()))
+    time.sleep(20)
+"""
+            child = """import os, subprocess, sys
+subprocess.Popen([sys.executable, '-c', *sys.argv[1:]])
+os._exit(0)
+"""
+            supervisor = """
+import backup, signal, sys
+signal.signal(signal.SIGTERM, backup.request_stop)
+try:
+    backup.run([sys.executable, '-c', *sys.argv[2:]], timeout=int(sys.argv[1]))
+except backup.BackupError as exc:
+    print(str(exc))
+    sys.exit(3)
+"""
+            proc = subprocess.Popen([sys.executable, '-c', supervisor, '15' if stop else '2',
+                                     child, grandchild, str(lock), str(ready)],
+                                    cwd=Path(backup.__file__).parent, stdout=subprocess.PIPE)
+            try:
+                deadline = time.monotonic() + 5
+                while not (ready.exists() and ready.stat().st_size):
+                    self.assertLess(time.monotonic(), deadline, 'grandchild did not start')
+                    time.sleep(0.02)
+                if stop:
+                    proc.terminate()
+                output, _ = proc.communicate(timeout=5)
+                self.assertEqual(proc.returncode, 128 + signal.SIGTERM if stop else 3)
+                if not stop:
+                    self.assertIn(b'command timed out:', output)
+                deadline = time.monotonic() + 2
+                with lock.open('a') as handle:
+                    while True:
+                        try:
+                            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                            break
+                        except BlockingIOError:
+                            self.assertLess(time.monotonic(), deadline, 'orphan still running')
+                            time.sleep(0.02)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait()
+                if ready.exists() and ready.stat().st_size:
+                    with contextlib.suppress(ProcessLookupError):
+                        os.killpg(int(ready.read_text()), signal.SIGKILL)
+                proc.stdout.close()
+
+    def test_timeout_terminates_grandchild_after_parent_exit(self):
+        self.check_cleanup(False)
+
+    def test_service_stop_terminates_grandchild_after_parent_exit(self):
+        self.check_cleanup(True)
 
 
 def audit_fixture(path):
@@ -329,6 +399,19 @@ class EncryptionHistoryTests(CaptureTests):
         self.assertTrue((self.b.repo / 'vault.tar.age').exists())
         subprocess.run(['git', 'init', '--bare', self.b.cfg['remote']], check=True, capture_output=True)
         self.b.replicate()
+        self.assertIsNone(self.b.status['mirror_error'])
+
+    def test_failed_mirror_does_not_push_on_every_capture(self):
+        self.b.cfg['remote'] = str(self.root / 'offline.git')
+        self.assertTrue(self.b.once())
+        self.assertEqual(self.b.status['mirror_error'], 'MIRROR_FAILED')
+        with patch.object(self.b, 'git_run', wraps=self.b.git_run) as git:
+            self.assertTrue(self.b.once())
+            self.assertFalse(any(call.args[0] == 'push' for call in git.call_args_list))
+        subprocess.run(['git', 'init', '--bare', self.b.cfg['remote']], check=True, capture_output=True)
+        with patch.object(backup.time, 'monotonic', return_value=self.b.mirror_retry_at + 1):
+            self.assertTrue(self.b.once())
+        self.assertEqual(self.b.status['mirrored_commit'], self.b.status['commit'])
         self.assertIsNone(self.b.status['mirror_error'])
 
     def test_missing_vault_preserves_last_good_history(self):

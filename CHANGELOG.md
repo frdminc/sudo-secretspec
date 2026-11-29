@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- Encrypted backup mirrors stream large snapshots without delta search. Timed-out or interrupted pushes terminate their Git and SSH helpers, and failed mirrors retry after five minutes while local captures continue.
+
 - Downstream 0.21.1-sudo.10 ships a `/secretspec` agent skill covering managed
   credentials, plain SecretSpec projects and team SOPS/age sharing, with
   value-free presence checks and no fallback to another provider.
