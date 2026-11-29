@@ -53,6 +53,10 @@
       users.users.mirror = {
         isNormalUser = true;
         description = "backup mirror (test)";
+        # The mirror is this same machine, so every push opens and closes a
+        # login session. Keep that user's manager running: one that is exiting
+        # while `switch-to-configuration` reloads user units fails the switch.
+        linger = true;
       };
       services.openssh.enable = true;
 
@@ -109,6 +113,23 @@
           return machine.succeed(
               "su dann -c 'sudo-secretspec get BACKUP_PROBE --reason vm-test'"
           ).strip()
+
+
+      def switch_to(system: str) -> None:
+          """Switch configurations; any non-zero status fails, with evidence."""
+          # The switch tool names the failing step on stderr.
+          status, output = machine.execute(f"{system}/bin/switch-to-configuration test 2>&1")
+          print(output)
+          if status != 0:
+              for command in (
+                  "systemctl --failed --no-pager --full",
+                  "loginctl list-users",
+                  "systemctl status --no-pager --full 'user@*' 'sudo-secretspec*'",
+                  "journalctl -b --no-pager -p warning -n 80",
+                  "journalctl -b --no-pager -n 120 -u 'user@*' -u 'sudo-secretspec*'",
+              ):
+                  print(f"$ {command}\n{machine.execute(command + ' 2>&1')[1]}")
+          assert status == 0, f"switching to {system} failed with status {status}"
 
 
       def current_commit() -> str:
@@ -349,13 +370,11 @@
           live = json.loads(machine.succeed(f"cat {observer_state}/health.json"))
           assert live["errors"] == [] and live["event_loss"] == 0, live
           machine.succeed(f"systemctl is-active {observer_unit}")
-      machine.execute(f"{base_system}/bin/switch-to-configuration test")
+      switch_to(base_system)
       machine.fail(f"systemctl cat {observer_unit}")
 
       # ---- disabling removes the service, never keys or history --------------
-      machine.succeed(
-          "/run/current-system/specialisation/backup-disabled/bin/switch-to-configuration test"
-      )
+      switch_to("/run/current-system/specialisation/backup-disabled")
       machine.fail("systemctl is-active sudo-secretspec-backup.service")
       machine.fail(f"test -e {config}")
       machine.succeed(f"test -f {keys}/recovery.agekey")
