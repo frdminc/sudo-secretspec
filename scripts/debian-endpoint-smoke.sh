@@ -21,6 +21,7 @@ consumer=/home/$operator/secretspec.toml
 for path in "$client" "$broker" "$deploy" "$registry" "/home/$operator"; do
   [[ ! -e $path && ! -L $path ]]
 done
+[[ ! -e /etc/sudoers.d/ss-endpoint-tmp && ! -L /etc/sudoers.d/ss-endpoint-tmp ]]
 for pool in default blue green; do
   ! getent passwd "ss-endpoint-$pool" >/dev/null || exit 1
   for path in "/var/lib/ss-endpoint-$pool" "/etc/sudoers.d/ss-endpoint-$pool" "$claims/ss$pool.secretspec.json"; do
@@ -42,6 +43,7 @@ name = "endpoint-proof"
 revision = "1.0"
 [profiles.default]
 PROOF_BYTES = { description = "Synthetic byte fixture", required = true }
+PROOF_FILE = { description = "File-backed fixture", as_path = true }
 PROOF_ABSENT = { description = "Deliberately unseeded", required = false }
 TOML
 # The endpoint carries bytes as base64 over the text-valued v1 IPC protocol.
@@ -92,7 +94,8 @@ EOF
   install -m 0600 -o "$account" -g "$account" "$work/$pool.bytes" "$vault/seed"
   runuser -u "$account" -- sqlite3 "$vault/secrets.db" <<SQL
 CREATE TABLE secrets (item TEXT PRIMARY KEY, value BLOB NOT NULL) STRICT;
-INSERT INTO secrets VALUES ('endpoint-proof/default/PROOF_BYTES', readfile('$vault/seed'));
+INSERT INTO secrets VALUES ('endpoint-proof/default/PROOF_BYTES', readfile('$vault/seed')),
+                           ('endpoint-proof/default/PROOF_FILE', readfile('$vault/seed'));
 SQL
   rm "$vault/seed"
 done
@@ -110,6 +113,23 @@ for pool in blue green; do
   grep -Eq '^audit-verify: [1-9][0-9]* events' "$work/$pool.audit"
 done
 printf 'PASS: two stock CLI registrations read distinct byte-exact values through sudo\n'
+
+# Give the broker a dedicated writable temporary directory through sudo's
+# root-owned environment file. Its directory modification time also records a
+# transient create/unlink, which a final directory listing would miss.
+temp_probe="$deploy/blue-tmp"
+install -d -m 0700 -o ss-endpoint-blue -g ss-endpoint-blue "$temp_probe"
+printf 'TMPDIR=%s\n' "$temp_probe" > "$deploy/broker-env"
+printf 'Defaults!%s env_file="%s/broker-env"\n' "$broker" "$deploy" > "$work/probe-policy"
+visudo -cf "$work/probe-policy" >/dev/null
+install -m 0440 "$work/probe-policy" /etc/sudoers.d/ss-endpoint-tmp
+touch -d '2000-01-01 UTC' "$temp_probe"
+before=$(stat -c %y "$temp_probe")
+if runuser -u "$operator" -- "$client" --pool blue get PROOF_FILE --machine --reason=file-proof \
+  > "$work/file.stdout" 2> "$work/file.stderr"; then exit 1; fi
+[[ ! -s $work/file.stdout && -s $work/file.stderr ]]
+[[ $(stat -c %y "$temp_probe") == "$before" ]]
+printf 'PASS: a stored file-backed declaration is refused without creating a temporary file\n'
 
 if stock_get green PROOF_ABSENT > "$work/missing.stdout" 2> "$work/missing.stderr"; then exit 1; fi
 [[ ! -s $work/missing.stdout ]]
