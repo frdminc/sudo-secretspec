@@ -15,6 +15,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- The Rust SDK's `resolve_named_inline_bytes_read_only` (0.21.1-sudo.8+)
+  resolves inline bytes without generating missing secrets, materializing
+  files or changing provider cache entries.
+
 - `sudo-secretspec run --scope NAME` (0.21.1-sudo.8+) selects a scope from
   the protected manifest. The child receives only resolved scope members, and
   named value and history operations remain usable while an unrelated required
