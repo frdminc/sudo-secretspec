@@ -1,0 +1,103 @@
+name: Downstream Debian packages
+
+on:
+  push:
+    branches: [sudo-main]
+    tags: ['v*-sudo.*']
+    paths:
+      - 'packaging/**'
+      - 'sudo-secretspec/**'
+      - 'sudo-secretspec-cli/**'
+      - 'secretspec/**'
+      - 'Cargo.*'
+      - '.github/workflows/sudo-deb.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    container: debian:12
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Install Debian build dependencies
+        run: |
+          apt-get update -qq
+          apt-get install -y --no-install-recommends build-essential ca-certificates clang cmake curl git pkg-config libsqlite3-dev libssl-dev python3
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Build native engine and broker
+        run: |
+          set -euo pipefail
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          curl --proto '=https' --tlsv1.2 -fsSL https://sh.rustup.rs -o /tmp/install-rustup
+          sh /tmp/install-rustup -y --profile minimal --default-toolchain none
+          source "$HOME/.cargo/env"
+          cargo build --locked --release -p secretspec -p sudo-secretspec-cli
+      - name: Build and test the installable package
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          version=$(python3 -c 'import tomllib;print(tomllib.load(open("Cargo.toml","rb"))["workspace"]["package"]["version"])')
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then test "$GITHUB_REF_NAME" = "v$version"; fi
+          test "$(dpkg --print-architecture)" = "$ARCH"
+          SOURCE_DATE_EPOCH=$(git show -s --format=%ct HEAD)
+          export SOURCE_DATE_EPOCH
+          bash packaging/build-deb.sh target/release/secretspec target/release/sudo-secretspec "$version" "$RUNNER_TEMP/debs"
+          cd "$RUNNER_TEMP/debs"
+          sha256sum --check ./*.sha256
+          apt-get install -y --no-install-recommends ./*.deb
+          test "$(secretspec --version)" = "secretspec $version"
+          test "$(/usr/lib/sudo-secretspec/installer/libexec/sudo-secretspec --version)" = "sudo-secretspec $version"
+          test ! -e /etc/sudoers.d/sudo-secretspec
+          test ! -e /var/lib/sudo-secretspec
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: deb-${{ matrix.arch }}
+          path: ${{ runner.temp }}/debs/*
+          if-no-files-found: error
+
+  publish:
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          pattern: deb-*
+          merge-multiple: true
+          path: debs
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8
+        with:
+          subject-path: debs/*.deb
+      - name: Attach verified packages to the downstream release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          cd debs
+          sha256sum --check ./*.sha256
+          for _ in {1..60}; do
+            if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then break; fi
+            sleep 10
+          done
+          gh release upload "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" ./*.deb ./*.sha256
