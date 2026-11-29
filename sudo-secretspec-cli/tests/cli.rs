@@ -159,12 +159,19 @@ fn backup_commands_reject_control_plane_overrides() {
     }
 }
 
-#[cfg(target_os = "linux")]
 #[test]
-fn unsupported_backup_platform_is_explicit_and_never_elevates() {
-    let output = binary().args(["backup", "status"]).output().unwrap();
-    assert_eq!(output.status.code(), Some(2));
-    assert!(String::from_utf8_lossy(&output.stderr).contains("macOS only"));
+fn backup_restore_rejects_invalid_inputs_before_elevation() {
+    for (commit, destination) in [
+        ("deadbeef", "/isolated"),
+        ("0123456789abcdef0123456789abcdef01234567", "relative"),
+    ] {
+        let output = binary()
+            .args(["backup", "restore", commit, destination])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2));
+        assert!(String::from_utf8_lossy(&output.stderr).contains("absolute isolated destination"));
+    }
 }
 
 #[test]
