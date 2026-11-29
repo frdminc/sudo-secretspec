@@ -88,7 +88,7 @@ jobs:
       - name: Install Debian dependencies
         run: |
           apt-get update -qq
-          apt-get install -y --no-install-recommends sudo build-essential pkg-config libsqlite3-dev curl ca-certificates git
+          apt-get install -y --no-install-recommends sudo build-essential pkg-config libsqlite3-dev curl ca-certificates git clang libbpf-dev linux-libc-dev
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
