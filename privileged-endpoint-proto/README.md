@@ -1,6 +1,6 @@
 # sudo-secretspec provider endpoint
 
-This experimental companion binary (`0.0.0-proto.2`) serves the stable
+This experimental companion binary (`0.0.0-proto.2`, requiring `sudo-secretspec` 0.21.1-sudo.8+) serves the stable
 `secretspec.provider/1` protocol over stdio. It ports the
 [original endpoint prototype](https://github.com/djbclark/secretspec-sqlite/commit/a204898ab85256742a5a825c2b7ed26520b3356b)
 to the published upstream source at
@@ -15,13 +15,13 @@ cargo test --locked --manifest-path privileged-endpoint-proto/Cargo.toml
 ## Register with SecretSpec 0.21+
 
 On Linux, an operator can install a root-owned executable launcher at
-`/usr/local/libexec/sudo-secretspec-blue` to bind the provider to the installed
+`/usr/libexec/sudo-secretspec-blue` to bind the provider to the installed
 `blue` pool:
 
 ```sh
 #!/bin/sh
 [ "$#" -eq 1 ] && [ "$1" = provider ] || exit 2
-exec /usr/local/libexec/sudo-secretspec-endpoint \
+exec /usr/libexec/sudo-secretspec-endpoint \
   --client /usr/bin/sudo-secretspec --pool blue
 ```
 
@@ -29,7 +29,7 @@ Register that launcher as scheme `ssblue` in the root-owned stock SecretSpec
 claim `/etc/secretspec/providers.d/ssblue.secretspec.json`:
 
 ```json
-{"executable":"/usr/local/libexec/sudo-secretspec-blue"}
+{"executable":"/usr/libexec/sudo-secretspec-blue"}
 ```
 
 A consumer `secretspec.toml` can address the pool's declared `PROOF_BYTES`
