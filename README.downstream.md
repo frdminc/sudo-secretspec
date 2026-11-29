@@ -21,14 +21,14 @@ sudo-secretspec install                 # prompts / auto-detects when possible
 sudo-secretspec run --reason "start app" -- your-command
 ```
 
-## Vault backup and recovery (0.21.1-sudo.6+, macOS)
+## Vault backup and recovery
 
 Opt-in encrypted Git snapshots preserve the whole vault and its internal
 history outside the live store, with an SSH mirror and indefinite retention.
 The new `sudo-secretspec backup status`, `backup run`, and `backup restore`
 commands expose health, authenticated capture, and isolated recovery.
 `doctor` reports missing or unhealthy protection as advisories. This feature is
-unreleased and requires 0.21.1-sudo.6+; see
+available on macOS from 0.21.1-sudo.6 and targeted for systemd Linux and NixOS in 0.21.1-sudo.10. See
 [the backup guide](sudo-secretspec/BACKUPS.md). Setup is explicit, never a
 Homebrew side effect.
 
@@ -40,6 +40,7 @@ Homebrew side effect.
 | AI/automation policy contract | [`sudo-secretspec/AI-GUIDANCE.md`](sudo-secretspec/AI-GUIDANCE.md) |
 | Distributable AI skill | [`skills/sudo-secretspec/SKILL.md`](skills/sudo-secretspec/SKILL.md) |
 | Fork development notes, build lessons | [`FORK-AI.md`](FORK-AI.md) |
+| Signed Debian/Ubuntu repository and release packages (target 0.21.1-sudo.10) | [APT installation and publication](packaging/APT.md) |
 | Release process and Homebrew packaging | [`packaging/README.md`](packaging/README.md) |
 | Downstream version scheme | [`CLAUDE.md`](CLAUDE.md) |
 

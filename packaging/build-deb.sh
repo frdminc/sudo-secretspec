@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Build native Debian installer media. Package installation never configures a vault.
 set -euo pipefail
+# Package directory permissions must be independent of the builder’s login umask.
+umask 022
 engine=$(realpath "${1:?path to secretspec}")
 broker=$(realpath "${2:?path to sudo-secretspec}")
 version=${3:?downstream version}
