@@ -130,9 +130,10 @@ pub use provider::external::{
     ProviderDiscovery, ProviderEndpoint, RegistrationScope, set_provider_discovery,
 };
 pub use provider::{
-    Address, AsyncProvider, AsyncProviderAdapter, DiscoveryContext, ProducedValuePersistence,
-    Provider, ProviderBase, ProviderCredentials, ProviderInfo, ProviderValue, RetryOperation,
-    RetryOwnership, SyncProviderAdapter, providers,
+    Address, AsyncProvider, AsyncProviderAdapter, DiscoveryContext, HistoryFailure,
+    HistoryFailureReason, HistoryReport, ProducedValuePersistence, Provider, ProviderBase,
+    ProviderCredentials, ProviderInfo, ProviderValue, RetryOperation, RetryOwnership,
+    SyncProviderAdapter, providers,
 };
 
 /// Re-exported so callers sharing a database with the `sqlite` provider bind

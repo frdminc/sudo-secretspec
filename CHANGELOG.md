@@ -15,6 +15,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Downstream 0.21.1-sudo.8 adds `secretspec verify-history` to check SQLite history without writing to the store. It also supports provider aliases and value-free JSON reports.
+
 - The Rust SDK's `resolve_named_inline_bytes_read_only` (0.21.1-sudo.8+)
   resolves inline bytes without generating missing secrets, materializing
   files or changing provider cache entries.
