@@ -22,7 +22,7 @@ records a value-free audit entry.
 | Linux (`.deb` or tar installer) | `/usr/bin/sudo-secretspec` | `/etc/sudo-secretspec.toml` |
 | NixOS | `/run/current-system/sw/bin/sudo-secretspec` | `/etc/sudo-secretspec.toml` |
 
-Debian/Ubuntu packages and NixOS support target 0.21.1-sudo.10 (unreleased).
+The Debian and Ubuntu packages described here require 0.21.1-sudo.10 or later.
 NixOS declares the boundary with `services.sudo-secretspec` and refuses
 `install`, `uninstall`, `rollback` and `doctor`. A packaged bootstrap copy is
 not the installed client.
@@ -173,8 +173,8 @@ good. Run either only when the operator asks for that exact action. `--force`,
 `backup status` is a non-secret health report. `backup run` captures and
 replicates a snapshot; `backup restore COMMIT DESTINATION` decrypts a full
 commit into a new isolated directory and never overwrites the live vault. Both
-require operator authentication. macOS ships these from 0.21.1-sudo.6; Linux
-support targets 0.21.1-sudo.10 (unreleased).
+require operator authentication. They require 0.21.1-sudo.6 or later on macOS
+and 0.21.1-sudo.10 or later on Linux.
 
 Missing, stale or unreplicated backups are advisory `doctor` findings: report
 them and carry on. An advisory never authorises installing services, decrypting

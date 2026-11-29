@@ -335,7 +335,7 @@ doctor, snapshot rollback, retained-state uninstall, explicit purge, and
 runtime NixOS refusal followed by successful Debian reinstall. It never runs
 against the maintainer's host.
 
-## Debian packages (target 0.21.1-sudo.10, unreleased)
+## Debian packages (0.21.1-sudo.10+)
 
 The Debian 12 native builds produce amd64 and arm64 release packages. Each package supplies the fork engine at `/usr/bin/secretspec`. Broker installer media lives under `/usr/lib/sudo-secretspec/installer`. Installing or upgrading the package does not provision a broker or change its vault.
 

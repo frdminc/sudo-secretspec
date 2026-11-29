@@ -15,7 +15,7 @@ Use this policy in `AGENTS.md`, skills, runbooks, and autonomous-agent prompts f
 
 ## Backup operations
 
-The macOS service ships from 0.21.1-sudo.6. Integrated Linux capture, status and isolated restore target 0.21.1-sudo.10 (unreleased).
+The macOS service ships from 0.21.1-sudo.6. Integrated Linux capture, status and isolated restore require 0.21.1-sudo.10 or later.
 
 The `sudo-secretspec backup status` command reads only the protected
 non-secret health summary. Report backup advisories from `doctor` to the

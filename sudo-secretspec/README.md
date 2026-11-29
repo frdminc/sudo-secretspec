@@ -10,7 +10,7 @@ installer; NixOS through `services.sudo-secretspec`).
 
 ## Independent backups
 
-The macOS service ships from 0.21.1-sudo.6. Integrated Linux capture, status and isolated restore target 0.21.1-sudo.10 (unreleased).
+The macOS service ships from 0.21.1-sudo.6. Integrated Linux capture, status and isolated restore require 0.21.1-sudo.10 or later.
 
 The opt-in backup service encrypts complete vault snapshots before committing
 them to a dedicated local Git repository and replicating to an SSH mirror.

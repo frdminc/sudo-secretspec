@@ -235,7 +235,7 @@ activation removes the observer service; backups keep running.
 update, run the benchmark again (stop the service first), then start the service.
 
 Health is in `/var/lib/sudo-secretspec-backup/observer/health.json` and records
-are in `incidents.jsonl` beside it, both readable by root only. Lost events and
+are in `incidents.jsonl` beside it, both readable by root only. The benchmark adds its fixture records to the same file. Their paths contain `sudo-secretspec-attribution-`. Lost events and
 observer failures are reported there and leave an `observer_gap` entry. Nothing
 is recorded while the observer is stopped.
 
