@@ -41,6 +41,10 @@ pub(crate) struct Broker {
     #[arg(long)]
     pub(crate) pool: Option<String>,
 
+    /// Return a framed binary result after both audit writes succeed (source-get only).
+    #[arg(long)]
+    pub(crate) machine: bool,
+
     #[arg(long, default_value = "unknown")]
     pub(crate) client: String,
 
@@ -122,6 +126,10 @@ pub fn dispatch(raw: &[OsString]) -> Result<(), i32> {
             return Err(2);
         }
     };
+    if broker.machine && broker.operation != "source-get" {
+        eprintln!("broker: --machine is only supported for source-get");
+        return Err(2);
+    }
     if broker.scope.is_some() && broker.operation != "source-export" {
         eprintln!("broker: --scope is only supported for source-export");
         return Err(2);
@@ -725,6 +733,7 @@ fn run(broker: &Broker) -> Result<(), i32> {
             // ledger from a broker killed mid-operation. Funnelling makes the
             // guarantee structural instead of something each new `?` has to
             // remember.
+            let mut machine_reply = None;
             let outcome = (|| -> Result<(u8, bool, Vec<String>), i32> {
                 let mutation = if mutates_vault(&broker.operation) {
                     Some(Mutation::begin(
@@ -738,7 +747,7 @@ fn run(broker: &Broker) -> Result<(), i32> {
                     None
                 };
 
-                let (rc, names) = execute(broker, &cfg, &reason_hash);
+                let (rc, names) = execute(broker, &cfg, &reason_hash, &mut machine_reply);
 
                 // Commit or restore mutation
                 let mut unknown = false;
@@ -783,10 +792,20 @@ fn run(broker: &Broker) -> Result<(), i32> {
             })?;
 
             if terminal_rc != 0 {
-                Err(i32::from(terminal_rc))
-            } else {
-                Ok(())
+                return Err(i32::from(terminal_rc));
             }
+            if broker.machine {
+                // Until this point both a value and an absence are confidential.
+                // A failed attempt or terminal write emits no machine result.
+                machine_reply
+                    .ok_or(2)?
+                    .write_to(std::io::stdout().lock())
+                    .map_err(|_| {
+                        eprintln!("broker: cannot write machine result");
+                        2
+                    })?;
+            }
+            Ok(())
         }
         op => {
             eprintln!("broker: unknown operation: {op}");
@@ -922,7 +941,30 @@ fn tracked_source_protects(
     }
 }
 
-fn execute(broker: &Broker, cfg: &Config, reason_hash: &str) -> (u8, Vec<String>) {
+enum MachineGetReply {
+    Missing,
+    Value(secretspec::SecretBytes),
+}
+
+impl MachineGetReply {
+    fn write_to(self, mut out: impl std::io::Write) -> std::io::Result<()> {
+        match self {
+            Self::Missing => out.write_all(b"M")?,
+            Self::Value(value) => {
+                out.write_all(b"V")?;
+                out.write_all(value.expose_secret())?;
+            }
+        }
+        out.flush()
+    }
+}
+
+fn execute(
+    broker: &Broker,
+    cfg: &Config,
+    reason_hash: &str,
+    machine_reply: &mut Option<MachineGetReply>,
+) -> (u8, Vec<String>) {
     // The ambient environment was purged in `run` before dispatch; see
     // `purge_ambient_env`.
 
@@ -993,6 +1035,20 @@ fn execute(broker: &Broker, cfg: &Config, reason_hash: &str) -> (u8, Vec<String>
     let name = broker.name.as_deref().unwrap_or("");
 
     match broker.operation.as_str() {
+        "source-get" if broker.machine => {
+            use secretspec::NamedResolution;
+            *machine_reply = match secrets.resolve_named_inline_bytes_read_only(name) {
+                Ok(NamedResolution::Missing { .. }) => Some(MachineGetReply::Missing),
+                Ok(NamedResolution::Resolved(secret)) => secret.value.map(MachineGetReply::Value),
+                Ok(NamedResolution::Undeclared) | Err(_) => None,
+            };
+            if machine_reply.is_some() {
+                (0, vec![name.into()])
+            } else {
+                eprintln!("broker: machine get unavailable");
+                (1, vec![name.into()])
+            }
+        }
         "source-get" => match secrets.resolve_named(name) {
             Ok(secretspec::NamedResolution::Resolved(secret)) => {
                 if let Some(value) = secret.value {
@@ -1674,6 +1730,10 @@ fn declaration_export(manifest: &std::path::Path) -> Result<Vec<u8>, String> {
 mod tests {
     use super::*;
 
+    fn execute(broker: &Broker, cfg: &Config, reason_hash: &str) -> (u8, Vec<String>) {
+        super::execute(broker, cfg, reason_hash, &mut None)
+    }
+
     /// Every `SECRETSPEC_*` name the engine reads, as of the pinned upstream.
     ///
     /// The predicate is what ships, so this list is a *witness* rather than the
@@ -2343,6 +2403,7 @@ secrets = ["BETA"]
             command_basename: None,
             scope: None,
             pool: None,
+            machine: false,
             description: None,
             optional: false,
             required: false,
@@ -2357,6 +2418,47 @@ secrets = ["BETA"]
             Ok(secretspec::NamedResolution::Resolved(secret)) => secret.value,
             _ => None,
         }
+    }
+
+    #[test]
+    fn machine_get_returns_only_conclusive_results_and_preserves_bytes() {
+        let _guard = EXECUTE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (_vault, cfg) = execute_fixture();
+        let get = |name: &str| {
+            let mut broker = broker_op("source-get");
+            broker.name = Some(name.into());
+            broker.machine = true;
+            let mut reply = None;
+            let (status, names) = super::execute(&broker, &cfg, &fixture_reason(), &mut reply);
+            assert_eq!(names, [name]);
+            if status != 0 {
+                assert!(reply.is_none());
+                return None;
+            }
+            let mut frame = Vec::new();
+            reply.unwrap().write_to(&mut frame).unwrap();
+            Some(frame)
+        };
+
+        // Undeclared names are outside this surface. A declared but unassigned
+        // name is the only path that can return M.
+        assert_eq!(get("UNDECLARED"), None);
+        assert_eq!(get("ALPHA").as_deref(), Some(b"M".as_slice()));
+        let bytes = b"V\xff\0M\n\n";
+        fixture_secrets(&cfg)
+            .set("ALPHA", secretspec::SecretBytes::from_slice(bytes))
+            .unwrap();
+        assert_eq!(get("ALPHA"), Some([b"V".as_slice(), bytes].concat()));
+
+        // The SDK's set command rejects empty input, but an existing provider
+        // can hold an empty BLOB. Its successful representation is a lone V.
+        let db = rusqlite::Connection::open(cfg.vault.join("secrets.db")).unwrap();
+        db.execute("UPDATE secrets SET value = x''", []).unwrap();
+        drop(db);
+        assert_eq!(get("ALPHA").as_deref(), Some(b"V".as_slice()));
+
+        std::fs::write(cfg.vault.join("secrets.db"), b"invalid database").unwrap();
+        assert_eq!(get("ALPHA"), None);
     }
 
     #[test]

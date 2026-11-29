@@ -79,6 +79,9 @@ enum Cmd {
         reason: String,
     },
     Get {
+        /// Emit an audited binary result (0.21.1-sudo.8+): M for missing, or V followed by value bytes.
+        #[arg(long)]
+        machine: bool,
         name: String,
         #[arg(long)]
         reason: String,
@@ -365,7 +368,22 @@ fn main() {
         Cmd::Set { name, reason } => lifecycle(selector, "set", &name, &reason),
         Cmd::Delete { name, reason } => lifecycle(selector, "delete", &name, &reason),
         Cmd::Undeclare { name, reason } => lifecycle(selector, "undeclare", &name, &reason),
-        Cmd::Get { name, reason } => lifecycle(selector, "get", &name, &reason),
+        Cmd::Get {
+            name,
+            reason,
+            machine,
+        } => {
+            if machine {
+                // Keep the existing noninteractive source-get grant. The caller
+                // must require a successful exit before interpreting the frame.
+                let error = source_command(selector, "get", &name, &reason)
+                    .arg("--machine")
+                    .exec();
+                eprintln!("cannot invoke broker: {error}");
+                std::process::exit(2);
+            }
+            lifecycle(selector, "get", &name, &reason);
+        }
         Cmd::Check { reason } => lifecycle(selector, "check", "", &reason),
         Cmd::Export { reason } => lifecycle(selector, "export", "", &reason),
         Cmd::TemplateCheck { reason } => lifecycle(selector, "template-check", "", &reason),
@@ -1119,7 +1137,7 @@ fn audit_verify(selector: Option<&str>) {
     }
 }
 
-fn lifecycle(selector: Option<&str>, op: &str, name: &str, reason: &str) {
+fn source_command(selector: Option<&str>, op: &str, name: &str, reason: &str) -> Command {
     let mut cmd = pool_command(selector, &format!("source-{op}"), true);
     cmd.arg("--client")
         .arg(detect_client())
@@ -1128,6 +1146,11 @@ fn lifecycle(selector: Option<&str>, op: &str, name: &str, reason: &str) {
     if !name.is_empty() {
         cmd.arg("--name").arg(name);
     }
+    cmd
+}
+
+fn lifecycle(selector: Option<&str>, op: &str, name: &str, reason: &str) {
+    let mut cmd = source_command(selector, op, name, reason);
     // Stdout stays inherited, not captured: `get` streams the secret value
     // straight to the caller's stdout, and a copy here would sit in this process.
     let (status, broker_stderr) = run_broker(&mut cmd).unwrap_or_else(|e| {

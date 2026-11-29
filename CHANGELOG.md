@@ -19,6 +19,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   resolves inline bytes without generating missing secrets, materializing
   files or changing provider cache entries.
 
+- `sudo-secretspec get --machine` (0.21.1-sudo.8+) returns a framed binary
+  value or a declared-but-missing result after the broker records the read.
+  This read-only mode accepts inline values, including previously stored
+  generated values. Reads requiring generation or temporary files, denied
+  reads and failed reads exit unsuccessfully.
+
 - `sudo-secretspec run --scope NAME` (0.21.1-sudo.8+) selects a scope from
   the protected manifest. The child receives only resolved scope members, and
   named value and history operations remain usable while an unrelated required
