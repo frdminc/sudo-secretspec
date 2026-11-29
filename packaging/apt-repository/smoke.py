@@ -162,7 +162,27 @@ def check_real(deb: Path, apt_url: str, live: Path, fingerprint: str, key: bytes
     apt.run("download", f"{aptrepo.PACKAGE}:{arch}={version}")
     (fetched,) = Path.cwd().glob("*.deb")
     assert aptrepo.sha256(fetched.read_bytes()) == digest
-    print(f"ok: real package {deb.name} ({digest}) verified and fetched")
+    # The upgrade test left a synthetic package installed. Exercise installation
+    # from the signed real archive with a fresh dpkg state for this package.
+    apt.run("remove", "-y", aptrepo.PACKAGE)
+    apt.run(
+        "install",
+        "-y",
+        "--no-install-recommends",
+        f"{aptrepo.PACKAGE}:{arch}={version}",
+    )
+    assert apt.installed() == version
+    engine_version = version.replace("+sudo.", "-sudo.")
+    assert (
+        command("/usr/bin/secretspec", "--version").stdout.strip()
+        == f"secretspec {engine_version}"
+    )
+    broker = "/" + aptrepo.BROKER
+    assert (
+        command(broker, "--version").stdout.strip()
+        == f"sudo-secretspec {engine_version}"
+    )
+    print(f"ok: real package {deb.name} ({digest}) installed from the signed archive")
 
 
 def main() -> None:

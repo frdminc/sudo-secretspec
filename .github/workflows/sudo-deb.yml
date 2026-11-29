@@ -9,6 +9,7 @@ on:
       - 'sudo-secretspec/**'
       - 'sudo-secretspec-cli/**'
       - 'secretspec/**'
+      - 'skills/**'
       - 'Cargo.*'
       - '.github/workflows/sudo-deb.yml'
   workflow_dispatch:
@@ -36,7 +37,7 @@ jobs:
       - name: Install Debian build dependencies
         run: |
           apt-get update -qq
-          apt-get install -y --no-install-recommends build-essential ca-certificates clang cmake curl git pkg-config libsqlite3-dev libssl-dev python3
+          apt-get install -y --no-install-recommends build-essential ca-certificates clang cmake curl git apt-utils gnupg gpgv pkg-config libsqlite3-dev libssl-dev python3
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
@@ -67,6 +68,13 @@ jobs:
           test "$(/usr/lib/sudo-secretspec/installer/libexec/sudo-secretspec --version)" = "sudo-secretspec $version"
           test ! -e /etc/sudoers.d/sudo-secretspec
           test ! -e /var/lib/sudo-secretspec
+      - name: Verify the native package through a disposable signed APT archive
+        env:
+          APT_SMOKE_DISPOSABLE: "1"
+        run: |
+          set -euo pipefail
+          apt-get remove -y sudo-secretspec
+          python3 packaging/apt-repository/smoke.py --real-deb "$RUNNER_TEMP"/debs/*.deb
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
           name: deb-${{ matrix.arch }}

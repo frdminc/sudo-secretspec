@@ -72,11 +72,14 @@ Nothing below is done by any script in this repository.
    comfortably beyond the metadata lifetime (180 days), for example two years:
 
    ```bash
-   gpg --quick-generate-key 'sudo-secretspec APT archive' ed25519 sign 2y
+   gpg --quick-generate-key 'sudo-secretspec APT archive' ed25519 cert 5y
    gpg --list-secret-keys --with-fingerprint 'sudo-secretspec APT archive'
    ```
 
-   Keep an offline backup and the revocation certificate. Record the full
+   Use the displayed primary fingerprint to add a dedicated signing subkey with
+   `gpg --quick-add-key PRIMARY_FINGERPRINT ed25519 sign 1y`. Keep the primary
+   key offline and renew the signing subkey before its remaining life reaches
+   the metadata lifetime. Keep an encrypted recovery copy and the revocation certificate. Record the full
    primary key fingerprint from this machine; that is the independently
    verified value users compare against.
 
@@ -94,9 +97,8 @@ Nothing below is done by any script in this repository.
    branch must not be able to enter `apt-signing`. Do not store the key as a
    repository or organization secret.
 
-   - `APT_SIGNING_KEY`: the ASCII-armored secret key
-     (`gpg --armor --export-secret-keys FINGERPRINT`), or only a signing subkey
-     (`--export-secret-subkeys`). Pipe it straight into
+   - `APT_SIGNING_KEY`: the ASCII-armored signing subkey export
+     (`gpg --armor --export-secret-subkeys PRIMARY_FINGERPRINT`). Pipe it straight into
      `gh secret set APT_SIGNING_KEY --env apt-signing --repo frdminc/sudo-secretspec`;
      do not pass it as an argument or leave a copy in a file.
    - `APT_SIGNING_PASSPHRASE`: its passphrase.
@@ -225,6 +227,6 @@ podman run --rm -v "$PWD:/src:ro" debian:13 sh -c \
 The smoke generates throwaway keys and synthetic packages, serves the repository
 on the container's loopback interface, then installs, updates and upgrades with
 `Signed-By`. Add `--real-deb /path/to/sudo-secretspec_<version>_<arch>.deb` to
-check a built package as well. It confirms that APT's ordinary verification refuses altered signed
+install and run a native package from the signed test repository. It confirms that APT's ordinary verification refuses altered signed
 metadata, an altered index, an altered package and a repository signed by another
 key.
