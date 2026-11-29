@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- The isolated test installation now places its public client under its own prefix alongside its broker.
+
 - Production Linux broker builds reject a test-boundary path at compile time, allowing correctly configured installers to pass the release binary check.
 
 - A `test-boundary` build of `sudo-secretspec` installs its whole boundary under `/opt/sudo-secretspec-test` with its own service identity and sudoers policy, so privileged integration tests no longer have to touch the operational install. Release binaries cannot contain it: the layout is chosen at compile time and the release workflow rejects an artifact that carries the test prefix.

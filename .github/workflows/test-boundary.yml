@@ -37,20 +37,40 @@ jobs:
       - name: Run the lifecycle
         run: |
           set -euo pipefail
-          bin="$PWD/target/release/sudo-secretspec"
           prefix=/opt/sudo-secretspec-test
-          spec="$(mktemp -d)/secretspec.toml"
-          printf '%s\n' '[secrets]' 'TEST_TOKEN = { description = "synthetic" }' > "$spec"
-          sudo "$bin" install --non-interactive --declarations "$spec" \
-            --operator "$USER" --profile default
-          sudo "$bin" set TEST_TOKEN --value synthetic-value --reason "lifecycle test"
-          got="$(sudo "$bin" get TEST_TOKEN --reason "lifecycle test")"
-          test "$got" = "synthetic-value"
-          sudo "$bin" drift
-          sudo "$bin" rollback --dry-run
-          sudo "$bin" uninstall --purge-vault --remove-service-user
+          client="$prefix/bin/sudo-secretspec"
+          media="$RUNNER_TEMP/broker-media"
+          bootstrap="$media/libexec/sudo-secretspec"
+          share="$media/share/sudo-secretspec"
+          mkdir -p "$media/libexec" "$share/skills/sudo-secretspec"
+          install -m 0755 target/release/sudo-secretspec "$bootstrap"
+          install -m 0644 sudo-secretspec/{AI-GUIDANCE.md,sudo-secretspec-retired.toml} "$share/"
+          install -m 0644 skills/sudo-secretspec/SKILL.md "$share/skills/sudo-secretspec/"
+          spec="$RUNNER_TEMP/lifecycle.toml"
+          cat > "$spec" <<'TOML'
+          [project]
+          name = "isolated-lifecycle"
+          revision = "1.0"
+          [profiles.default]
+          TEST_TOKEN = { description = "synthetic", required = false }
+          TOML
           test ! -e "$prefix"
-          # The operational boundary must not exist on this runner, and the test
-          # policy must be gone with the uninstall.
+          test ! -e /usr/local/bin/sudo-secretspec
+          test ! -e /usr/local/libexec/sudo-secretspec
+          sudo "$bootstrap" install --non-interactive --declarations "$spec" --operator "$USER"
+          printf '%s' synthetic-value | "$client" set TEST_TOKEN --reason "lifecycle test"
+          test "$("$client" get TEST_TOKEN --reason "lifecycle test")" = synthetic-value
+          "$client" template-check --reason "lifecycle test"
+          "$client" audit-verify
+          "$client" doctor
+          sudo "$bootstrap" install --non-interactive --declarations "$spec" --operator "$USER" > "$RUNNER_TEMP/upgrade.log"
+          snapshot=$(awk -F= '$1=="rollback_snapshot" {print $2}' "$RUNNER_TEMP/upgrade.log")
+          [[ "$snapshot" == "$prefix"/libexec/sudo-secretspec-rollback-* ]]
+          sudo "$client" rollback "$snapshot"
+          test "$("$client" get TEST_TOKEN --reason "after rollback")" = synthetic-value
+          sudo "$client" uninstall --non-interactive --purge-vault --remove-service-user
+          test ! -e "$client"
+          test ! -e "$prefix/sudo-secretspec"
+          test ! -e /usr/local/bin/sudo-secretspec
           test ! -e /usr/local/libexec/sudo-secretspec
           test ! -e /private/etc/sudoers.d/sudo-secretspec-test

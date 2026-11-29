@@ -294,6 +294,10 @@ pub fn secure_path(host: Host) -> &'static str {
 /// Installed path of the public client on `host`.
 #[must_use]
 pub fn client_path(host: Host) -> &'static str {
+    #[cfg(feature = "test-boundary")]
+    if matches!(host, Host::MacOs | Host::Linux) {
+        return "/opt/sudo-secretspec-test/bin/sudo-secretspec";
+    }
     match host {
         Host::MacOs => MACOS_CLIENT_PATH,
         Host::NixOs => NIXOS_CLIENT_PATH,
