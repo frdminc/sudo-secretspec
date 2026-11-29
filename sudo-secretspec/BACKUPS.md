@@ -1,6 +1,6 @@
 # Encrypted vault backups
 
-The backup commands ship on macOS from 0.21.1-sudo.6. Debian/Ubuntu and NixOS support targets 0.21.1-sudo.10 (unreleased). On .9 and earlier Linux releases, use the host’s existing backup system and verify an isolated restore before changing the broker.
+The backup commands ship on macOS from 0.21.1-sudo.6. The Debian, Ubuntu and NixOS instructions below require 0.21.1-sudo.10 or later. On .9 and earlier Linux releases, use the host’s existing backup system and verify an isolated restore before changing the broker.
 
 ## What is protected (0.21.1-sudo.6+)
 
@@ -70,7 +70,7 @@ Installed macOS paths (0.21.1-sudo.6+):
 | Local recovery identity | `/var/root/.config/sudo-secretspec-backup/recovery.agekey` |
 | Public non-secret health summary | `/usr/local/var/run/sudo-secretspec-backup/status.json` |
 
-## Linux setup (target 0.21.1-sudo.10, unreleased)
+## Linux setup
 
 **Debian and Ubuntu with systemd.** Install the fork’s Debian package, provision the broker, and confirm that the backup operator can reach the mirror over SSH using a verified host key. Review the backup installer from the package. Run it explicitly to provision the encrypted history and start the backup service.
 
@@ -83,7 +83,7 @@ sudo-secretspec backup status
 
 **NixOS.** Use the fork’s flake module. Provision a protected recovery identity outside the Nix store and an append-only bare Git mirror. Set `services.sudo-secretspec.backup.enable` and `services.sudo-secretspec.backup.remote`, and configure the runtime key and known-hosts paths for the chosen mirror. The module builds the protected configuration at runtime. [Module options](../nix/backup.nix)
 
-**Verification.** Run `sudo-secretspec backup status` before and after a broker change. A nonzero exit calls for investigation even when the local and mirrored commits match. A failed capture leaves both repositories at the last good snapshot. Restore a known revision to a fresh directory in an isolated guest and verify both its contents and audit ledger. Deletion attribution is a separate opt-in, [described below](#deletion-attribution-on-linux-target-0211-sudo10-unreleased).
+**Verification.** Run `sudo-secretspec backup status` before and after a broker change. A nonzero exit calls for investigation even when the local and mirrored commits match. A failed capture leaves both repositories at the last good snapshot. Restore a known revision to a fresh directory in an isolated guest and verify both its contents and audit ledger. Deletion attribution is a separate opt-in, [described below](#deletion-attribution-on-linux).
 
 ## Commands and health (0.21.1-sudo.6+)
 
@@ -187,7 +187,7 @@ global transaction lock against arbitrary root writes or filesystem damage.
 An actor able to delete both repositories and their keys can defeat this
 protection; indefinite retention is a policy, not unlimited physical storage.
 
-### Deletion attribution on Linux (target 0.21.1-sudo.10, unreleased)
+### Deletion attribution on Linux
 
 Optional, off by default, and independent of backups. Installing a package or
 running backup setup never starts it. It records successful deletions and

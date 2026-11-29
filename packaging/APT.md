@@ -244,7 +244,7 @@ fingerprint variable must not name a compromised key.
 
 ```bash
 # Portable checks; the package tests skip without dpkg-deb.
-~/ops/site-private/bin/bgrun uv run --python 3.13 --with pytest python \
+uv run --python 3.13 --with pytest python \
   -m pytest tests/sudo_packaging/test_apt_repository.py -q
 
 # Real APT against a locally signed index, in a disposable container.
