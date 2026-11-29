@@ -49,6 +49,10 @@ TOML
 # The endpoint carries bytes as base64 over the text-valued v1 IPC protocol.
 # Only the consuming manifest declares this encoding; the vault contains bytes.
 sed 's/description =/encoding = "base64", description =/' "$work/manifest" > "$consumer"
+# Generation is declared only inside the protected vault. The stock consumer
+# must receive a provider error for this request.
+printf '%s\n' 'PROOF_GENERATED = { description = "Read-only fixture", encoding = "base64" }' >> "$consumer"
+printf '%s\n' 'PROOF_GENERATED = { description = "Read-only fixture", type = "hex", generate = { bytes = 32 } }' >> "$work/manifest"
 chmod 0644 "$consumer"
 cat > "$registry" <<TOML
 engine = "$broker"
@@ -130,6 +134,14 @@ if runuser -u "$operator" -- "$client" --pool blue get PROOF_FILE --machine --re
 [[ ! -s $work/file.stdout && -s $work/file.stderr ]]
 [[ $(stat -c %y "$temp_probe") == "$before" ]]
 printf 'PASS: a stored file-backed declaration is refused without creating a temporary file\n'
+
+if stock_get blue PROOF_GENERATED > "$work/generated.stdout" 2> "$work/generated.stderr"; then exit 1; fi
+[[ ! -s $work/generated.stdout && -s $work/generated.stderr ]]
+if grep -Fiq "Secret 'PROOF_GENERATED' not found" "$work/generated.stderr"; then exit 1; fi
+rows=$(sqlite3 -readonly /var/lib/ss-endpoint-blue/secrets.db \
+  "SELECT count(*) FROM secrets WHERE item = 'endpoint-proof/default/PROOF_GENERATED'")
+[[ $rows == 0 ]]
+printf 'PASS: reading an unseeded generatable key fails without writing a value\n'
 
 if stock_get green PROOF_ABSENT > "$work/missing.stdout" 2> "$work/missing.stderr"; then exit 1; fi
 [[ ! -s $work/missing.stdout ]]
