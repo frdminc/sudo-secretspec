@@ -6,7 +6,8 @@ on:
       - "packaging/**"
       - "sudo-secretspec/**"
       - "sudo-secretspec-cli/**"
-      - "skills/sudo-secretspec/**"
+      - "skills/**"
+      - "tests/sudo_postinstall/**"
       - "tests/sudo_packaging/**"
       - "scripts/debian-smoke.sh"
       - "Cargo.toml"
@@ -84,6 +85,8 @@ jobs:
           python -m ruff check packaging tests/sudo_packaging
           python -m ruff format --check packaging tests/sudo_packaging
           python -m pytest tests/sudo_packaging -q
+      - name: Test the skill collection helper (stub commands only)
+        run: python -m pytest tests/sudo_postinstall/test_secrets_collect.py -q
       - name: Check formula style and syntax
         run: |
           ruby -c packaging/homebrew/sudo-secretspec.rb

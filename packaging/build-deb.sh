@@ -54,7 +54,7 @@ share="$media/share/sudo-secretspec"
 for doc in AI-GUIDANCE.md BACKUPS.md sudo-secretspec-retired.toml; do
     install -Dm644 "$root/sudo-secretspec/$doc" "$share/$doc"
 done
-install -Dm644 "$root/skills/sudo-secretspec/SKILL.md" "$share/skills/sudo-secretspec/SKILL.md"
+bash "$root/packaging/install-skills.sh" "$share/skills"
 for helper in install.py backup.py; do
     install -Dm644 "$root/sudo-secretspec/backup/$helper" "$share/backup/$helper"
 done

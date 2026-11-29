@@ -146,15 +146,32 @@ LINUX_ARTIFACT = "sudo-secretspec-linux-x86_64"
 BOTTLE_JOBS = ("packaging", "bottle", "publish-bottle")
 LINUX_JOBS = ("packaging", "linux-artifact", "publish-linux")
 LINUX_TARGET = "x86_64-unknown-linux-gnu"
-LINUX_MEDIA_FILES = {
-    "libexec/sudo-secretspec",
-    "share/sudo-secretspec/AI-GUIDANCE.md",
-    "share/sudo-secretspec/sudo-secretspec-retired.toml",
-    "share/sudo-secretspec/skills/sudo-secretspec/SKILL.md",
-    "README.md",
-    "LICENSE",
-    "INSTALL.txt",
+# The published 0.21.1-sudo.3 through .9 archives are immutable and hold exactly
+# this set; resuming or re-verifying one of them must keep accepting it.
+LINUX_MEDIA_FILES_THROUGH_SUDO_9 = frozenset(
+    {
+        "libexec/sudo-secretspec",
+        "share/sudo-secretspec/AI-GUIDANCE.md",
+        "share/sudo-secretspec/sudo-secretspec-retired.toml",
+        "share/sudo-secretspec/skills/sudo-secretspec/SKILL.md",
+        "README.md",
+        "LICENSE",
+        "INSTALL.txt",
+    }
+)
+# 0.21.1-sudo.10 and later. `packaging/install-skills.sh` lists the same skills.
+LINUX_MEDIA_FILES = LINUX_MEDIA_FILES_THROUGH_SUDO_9 | {
+    f"share/sudo-secretspec/skills/{name}"
+    for name in (
+        "secretspec/SKILL.md",
+        "secretspec/references/broker.md",
+        "secretspec/references/collect.md",
+        "secretspec/scripts/secrets-collect.py",
+        "sudo-secretspec/scripts/secrets-collect.py",
+    )
 }
+# Mode 0755 in the archive; every other member must be 0644.
+LINUX_MEDIA_EXECUTABLES = frozenset({"libexec/sudo-secretspec"})
 # The sha256 of the source archive the CI build compiled, shipped in the artifact
 # so it can be compared with the archive hashed here for the formula.
 SOURCE_SHA_FILE = "source.sha256"
@@ -1404,6 +1421,13 @@ def linux_asset_name(release: Release) -> str:
     return f"sudo-secretspec-{release.version}-{LINUX_TARGET}.tar.gz"
 
 
+def linux_media_files(release: Release) -> frozenset[str]:
+    """The exact file set of this release's Linux installer media."""
+    if UPSTREAM_VERSION == "0.21.1" and release.serial <= 9:
+        return LINUX_MEDIA_FILES_THROUGH_SUDO_9
+    return LINUX_MEDIA_FILES
+
+
 def validate_linux_media(release: Release, tarball: Path) -> None:
     """Accept only the installer media's ordinary files before safe extraction.
 
@@ -1412,7 +1436,9 @@ def validate_linux_media(release: Release, tarball: Path) -> None:
     normalise them or extraction can overwrite a previous member.
     """
     prefix = linux_asset_name(release).removesuffix(".tar.gz")
-    files = {f"{prefix}/{name}" for name in LINUX_MEDIA_FILES}
+    expected = linux_media_files(release)
+    files = {f"{prefix}/{name}" for name in expected}
+    executables = {f"{prefix}/{name}" for name in LINUX_MEDIA_EXECUTABLES}
     directories = {prefix}
     for name in files:
         directories.update(str(p) for p in Path(name).parents if str(p) != ".")
@@ -1423,7 +1449,7 @@ def validate_linux_media(release: Release, tarball: Path) -> None:
                 name = member.name
                 _require(name not in seen, f"duplicate Linux media member: {name}")
                 seen.add(name)
-                mode = 0o755 if name.endswith("/libexec/sudo-secretspec") else 0o644
+                mode = 0o755 if name in executables else 0o644
                 _require(
                     (member.isdir() and name in directories and member.mode == 0o755)
                     or (member.isfile() and name in files and member.mode == mode),
@@ -1436,7 +1462,7 @@ def validate_linux_media(release: Release, tarball: Path) -> None:
         _require(files <= seen, "Linux media is missing required installer files")
         tree = extracted_tree(tarball, prefix=prefix)
         _require(
-            tree is not None and set(tree) == LINUX_MEDIA_FILES,
+            tree is not None and set(tree) == expected,
             "Linux media failed safe extraction or has an unexpected layout",
         )
     except (tarfile.TarError, OSError, EOFError, ValueError) as error:

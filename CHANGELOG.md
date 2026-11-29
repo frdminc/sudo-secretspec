@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- Downstream 0.21.1-sudo.10 ships a `/secretspec` agent skill covering managed
+  credentials, plain SecretSpec projects and team SOPS/age sharing, with
+  value-free presence checks and no fallback to another provider.
+  `/sudo-secretspec` keeps working beside it. Homebrew, Debian, Linux tar
+  and Nix packages carry both skills and the secret collection helper.
+- The secret collection helper no longer prints or sends value lengths or
+  characters. `--notify-to` now needs `SECRETS_COLLECT_NOTIFIER` set to your
+  notification command, and `--clipboard` is refused where `pbpaste` and
+  `pbcopy` are unavailable.
+
 - The isolated test installation now places its public client under its own prefix alongside its broker.
 
 - Production Linux broker builds reject a test-boundary path at compile time, allowing correctly configured installers to pass the release binary check.

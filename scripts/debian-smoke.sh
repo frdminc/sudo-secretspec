@@ -48,7 +48,7 @@ media="$work/media"
 install -Dm755 "$binary" "$media/libexec/sudo-secretspec"
 install -Dm644 "$root/sudo-secretspec/AI-GUIDANCE.md" "$media/share/sudo-secretspec/AI-GUIDANCE.md"
 install -Dm644 "$root/sudo-secretspec/sudo-secretspec-retired.toml" "$media/share/sudo-secretspec/sudo-secretspec-retired.toml"
-install -Dm644 "$root/skills/sudo-secretspec/SKILL.md" "$media/share/sudo-secretspec/skills/sudo-secretspec/SKILL.md"
+bash "$root/packaging/install-skills.sh" "$media/share/sudo-secretspec/skills"
 cat > "$work/secretspec.toml" <<'TOML'
 [project]
 name = "debian-installer-smoke"

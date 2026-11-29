@@ -17,7 +17,9 @@ from pathlib import Path
 
 import pytest
 
-SCRIPT = Path(__file__).resolve().parents[2] / "skills/sudo-secretspec/scripts/secrets-collect.py"
+ROOT = Path(__file__).resolve().parents[2]
+SCRIPT = ROOT / "skills/secretspec/scripts/secrets-collect.py"
+OLD_SCRIPT = ROOT / "skills/sudo-secretspec/scripts/secrets-collect.py"
 VALUE = "s3cretVALUE0123"
 LEN = len(VALUE)
 OLD_MARK = "secrets-collect: clipboard cleared, copy the value again"  # round 1/2 sentinel
@@ -573,9 +575,9 @@ def test_a_burst_of_signals_does_not_cut_the_partial_report_short(env):
 
 def test_interrupt_during_notify_says_so_and_not_storing(env):
     _, log, _, bindir = env
-    (bindir / "python3").write_text("#!/bin/sh\nkill -INT $PPID\nsleep 5\n")
-    (bindir / "python3").chmod(0o755)
-    r = run(env, TWO + ["--notify-to", "x"], stdin="v1\nv2\ny\n")
+    notifier = _notifier(bindir, "kill -INT $PPID\nsleep 5\n")
+    r = run(env, TWO + ["--notify-to", "x"], stdin="v1\nv2\ny\n",
+            extra_env={"SECRETS_COLLECT_NOTIFIER": notifier})
     assert r.returncode == 130
     assert "Interrupted while notifying" in r.stderr
     assert "while storing" not in r.stderr and "PARTIAL" not in r.stderr
@@ -599,7 +601,8 @@ def test_bad_shape_stores_nothing_and_echoes_no_characters(env):
     o = out(r)
     for leaked in ("!", "#", "$", "ab", "cd"):
         assert leaked not in o.replace("Aborted", "").replace("abort", ""), leaked
-    assert "punctuation" in o and "whitespace" in o
+    assert "expected token format" in o
+    assert "punctuation" not in o and "whitespace" not in o
 
 
 def test_non_utf8_clipboard_aborts_without_the_byte(env):
@@ -777,3 +780,57 @@ def test_undeclared_name_failure_names_the_fix(env):
     assert "not defined in profile" in r.stderr
     assert "--declare" in r.stderr
 
+
+# --- notifier, value-free output, compatibility path ---------------------------------------
+
+def _notifier(bindir, body):
+    p = bindir / "notifier"
+    p.write_text("#!/bin/sh\n" + body)
+    p.chmod(0o755)
+    return str(p)
+
+
+def test_notifier_gets_the_role_and_names_without_values_or_lengths(env, tmp_path):
+    _, _, _, bindir = env
+    got = tmp_path / "notice"
+    notifier = _notifier(bindir, f'echo "ROLE $1" > {got}\ncat >> {got}\n')
+    r = run(env, yes_args() + ["--notify-to", "reviewer"],
+            extra_env={"SECRETS_COLLECT_NOTIFIER": notifier})
+    assert r.returncode == 0, r.stderr
+    message = got.read_text()
+    assert message.startswith("ROLE reviewer\n") and "  A\n" in message
+    assert VALUE not in message and "len=" not in message and str(LEN) not in message
+
+
+def test_notify_to_without_a_notifier_is_refused_before_reading(env):
+    e, log, clip, _ = env
+    e.pop("SECRETS_COLLECT_NOTIFIER", None)
+    r = run(env, yes_args() + ["--notify-to", "reviewer"])
+    assert r.returncode == 2
+    assert "SECRETS_COLLECT_NOTIFIER" in r.stderr
+    assert clip.read_text() == VALUE and calls(log) == ""
+
+
+def test_success_output_reports_neither_value_nor_length(env):
+    r = run(env, yes_args())
+    assert r.returncode == 0, r.stderr
+    assert VALUE not in out(r)
+    assert "len=" not in out(r) and "characters)" not in out(r)
+
+
+def test_length_mismatch_does_not_report_the_actual_length(env):
+    r = run(env, yes_args("A=a:99"))
+    assert r.returncode == 1
+    assert "expected length is 99" in out(r)
+    assert f"{LEN} characters" not in out(r)
+
+
+def test_old_helper_path_delegates_with_the_same_exit_status(env):
+    e, log, _, _ = env
+    r = subprocess.run([sys.executable, "-I", str(OLD_SCRIPT), *yes_args()], env=e,
+                       capture_output=True, text=True, timeout=TIMEOUT, stdin=subprocess.DEVNULL)
+    assert r.returncode == 0, r.stderr
+    assert VALUE in calls(log)
+    r = subprocess.run([sys.executable, "-I", str(OLD_SCRIPT), *yes_args("A=a")], env=e,
+                       capture_output=True, text=True, timeout=TIMEOUT, stdin=subprocess.DEVNULL)
+    assert r.returncode == 2

@@ -46,6 +46,11 @@ Never:
 - treat inability to stat a `0700` store as evidence that files are absent;
 - use a watchdog or drift check to mutate or repair state.
 
+These rules govern managed credentials. An explicit user request to work on a
+specifically identified checkout or provider that is separate from the broker
+permits that target alongside it. No request permits direct access to the
+broker's own store, manifest or backing files.
+
 ## Mediated surface
 
 The companion is not a wrapper around the whole engine. It exposes `add`, `undeclare`, `set`,

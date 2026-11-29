@@ -18,7 +18,7 @@ media="$work/$name"
 install -Dm755 "$binary" "$media/libexec/sudo-secretspec"
 install -Dm644 "$root/sudo-secretspec/AI-GUIDANCE.md" "$media/share/sudo-secretspec/AI-GUIDANCE.md"
 install -Dm644 "$root/sudo-secretspec/sudo-secretspec-retired.toml" "$media/share/sudo-secretspec/sudo-secretspec-retired.toml"
-install -Dm644 "$root/skills/sudo-secretspec/SKILL.md" "$media/share/sudo-secretspec/skills/sudo-secretspec/SKILL.md"
+bash "$root/packaging/install-skills.sh" "$media/share/sudo-secretspec/skills"
 install -m644 "$root/README.downstream.md" "$media/README.md"
 install -m644 "$root/LICENSE" "$media/LICENSE"
 cat > "$media/INSTALL.txt" <<'INSTALL'
@@ -35,6 +35,9 @@ client at /usr/bin/sudo-secretspec and the protected broker at
 /usr/libexec/sudo-secretspec.
 After installation:
   sudo-secretspec doctor
+Agent skills are in share/sudo-secretspec/skills/. Keep the two directories
+together; the collection helper needs python3. This archive has no secretspec
+user CLI, which project and team-sharing work needs.
 Review README.md and share/sudo-secretspec/AI-GUIDANCE.md before using secrets.
 INSTALL
 chmod 644 "$media/INSTALL.txt"

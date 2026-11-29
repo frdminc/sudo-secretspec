@@ -111,8 +111,26 @@ caller choose which store answers or copy secrets out of the boundary.
 - Rollback snapshots restore installed artifacts, not secret values.
 
 Policy for agents and automation: [`sudo-secretspec/AI-GUIDANCE.md`](sudo-secretspec/AI-GUIDANCE.md)
-and the distributable skill
-[`skills/sudo-secretspec/SKILL.md`](skills/sudo-secretspec/SKILL.md).
+and the distributable skills described below.
+
+### Agent skills (0.21.1-sudo.10+)
+
+[`/secretspec`](skills/secretspec/SKILL.md) covers managed credentials, plain
+SecretSpec projects and team SOPS/age sharing. It treats managed or unclear tasks
+as broker tasks and never falls back to another provider.
+[`/sudo-secretspec`](skills/sudo-secretspec/SKILL.md) remains as an entry to its
+managed mode. Link or copy **both** directories into your agent's skills
+directory, keeping them side by side.
+
+| Package | Skills directory |
+| --- | --- |
+| Homebrew | `$(brew --prefix)/opt/sudo-secretspec/share/sudo-secretspec/skills/` |
+| Debian/Ubuntu | `/usr/lib/sudo-secretspec/installer/share/sudo-secretspec/skills/` |
+| Linux tar | `share/sudo-secretspec/skills/` in the extracted archive |
+| Nix | `share/sudo-secretspec/skills/` in the `sudo-secretspec` package output |
+
+The collection helper needs `python3`. Project and sharing work needs the
+`secretspec` CLI (not in the Linux tar); sharing also needs `sops` and `age`.
 
 ## Documentation
 

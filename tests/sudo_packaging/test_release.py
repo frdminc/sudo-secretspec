@@ -3388,7 +3388,7 @@ def linux_media(release, cut, dest, *, extra=None, omit=None):
     path = dest / name
     prefix = name.removesuffix(".tar.gz")
     with tarfile.open(path, "w:gz") as archive:
-        for relative in sorted(release.LINUX_MEDIA_FILES - {omit}):
+        for relative in sorted(release.linux_media_files(cut) - {omit}):
             member = tarfile.TarInfo(f"{prefix}/{relative}")
             member.mode = 0o755 if relative == "libexec/sudo-secretspec" else 0o644
             body = b"installer payload\n"
@@ -3677,9 +3677,12 @@ def test_linux_artifact_script_builds_media_for_the_current_upstream_base(tmp_pa
             text=True,
         )
 
-    ok = build(f"{base}-sudo.1")
+    # This checkout's script builds new tags, so its output is the .10+ layout.
+    ok = build(f"{base}-sudo.10")
     assert ok.returncode == 0, ok.stderr
-    tarball = out / f"sudo-secretspec-{base}-sudo.1-x86_64-unknown-linux-gnu.tar.gz"
+    tarball = out / f"sudo-secretspec-{base}-sudo.10-x86_64-unknown-linux-gnu.tar.gz"
+    release = load_release()
+    release.validate_linux_media(release.parse_release(f"{base}-sudo.10"), tarball)
     with tarfile.open(tarball) as tar:
         names = tar.getnames()
     top = tarball.name.removesuffix(".tar.gz")

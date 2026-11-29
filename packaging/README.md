@@ -223,6 +223,16 @@ explicitly run `sudo-secretspec install` after reviewing the installed files.
 Canonical formula: `packaging/homebrew/sudo-secretspec.rb`.
 Tap clone default: `~/src/homebrew-sudo-secretspec`.
 
+## Agent skills (0.21.1-sudo.10+)
+
+`packaging/install-skills.sh DEST` lists and copies every file under `skills/`.
+The Linux tar, Debian smoke, test-boundary and Nix builds call it; the Homebrew
+formula installs the two skill directories whole. A new skill file must be added
+to that script and to `LINUX_MEDIA_FILES` in `release.py`;
+`tests/sudo_packaging/test_skills.py` fails otherwise. Because the formula
+expects both directories, a branch dispatch that builds a tag older than
+0.21.1-sudo.10 with this formula fails.
+
 ## Linux x86_64 installer media (0.21.1-sudo.1+)
 
 Release tags also ship
@@ -231,8 +241,9 @@ file. This is the companion, not the full upstream `secretspec` CLI. The tarball
 contains one directory with `libexec/sudo-secretspec`,
 `share/sudo-secretspec/AI-GUIDANCE.md`,
 `share/sudo-secretspec/sudo-secretspec-retired.toml`,
-`share/sudo-secretspec/skills/sudo-secretspec/SKILL.md`, `README.md`, `LICENSE`,
-and `INSTALL.txt`. Extracting the archive only writes the media; privilege
+the agent skills under `share/sudo-secretspec/skills/` (0.21.1-sudo.10+; earlier
+archives hold only `sudo-secretspec/SKILL.md`), `README.md`, `LICENSE`, and
+`INSTALL.txt`. Extracting the archive only writes the media; privilege
 changes require the explicit installer invocation below.
 
 The `linux-artifact` job builds the locked companion crate for

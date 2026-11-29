@@ -43,7 +43,7 @@ class SudoSecretspec < Formula
 
     (share/"sudo-secretspec").install "sudo-secretspec/AI-GUIDANCE.md"
     (share/"sudo-secretspec").install "sudo-secretspec/sudo-secretspec-retired.toml"
-    (share/"sudo-secretspec/skills/sudo-secretspec").install "skills/sudo-secretspec/SKILL.md"
+    (share/"sudo-secretspec/skills").install "skills/secretspec", "skills/sudo-secretspec"
     (share/"sudo-secretspec").install "sudo-secretspec/BACKUPS.md"
     (share/"sudo-secretspec/backup").install "sudo-secretspec/backup/backup.py",
                                              "sudo-secretspec/backup/observer.py",
@@ -76,5 +76,9 @@ class SudoSecretspec < Formula
     assert_match "sudo-secretspec 0.21.1-sudo.9", shell_output("#{libexec}/sudo-secretspec --version")
     # The companion must never be linked onto PATH; see the install comment.
     refute_path_exists bin/"sudo-secretspec"
+    skills = share/"sudo-secretspec/skills"
+    assert_path_exists skills/"secretspec/SKILL.md"
+    assert_path_exists skills/"secretspec/scripts/secrets-collect.py"
+    assert_path_exists skills/"sudo-secretspec/SKILL.md"
   end
 end

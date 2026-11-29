@@ -9,7 +9,8 @@ This file is **downstream-only**. Do not port it upstream to `cachix/secretspec`
 | `sudo-secretspec-cli/` | Rust companion binary/library (the product) |
 | `sudo-secretspec/` | Guidance, config example, companion README |
 | `packaging/` | Release script + Homebrew formula |
-| `skills/sudo-secretspec/` | Distributable AI skill |
+| `skills/secretspec/` | Distributable AI skill |
+| `skills/sudo-secretspec/` | Compatibility entry for the old skill name and helper path |
 
 All downstream work commits directly to `sudo-main`; there are no feature
 branches and no PRs. "main" and "master" both mean `sudo-main`. `main` itself
@@ -156,11 +157,13 @@ through the libexec path.
 ## Related human/AI guidance
 
 - `sudo-secretspec/AI-GUIDANCE.md`
-- `skills/sudo-secretspec/SKILL.md`
+- `skills/secretspec/SKILL.md` and its `references/`
 - `packaging/README.md`
 - Local reusable Rust agent notes: `~/src/agent-guidance/rust/AGENTS.md`
 
-`SKILL.md` deliberately restates policy from `AI-GUIDANCE.md` rather than
+Text outside `<!-- downstream:start/end -->` in `skills/secretspec/SKILL.md` is
+meant to be portable to upstream: keep fork names and `references/` links inside
+those blocks. The skill deliberately restates policy from `AI-GUIDANCE.md` rather than
 linking to it: the skill is installed on machines that may not have this repo,
 so it must stand alone. When the policy contract changes, update both.
 

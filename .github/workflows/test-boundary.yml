@@ -42,10 +42,10 @@ jobs:
           media="$RUNNER_TEMP/broker-media"
           bootstrap="$media/libexec/sudo-secretspec"
           share="$media/share/sudo-secretspec"
-          mkdir -p "$media/libexec" "$share/skills/sudo-secretspec"
+          mkdir -p "$media/libexec" "$share"
           install -m 0755 target/release/sudo-secretspec "$bootstrap"
           install -m 0644 sudo-secretspec/{AI-GUIDANCE.md,sudo-secretspec-retired.toml} "$share/"
-          install -m 0644 skills/sudo-secretspec/SKILL.md "$share/skills/sudo-secretspec/"
+          bash packaging/install-skills.sh "$share/skills"
           spec="$RUNNER_TEMP/lifecycle.toml"
           cat > "$spec" <<'TOML'
           [project]

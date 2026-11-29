@@ -38,7 +38,7 @@ Homebrew side effect.
 |---|---|
 | Companion install, usage, installed paths, security model | [`sudo-secretspec/README.md`](sudo-secretspec/README.md) |
 | AI/automation policy contract | [`sudo-secretspec/AI-GUIDANCE.md`](sudo-secretspec/AI-GUIDANCE.md) |
-| Distributable AI skill | [`skills/sudo-secretspec/SKILL.md`](skills/sudo-secretspec/SKILL.md) |
+| Distributable AI skill, `/secretspec` (0.21.1-sudo.10+) | [`skills/secretspec/SKILL.md`](skills/secretspec/SKILL.md); [`/sudo-secretspec`](skills/sudo-secretspec/SKILL.md) is its compatibility entry |
 | Fork development notes, build lessons | [`FORK-AI.md`](FORK-AI.md) |
 | Signed Debian/Ubuntu repository and release packages (target 0.21.1-sudo.10) | [APT installation and publication](packaging/APT.md) |
 | Release process and Homebrew packaging | [`packaging/README.md`](packaging/README.md) |

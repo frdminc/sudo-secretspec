@@ -137,7 +137,9 @@ def pytest_collection_modifyitems(config, items):
         reason=f"post-install suite needs a live boundary: {reason}"
     )
     for item in items:
-        item.add_marker(skip)
+        # The collection helper's tests use stub commands and need no boundary.
+        if item.path.name != "test_secrets_collect.py":
+            item.add_marker(skip)
 
 
 @pytest.fixture(scope="session")
