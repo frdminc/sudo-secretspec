@@ -27,7 +27,9 @@ class CommandCleanupTests(unittest.TestCase):
             ready = Path(tmp) / 'ready'
             lock = Path(tmp) / 'lock'
             grandchild = """
-import fcntl, os, pathlib, sys, time
+import fcntl, os, pathlib, signal, sys, time
+# Record TERM but keep running to exercise the bounded KILL fallback.
+signal.signal(signal.SIGTERM, lambda *_: pathlib.Path(sys.argv[2] + '.term').touch())
 with open(sys.argv[1], 'a') as lock:
     fcntl.flock(lock, fcntl.LOCK_EX)
     pathlib.Path(sys.argv[2]).write_text(str(os.getpgrp()))
@@ -60,6 +62,7 @@ except backup.BackupError as exc:
                 self.assertEqual(proc.returncode, 128 + signal.SIGTERM if stop else 3)
                 if not stop:
                     self.assertIn(b'command timed out:', output)
+                self.assertTrue(Path(str(ready) + '.term').exists())
                 deadline = time.monotonic() + 2
                 with lock.open('a') as handle:
                     while True:

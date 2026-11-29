@@ -64,16 +64,23 @@ _active_group = None
 _stop_signal = None
 
 
-def kill_command_group():
-    if _active_group is not None:
-        with contextlib.suppress(ProcessLookupError):
-            os.killpg(_active_group, signal.SIGKILL)
+def terminate_command_group(pgid):
+    try:
+        os.killpg(pgid, signal.SIGTERM)
+    except ProcessLookupError:
+        return
+    # Give Git a chance to release its lockfiles. A helper can ignore TERM
+    # or outlive the Git parent, so always address the entire group again.
+    time.sleep(0.5)
+    with contextlib.suppress(ProcessLookupError):
+        os.killpg(pgid, signal.SIGKILL)
 
 
 def request_stop(signum, frame):
     global _stop_signal
     _stop_signal = signum
-    kill_command_group()
+    if _active_group is not None:
+        check_stop()
 
 
 def check_stop():
@@ -89,19 +96,19 @@ def run(argv, *, cwd=None, input=None, timeout=120, env=None):
     with subprocess.Popen(argv, cwd=cwd, env=env, start_new_session=True,
                           stdin=subprocess.PIPE if input is not None else None,
                           stdout=subprocess.PIPE, stderr=subprocess.PIPE) as child:
-        _active_group = child.pid
+        completed = False
         try:
+            _active_group = child.pid
             check_stop()
             stdout, _ = child.communicate(input, timeout=timeout)
             check_stop()
+            completed = True
         except subprocess.TimeoutExpired:
-            kill_command_group()
             raise BackupError('command timed out: ' + Path(argv[0]).name) from None
-        except BaseException:
-            kill_command_group()
-            raise
         finally:
             _active_group = None
+            if not completed:
+                terminate_command_group(child.pid)
         if child.returncode:
             raise BackupError('command failed: %s (exit %s)' %
                               (Path(argv[0]).name, child.returncode))
