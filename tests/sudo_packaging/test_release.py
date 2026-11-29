@@ -3729,9 +3729,12 @@ def push_tag_blocks(text):
 def test_every_other_workflow_with_a_tag_trigger_excludes_sudo_tags():
     # A `v*-sudo.N` tag matches `v**`. Review 2 (2026-10-30) found upstream's
     # jvm-package.yml (publishes to Maven) and elixir-package.yml would have
-    # fired on this fork's tags; only sudo-release.yml may run on them.
+    # fired on this fork's tags. Downstream release jobs deliberately separate
+    # the existing bottle / installer media from the native Debian packages.
     workflows = sorted((ROOT / ".github" / "workflows").glob("*.yml"))
-    own = {"sudo-release.yml", "linux-ci.yml", "agent-ci.yml"}
+    deb = ROOT / ".github/workflows/sudo-deb.yml"
+    assert push_tag_blocks(deb.read_text()) == ["    tags: ['v*-sudo.*']"]
+    own = {"sudo-release.yml", deb.name, "linux-ci.yml", "agent-ci.yml"}
     if all(path.name in own for path in workflows):
         # `scripts/github-ci-run` deletes every other workflow from a
         # `ci/run/*` overlay when PyYAML is absent (it is under `bg`), so there
