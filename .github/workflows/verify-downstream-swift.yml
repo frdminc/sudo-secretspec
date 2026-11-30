@@ -23,7 +23,7 @@ jobs:
         run: |
           python3 - <<'PYTHON'
           from pathlib import Path
-          import os, re, subprocess
+          import re, subprocess
           cargo = Path("Cargo.toml")
           text = cargo.read_text()
           for version, python, swift in [
@@ -32,8 +32,10 @@ jobs:
               ("0.21.1", "0.21.1", "0.21.1"),
               ("0.21.2-rc.1", "0.21.2-rc.1", "0.21.2-rc.1"),
           ]:
-              assert text.count('version = "0.21.1-sudo.10"') == 1
-              cargo.write_text(text.replace('version = "0.21.1-sudo.10"', f'version = "{version}"'))
+              updated, count = re.subn(r'^version = "0\.21\.1-sudo\.10"$',
+                                       f'version = "{version}"', text, flags=re.M)
+              assert count == 1
+              cargo.write_text(updated)
               subprocess.run(["bash", "scripts/sync-sdk-versions.sh"], check=True)
               assert f'let secretSpecBinaryVersion = "{swift}"' in Path("Package.swift").read_text()
               assert f'version = "{python}"' in Path("secretspec-py/pyproject.toml").read_text()
