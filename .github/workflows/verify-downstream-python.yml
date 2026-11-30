@@ -1,0 +1,55 @@
+name: Verify downstream Python SDK version
+on:
+  push:
+    branches: [ci/qualify-python-58956a6b]
+permissions:
+  contents: read
+jobs:
+  metadata:
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Verify current and next downstream release
+        run: |
+          set -euo pipefail
+          git checkout --detach 58956a6b020bf2fc0696ef58b3a661c9761dd7ea
+          python -m pip install 'maturin>=1,<2' pytest
+          python -m pytest -q tests/sudo_packaging/test_release.py -k python_manifests
+          cargo metadata --locked --format-version 1 > /dev/null
+          for serial in 10 11; do
+            if [[ "$serial" == 11 ]]; then
+              python packaging/stamp.py --version 0.21.1-sudo.11
+            fi
+            export EXPECTED_VERSION="0.21.1+sudo.$serial"
+            export SDIST_DIR="$RUNNER_TEMP/sdist-$serial"
+            bash scripts/sync-sdk-versions.sh
+            (cd secretspec-py && maturin sdist --out "$SDIST_DIR")
+            python - <<'CHECK'
+          import email, os, pathlib, tarfile
+          files = list(pathlib.Path(os.environ['SDIST_DIR']).glob('*.tar.gz'))
+          assert len(files) == 1
+          with tarfile.open(files[0]) as archive:
+              matches = [f for f in archive if f.name.count('/') == 1 and f.name.endswith('/PKG-INFO')]
+              assert len(matches) == 1
+              meta = email.message_from_bytes(archive.extractfile(matches[0]).read())
+              assert meta['Version'] == os.environ['EXPECTED_VERSION'], meta['Version']
+              print('Verified sdist metadata', meta['Version'])
+          CHECK
+          done
+          python - <<'UPSTREAM'
+          from pathlib import Path
+          p = Path("Cargo.toml")
+          s = p.read_text()
+          original = 'version = "0.21.1-sudo.11"'
+          assert original in s
+          p.write_text(s.replace(original, 'version = "0.21.1"'))
+          UPSTREAM
+          bash scripts/sync-sdk-versions.sh
+          python -c 'import tomllib; assert tomllib.load(open("secretspec-py/pyproject.toml", "rb"))["project"]["version"] == "0.21.1"'
