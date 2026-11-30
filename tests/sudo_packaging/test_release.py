@@ -1396,11 +1396,16 @@ def test_a_linked_head_keg_is_named_instead_of_blamed_on_the_bottle(
 
     monkeypatch.setattr(release, "run", fake_run)
     with pytest.raises(release.ReleaseError) as excinfo:
-        release.brew_install_and_test(build_from_source=False, dry_run=False)
+        release.brew_install_and_test(
+            installer=Path("/test/installer"),
+            version="2.0",
+            build_from_source=False,
+            dry_run=False,
+        )
     message = str(excinfo.value)
     assert "HEAD-7c1f700" in message
-    assert "brew unlink" in message and "--force-bottle" in message
-    assert "link --overwrite" in message
+    assert "checked installer" in message
+    assert "link --overwrite" not in message
     assert "--build-from-source" not in message
     assert not any(argv[:2] == ["brew", "reinstall"] for argv in calls)
 
@@ -1417,9 +1422,14 @@ def test_a_stable_linked_keg_still_pours(monkeypatch, release):
         return completed(argv)
 
     monkeypatch.setattr(release, "run", fake_run)
-    prefix = release.brew_install_and_test(build_from_source=False, dry_run=False)
+    prefix = release.brew_install_and_test(
+        installer=Path("/test/installer"),
+        version="2.0",
+        build_from_source=False,
+        dry_run=False,
+    )
     assert prefix == "/opt/homebrew/opt/sudo-secretspec"
-    assert ["brew", "reinstall", "--force-bottle", release.FORMULA_NAME] in calls
+    assert ["/test/installer", "2.0"] in calls
 
 
 def test_unreadable_brew_info_never_fails_the_release(monkeypatch, release):
@@ -2370,9 +2380,13 @@ def test_install_pours_the_bottle_and_never_builds_from_source(
         return completed(argv, "/opt/homebrew/opt/sudo-secretspec\n")
 
     monkeypatch.setattr(release, "run", fake_run)
-    release.brew_install_and_test(build_from_source=False, dry_run=False)
-    install = next(a for a, _k in calls if a[:2] == ["brew", "reinstall"])
-    assert install == ["brew", "reinstall", "--force-bottle", release.FORMULA_NAME]
+    release.brew_install_and_test(
+        installer=Path("/test/installer"),
+        version="2.0",
+        build_from_source=False,
+        dry_run=False,
+    )
+    assert ["/test/installer", "2.0"] in [a for a, _ in calls]
     assert "--build-from-source" not in " ".join(" ".join(a) for a, _k in calls)
     assert calls[0][1]["env"]["HOMEBREW_NO_INSTALL_FROM_API"] == "1"
     assert any(a[:2] == ["brew", "test"] for a, _k in calls)
@@ -2382,11 +2396,16 @@ def test_install_with_no_pourable_bottle_is_an_error_not_a_compile(
     monkeypatch, release
 ):
     def fake_run(argv, **kwargs):
-        return completed(argv, returncode=1 if argv[:2] == ["brew", "reinstall"] else 0)
+        return completed(argv, returncode=1 if argv[0] == "/test/installer" else 0)
 
     monkeypatch.setattr(release, "run", fake_run)
     with pytest.raises(release.ReleaseError, match="--build-from-source"):
-        release.brew_install_and_test(build_from_source=False, dry_run=False)
+        release.brew_install_and_test(
+            installer=Path("/test/installer"),
+            version="2.0",
+            build_from_source=False,
+            dry_run=False,
+        )
 
 
 def test_build_from_source_compiles_through_bg_from_home(monkeypatch, release):
@@ -2397,15 +2416,15 @@ def test_build_from_source_compiles_through_bg_from_home(monkeypatch, release):
         return completed(argv, "/opt/homebrew/opt/sudo-secretspec\n")
 
     monkeypatch.setattr(release, "run", fake_run)
-    release.brew_install_and_test(build_from_source=True, dry_run=True)
+    release.brew_install_and_test(
+        installer=Path("/test/installer"),
+        version="2.0",
+        build_from_source=True,
+        dry_run=True,
+    )
     argv, kwargs = calls[0]
-    assert argv[0].endswith("ops/site-private/bin/bg")
-    assert argv[1:] == [
-        "brew",
-        "reinstall",
-        "--build-from-source",
-        release.FORMULA_NAME,
-    ]
+    assert argv[0].endswith("ops/site-private-djbclark/bin/bgrun")
+    assert argv[1:] == ["/test/installer", "--build-from-source", "2.0"]
     # bg refuses a build whose cwd is a CI-first repo; brew never reads this one.
     assert kwargs["cwd"] == Path.home()
     assert kwargs["env"]["HOMEBREW_MAKE_JOBS"] == "1"
@@ -2512,6 +2531,7 @@ def _published(monkeypatch, release, *, release_created=True):
     monkeypatch.setattr(release, "sync_tap", lambda *a, **k: None)
     monkeypatch.setattr(release, "merge_bottle", lambda *a, **k: None)
     monkeypatch.setattr(release, "brew_refresh", lambda *a, **k: Path("/tap"))
+    monkeypatch.setattr(release, "write_tagged_installer", lambda *a, **k: None)
 
 
 # How many `ReleaseError`/`_require` calls declare themselves self-sufficient.
@@ -3850,11 +3870,29 @@ def test_sync_tap_installs_matching_executable_command(
 ):
     (tmp_path / ".git").mkdir()
     commands = []
-    monkeypatch.setattr(release, "output", lambda *args, **kwargs: "")
-    monkeypatch.setattr(release, "run", lambda argv, **kwargs: commands.append(argv))
+    tagged = b"#!/bin/sh\n# version from the tag\r\n"
+
+    def git_output(argv, **kwargs):
+        if argv[:2] == ["git", "ls-tree"]:
+            assert argv[2] == cut.tag
+            return f"100755 blob {'1' * 40}\t{release.INSTALLER_REL}"
+        return ""
+
+    def git_run(argv, **kwargs):
+        commands.append(argv)
+        return completed(argv)
+
+    def git_blob(argv, *, cwd):
+        assert argv == ["git", "cat-file", "blob", "1" * 40]
+        assert cwd == release.ROOT
+        return tagged
+
+    monkeypatch.setattr(release.subprocess, "check_output", git_blob)
+    monkeypatch.setattr(release, "output", git_output)
+    monkeypatch.setattr(release, "run", git_run)
     release.sync_tap(cut, tmp_path, dry_run=False)
     command = tmp_path / release.TAP_INSTALLER_REL
-    assert command.read_bytes() == release.PACKAGE_INSTALLER.read_bytes()
+    assert command.read_bytes() == tagged
     assert command.stat().st_mode & 0o111 == 0o111
     assert (
         tmp_path / release.TAP_FORMULA_REL

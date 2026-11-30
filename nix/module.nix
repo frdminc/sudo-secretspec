@@ -161,7 +161,11 @@ in
       {
         assertion =
           !cfg.cli.enable
-          || (cfg.package ? version && cfg.cli.package ? version && cfg.package.version == cfg.cli.package.version);
+          || (
+            builtins.isString (cfg.package.version or null)
+            && cfg.package.version != ""
+            && cfg.package.version == (cfg.cli.package.version or null)
+          );
         message = "The active sudo-secretspec broker and its SecretSpec CLI must declare the same package version. Select both from one fork release.";
       }
       {
