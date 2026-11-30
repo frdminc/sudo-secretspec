@@ -87,12 +87,14 @@ import datetime
 import fcntl
 import getpass
 import hashlib
+import importlib.util
 import json
 import os
 import pwd
 import re
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -179,22 +181,93 @@ BROKER_ROOTS = ("/var/db/sudo-secretspec", "/private/var/db/sudo-secretspec",
                 "/var/lib/sudo-secretspec", "/usr/local/share/sudo-secretspec/secretspec.toml",
                 "/opt/sudo-secretspec-test")
 BROKER_CONFIGS = ("/etc/sudo-secretspec.toml", "/usr/local/etc/sudo-secretspec.toml")
-_BROKER_KEY = re.compile(r"""(?m)^\s*(?:vault|vault_realpath|declarations)\s*=\s*["']([^"'\n]+)""")
-_PROJECT_NAME = re.compile(r"""(?m)^\s*name\s*=\s*["']([^"'\n]+)""")
-_QUOTED = re.compile(r""""([^"\n]*)"|'([^'\n]*)'""")
 _URI_PREFIX = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*:(?://(?:localhost(?=/))?)?")
 _PROVIDER_DEFAULTS = (".env", "secrets.enc.yaml")  # the files bare dotenv:// and sops:// mean
 
 
-def _read_settings(path: str) -> str:
-    """A small text file's content, or "" when it is absent, unreadable or not a regular file."""
-    if not os.path.isfile(path):
-        return ""
+SETTINGS_LIMIT = 4_000_000  # bytes; a longer settings or share file is refused, never truncated
+
+
+def _incomplete(path: str, why: str) -> PreflightError:
+    return PreflightError(f"cannot check {path} completely ({why}); nothing was stored",
+                          "unreadable_configuration")
+
+
+def _ambiguous(why: str) -> PreflightError:
+    return PreflightError(f"{why}; nothing was stored", "ambiguous_configuration")
+
+
+def _read_settings(path: str) -> "str | None":
+    """The whole content of a settings or share file, or None when nothing exists there.
+    Anything present that cannot be read completely and exactly is refused."""
     try:
-        with open(path, encoding="utf-8", errors="replace") as f:
-            return f.read(1_000_000)
-    except OSError:
-        return ""
+        os.lstat(path)
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError) as e:
+        raise _incomplete(path, type(e).__name__) from None
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)  # never wait on a pipe
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise _incomplete(path, "not a regular file")
+            with open(fd, "rb", closefd=False) as f:
+                data = f.read(SETTINGS_LIMIT + 1)
+        finally:
+            os.close(fd)
+        if len(data) > SETTINGS_LIMIT:
+            raise _incomplete(path, f"longer than {SETTINGS_LIMIT} bytes")
+        return data.decode("utf-8")
+    except (OSError, UnicodeDecodeError) as e:
+        raise _incomplete(path, type(e).__name__) from None
+
+
+def _toml_loads():
+    """The TOML 1.1 parser shipped beside this script. The engine reads TOML 1.1, and Python
+    before 3.15 has no standard-library parser that does."""
+    name = "secrets_collect_tomli"
+    if name not in sys.modules:
+        directory = os.path.join(os.path.dirname(os.path.realpath(__file__)), "_vendor", "tomli")
+        spec = importlib.util.spec_from_file_location(
+            name, os.path.join(directory, "__init__.py"), submodule_search_locations=[directory])
+        wrote, sys.dont_write_bytecode = sys.dont_write_bytecode, True  # leave the skill unchanged
+        try:
+            module = importlib.util.module_from_spec(spec)
+            sys.modules[name] = module
+            spec.loader.exec_module(module)
+        except Exception as e:
+            sys.modules.pop(name, None)
+            raise _incomplete(directory, f"TOML parser unavailable: {type(e).__name__}; "
+                              "reinstall the whole skill") from None
+        finally:
+            sys.dont_write_bytecode = wrote
+    return sys.modules[name].loads
+
+
+def _parse_toml(path: str, text: str) -> dict:
+    loads = _toml_loads()
+    try:
+        return loads(text)
+    except Exception as e:  # the parser's message is not relayed: it can quote the file
+        raise _incomplete(path, f"not TOML this helper can parse: {type(e).__name__}") from None
+
+
+def _tables(node):
+    """Every table in a parsed document."""
+    if isinstance(node, dict):
+        yield node
+    if isinstance(node, (dict, list)):
+        for child in node.values() if isinstance(node, dict) else node:
+            yield from _tables(child)
+
+
+def _strings(node):
+    """Every string value in a parsed document."""
+    if isinstance(node, str):
+        yield node
+    elif isinstance(node, (dict, list)):
+        for child in node.values() if isinstance(node, dict) else node:
+            yield from _strings(child)
 
 
 def _forms(path: str) -> tuple[str, str]:
@@ -206,7 +279,11 @@ def is_broker_path(path: str) -> bool:
     """Whether a path, or what its symlinks resolve to, is or lies under broker material."""
     protected = [*BROKER_ROOTS, *BROKER_CONFIGS]
     for config in BROKER_CONFIGS:
-        protected += filter(os.path.isabs, _BROKER_KEY.findall(_read_settings(config)))
+        text = _read_settings(config)
+        for table in _tables(_parse_toml(config, text) if text is not None else {}):
+            protected += [value for key, value in table.items()
+                          if key in ("vault", "vault_realpath", "declarations")
+                          and isinstance(value, str) and os.path.isabs(value)]
     given = _forms(path)
     return any(form == root or form.startswith(root + os.sep)
                for item in protected for root in _forms(item) for form in given)
@@ -223,32 +300,45 @@ def _named_paths(text: str, fill: dict[str, str]) -> list[str]:
         for key, value in fill.items():
             part = part.replace("{" + key + "}", value)
         part = os.path.expanduser(part.split("{")[0])  # an unfilled placeholder: check the prefix
-        if part and "\0" not in part and len(part) < 1024:
+        if part and "\0" not in part and len(part) < 65536:
             found.append(part)
     return found
 
 
-_TOML_TOKEN = re.compile(r'''"""(?:\\.|[^\\])*?"""|'{3}.*?'{3}|"(?:\\.|[^"\\\n])*"|'[^'\n]*'|#[^\n]*''',
-                         re.S)
-_CACHE_KEY = re.compile(r"(?<![\w-])cache(?![\w-])\s*(?:=|\.|\])")
 _AGE_RECIPIENT = re.compile(r"\bage1[0-9a-z]{20,}")
+# Settings that choose who a new SOPS file is encrypted to: provider URI name, environment name.
+_KEY_SETTINGS = (("age_recipients", "SOPS_AGE_RECIPIENTS"), ("kms_arn", "SOPS_KMS_ARN"),
+                 ("pgp_fp", "SOPS_PGP_FP"), ("gcp_kms_ids", "SOPS_GCP_KMS_IDS"),
+                 ("azure_keyvault_urls", "SOPS_AZURE_KEYVAULT_URLS"),
+                 ("huawei_kms_ids", "SOPS_HUAWEICLOUD_KMS_IDS"), ("", "SOPS_VAULT_URIS"))
 
 
-def _declares_cache(text: str) -> bool:
-    """Whether a TOML document uses `cache` as a key. Comments and other strings are ignored."""
-    def reduce(match: "re.Match[str]") -> str:
-        token = match.group()
-        if token.startswith("#"):
-            return ""
-        return " cache" if token.strip("\"'") == "cache" else '""'
-
-    return bool(_CACHE_KEY.search(_TOML_TOKEN.sub(reduce, text)))
+def _declares_cache(document: dict) -> bool:
+    """Whether any provider alias in a parsed document has a cache policy."""
+    return any(isinstance(alias, dict) and "cache" in alias
+               for table in _tables(document) if isinstance(table.get("providers"), dict)
+               for alias in table["providers"].values())
 
 
-def inspect_configuration(dest: Destination) -> str:
+def _extended(source: str, document: dict) -> list[str]:
+    """The manifests `source` extends, resolved exactly as the engine resolves them."""
+    project = document.get("project")
+    items = project.get("extends") if isinstance(project, dict) else None
+    if items is None:
+        return []
+    if not isinstance(items, list) or not all(isinstance(i, str) and "\0" not in i
+                                              for i in items):
+        raise _ambiguous(f"`extends` in {source} is not a list of paths")
+    here = os.path.dirname(source)  # relative to the file as named, not to a symlink's target
+    return [os.path.join(here, i if i.endswith(".toml") else os.path.join(i, "secretspec.toml"))
+            for i in items]
+
+
+def inspect_configuration(dest: Destination) -> "tuple[str, str]":
     """A static check made before the engine opens anything: the manifest, what it extends, every
     path it or the user configuration mentions, and the engine's default file names. Refuses
-    broker storage and any cache policy; returns a fingerprint of the documents it read."""
+    broker storage, any cache policy, and any document it cannot read and parse completely.
+    Returns a fingerprint of the documents and the project name."""
     refused = PreflightError(
         "the destination reaches the managed broker's storage or declarations; use "
         "--destination managed for those", "broker_storage")
@@ -259,80 +349,161 @@ def inspect_configuration(dest: Destination) -> str:
         return path
 
     leaf = os.path.dirname(dest.manifest)  # the engine resolves relative provider paths here
-    name = _PROJECT_NAME.search(_read_settings(allow(dest.manifest)))
-    fill = {"profile": dest.profile, **({"project": name.group(1)} if name else {})}
     xdg = os.environ.get("XDG_CONFIG_HOME", "")
     user_configs = [
         os.path.join(xdg if os.path.isabs(xdg) else os.path.expanduser("~/.config"),
                      "secretspec", "config.toml"),
         os.path.expanduser("~/Library/Application Support/secretspec/config.toml")]
-    pending, seen = [dest.manifest, *user_configs], set()
+    # (path, must exist, may extend); the manifest is taken first
+    pending = [*((path, False, False) for path in user_configs), (dest.manifest, True, True)]
+    seen: set = set()
+    documents = []
     digest = hashlib.sha256()
+    project = ""
     while pending:
-        source = allow(pending.pop())
-        if os.path.realpath(source) in seen:
-            continue
-        seen.add(os.path.realpath(source))
+        source, required, manifest = pending.pop()
+        allow(source)
         text = _read_settings(source)
-        digest.update(repr((source, os.path.realpath(source), text)).encode("utf-8", "replace"))
-        if _declares_cache(text):
+        if text is None:
+            if required:
+                raise _incomplete(source, "no such file")
+            digest.update(repr((source, None)).encode("utf-8", "replace"))
+            continue
+        key = (os.path.realpath(source), os.path.realpath(os.path.dirname(source)), manifest)
+        if key in seen:
+            continue
+        seen.add(key)
+        digest.update(repr((source, key[0], text)).encode("utf-8", "replace"))
+        document = _parse_toml(source, text)
+        if _declares_cache(document):
             # The engine keeps an alias's cache route under --provider and reports only the
             # authoritative store, so `set` would also write somewhere nobody confirmed.
             raise PreflightError(
                 f"{source} declares a provider cache, which would copy values to a second "
                 "store; use a configuration without a cache policy", "cached_provider")
-        here = os.path.dirname(source)  # `extends` is relative to the file that names it
-        for item in [*(a or b for a, b in _QUOTED.findall(text)), *_PROVIDER_DEFAULTS]:
+        if source == dest.manifest and not project:
+            table = document.get("project")
+            name = table.get("name") if isinstance(table, dict) else None
+            project = name if isinstance(name, str) else ""
+        documents.append((source, document))
+        if manifest:
+            pending += [(path, True, True) for path in _extended(source, document)]
+
+    fill = {"profile": dest.profile, **({"project": project} if project else {})}
+    for source, document in documents:
+        for item in [*_strings(document), *_PROVIDER_DEFAULTS]:
             for part in _named_paths(item, fill):
-                for base in {leaf, here}:
-                    path = allow(os.path.join(base, part))
-                    if "extends" in text:
-                        parent = allow(path if path.endswith(".toml")
-                                       else os.path.join(path, "secretspec.toml"))
-                        if parent.endswith(".toml") and os.path.isfile(parent):
-                            pending.append(parent)
-    return digest.hexdigest()
+                for base in {leaf, os.path.dirname(source)}:
+                    allow(os.path.join(base, part))
+    return digest.hexdigest(), project
+
+
+def _broker_refused(what: str) -> PreflightError:
+    return PreflightError(f"{what} reaches the managed broker's storage", "broker_storage")
 
 
 class Route(NamedTuple):
     """Where a project or SOPS write will go, as established without any value."""
     uri: str
     fingerprint: str
-    rules: str = ""  # the .sops.yaml the engine would use
-    recipients: tuple[str, ...] = ()  # public age recipients named there
-    existing: tuple[str, ...] = ()  # public age recipients of an existing encrypted file
+    rules: str = ""  # the SOPS configuration file the engine would use
+    recipients: tuple[str, ...] = ()  # age recipients written in it
+    existing: tuple[str, ...] = ()  # age recipients written in an existing encrypted file
+    target: str = ""  # the encrypted file
+    exists: bool = False
+    overrides: tuple[str, ...] = ()  # key settings from the provider URI or environment
 
     def lines(self) -> list[str]:
         public = re.sub(r"(?<=//)[^/@]*@", "", self.uri.split("?")[0].split("#")[0])
         shown = [f"Store: {public}"]
+        if self.target:
+            if self.exists:
+                shown.append(
+                    f"Existing encrypted file, which keeps its own recipients: {self.target}; "
+                    f"age recipients written in it: {', '.join(self.existing) or 'none'}")
+            else:
+                shown.append(f"New encrypted file: {self.target}")
         if self.rules:
-            shown.append(f"Encryption rules: {self.rules}; age recipients named there: "
-                         f"{', '.join(self.recipients) or 'none'}")
-        if self.existing:
-            shown.append("The existing encrypted file keeps its own age recipients: "
-                         f"{', '.join(self.existing)}")
+            shown.append(f"Encryption rules: {self.rules}; age recipients written in it "
+                         f"(comments included): {', '.join(self.recipients) or 'none'}")
+        if self.overrides:
+            shown.append("Key settings from the provider URI or environment, which SOPS can use "
+                         f"for a new file instead of the rules: {'; '.join(self.overrides)}")
+        if self.target:
+            shown.append("Only age recipients are listed; other key types are not.")
         return shown
 
 
-def _route(dest: Destination, uri: str, fingerprint: str) -> Route:
+def _sops_rules(leaf: str, setting: "str | None") -> "tuple[str, str]":
+    """The rules file the engine would hand to SOPS and its content, or two empty strings."""
+    if setting:
+        path = os.path.join(leaf, setting)
+    else:
+        directory = leaf
+        while True:
+            path = os.path.join(directory, ".sops.yaml")
+            text = _read_settings(path)
+            if text is not None:
+                return path, text
+            if os.path.dirname(directory) == directory:
+                break
+            directory = os.path.dirname(directory)
+        path = os.environ.get("SOPS_CONFIG", "")
+        if not path:
+            return "", ""
+        path = os.path.abspath(path)
+    if is_broker_path(path):
+        raise _broker_refused("the SOPS configuration")
+    text = _read_settings(path)
+    if text is None:
+        raise _incomplete(path, "the named SOPS configuration does not exist")
+    return path, text
+
+
+def _route(dest: Destination, uri: str, fingerprint: str, project: str) -> Route:
     if dest.kind != "sops":
         return Route(uri, fingerprint)
     leaf = os.path.dirname(dest.manifest)
-    rules, directory = "", leaf
-    while not rules:
-        candidate = os.path.join(directory, ".sops.yaml")
-        if os.path.isfile(candidate):
-            rules = candidate
-        elif os.path.dirname(directory) == directory:
-            break
-        directory = os.path.dirname(directory)
-    text = _read_settings(rules) if rules else ""
-    existing: set[str] = set()
-    for part in _named_paths(uri, {"profile": dest.profile}):
-        existing.update(_AGE_RECIPIENT.findall(_read_settings(os.path.join(leaf, part))))
-    digest = hashlib.sha256((fingerprint + text).encode("utf-8", "replace")).hexdigest()
+    path, _, query = uri[len("sops:"):].partition("?")
+    path = path[2:] if path.startswith("//") else path
+    path = re.sub(r"^[^/@]*@", "", path)  # the engine ignores user information
+    path = path[len("localhost/"):] if path.startswith("localhost/") else path
+    path = (path or "secrets.enc.yaml").replace("{profile}", dest.profile)
+    if project:
+        path = path.replace("{project}", project)
+    if any(c in path for c in "{}%#\0") or path.startswith("~"):
+        raise _ambiguous("the encrypted file's path cannot be determined from the store address")
+    try:
+        pairs = urllib.parse.parse_qsl(query, keep_blank_values=True, strict_parsing=bool(query))
+    except ValueError:
+        raise _ambiguous("the store address has settings this helper cannot read") from None
+    params = dict(pairs)
+    if len(params) != len(pairs):
+        raise _ambiguous("the store address repeats a setting")
+
+    overrides, hidden = [], []
+    for setting, variable in _KEY_SETTINGS:
+        value = params.get(setting) if setting else None
+        value = os.environ.get(variable) if value is None else value
+        if value:
+            found = _AGE_RECIPIENT.findall(value) if variable == "SOPS_AGE_RECIPIENTS" else []
+            overrides.append(f"{variable}={', '.join(found)}" if found else f"{variable} (set)")
+            hidden.append((variable, value))
+
+    target = os.path.join(leaf, path)
+    if is_broker_path(target):
+        raise _broker_refused("the encrypted file")
+    content = _read_settings(target)
+    rules, text = _sops_rules(leaf, params.get("sops_config"))
+    if content is None and not rules and not overrides:
+        raise _ambiguous("no .sops.yaml or key setting says who a new encrypted file would be "
+                         "readable by")
+    digest = hashlib.sha256(repr(
+        (fingerprint, rules, os.path.realpath(rules) if rules else "", text, target,
+         os.path.realpath(target), hidden)).encode("utf-8", "replace")).hexdigest()
     return Route(uri, digest, rules, tuple(sorted(set(_AGE_RECIPIENT.findall(text)))),
-                 tuple(sorted(existing)))
+                 tuple(sorted(set(_AGE_RECIPIENT.findall(content or "")))), target,
+                 content is not None, tuple(overrides))
 
 
 class Destination(NamedTuple):
@@ -745,7 +916,7 @@ def preflight(dest: Destination, names: list[str], reason: str,
                 f"the broker did not report its declared names (exit {proc.returncode}): "
                 f"{proc.stderr.strip()[:500]}", "destination_check_failed") from None
     else:
-        fingerprint = inspect_configuration(dest)
+        fingerprint, project = inspect_configuration(dest)
         proc = _query([client, "check", "--json", *_engine_args(dest, reason)], _engine_env())
         # Exit 1 with a report only means a required secret is missing.
         try:
@@ -761,8 +932,9 @@ def preflight(dest: Destination, names: list[str], reason: str,
                 "destination_check_failed") from None
         if profile != dest.profile:
             raise PreflightError("the engine reported a different profile", "wrong_destination")
+        fill = {"profile": dest.profile, **({"project": project} if project else {})}
         if any(is_broker_path(os.path.join(os.path.dirname(dest.manifest), part))
-               for part in _named_paths(str(uri), {"profile": dest.profile})):
+               for part in _named_paths(str(uri), fill)):
             raise PreflightError("the provider resolves to the managed broker's storage",
                                  "broker_storage")
         if dest.kind == "sops" and not str(uri).startswith("sops:"):
@@ -772,7 +944,7 @@ def preflight(dest: Destination, names: list[str], reason: str,
     if missing and not declaring:
         raise PreflightError(f"not declared in the destination: {', '.join(missing)}",
                              "not_declared", missing)
-    return None if dest.kind == "managed" else _route(dest, str(uri), fingerprint)
+    return None if dest.kind == "managed" else _route(dest, str(uri), fingerprint, project)
 
 
 def store(name: str, value: str, reason: str, dest: Destination = Destination()) -> bool:

@@ -3663,17 +3663,17 @@ def test_linux_artifact_script_builds_media_for_the_current_upstream_base(tmp_pa
             text=True,
         )
 
-    # This checkout's script builds new tags, so its output is the .10+ layout.
-    ok = build(f"{base}-sudo.10")
+    # This checkout's script builds new tags, so its output is the .11+ layout.
+    ok = build(f"{base}-sudo.11")
     if sys.platform != "linux" or os.uname().machine != "x86_64":
         assert ok.returncode != 0
         assert "requires an x86_64 Linux build host" in ok.stderr
         assert not out.exists()
         return
     assert ok.returncode == 0, ok.stderr
-    tarball = out / f"sudo-secretspec-{base}-sudo.10-x86_64-unknown-linux-gnu.tar.gz"
+    tarball = out / f"sudo-secretspec-{base}-sudo.11-x86_64-unknown-linux-gnu.tar.gz"
     release = load_release()
-    release.validate_linux_media(release.parse_release(f"{base}-sudo.10"), tarball)
+    release.validate_linux_media(release.parse_release(f"{base}-sudo.11"), tarball)
     with tarfile.open(tarball) as tar:
         names = tar.getnames()
     top = tarball.name.removesuffix(".tar.gz")
@@ -3686,7 +3686,7 @@ def test_linux_artifact_script_builds_media_for_the_current_upstream_base(tmp_pa
     header = bytearray(Path("/bin/true").read_bytes())
     header[18:20] = (183).to_bytes(2, "little")  # ELF e_machine = EM_AARCH64.
     binary.write_bytes(header)
-    rejected = build(f"{base}-sudo.10")
+    rejected = build(f"{base}-sudo.11")
     assert rejected.returncode != 0
     assert "broker binary must be an x86_64 ELF" in rejected.stderr
 

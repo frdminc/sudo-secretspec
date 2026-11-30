@@ -30,6 +30,14 @@ Always pass `--destination`. Omitting it stores to the managed broker (the
 behaviour of earlier releases), which is never a substitute for another target.
 A failed preflight or store stops there; no other destination is tried.
 
+Every manifest, extended manifest, user configuration, broker settings file,
+SOPS rules file and existing encrypted file that the preflight consults must be
+read completely (at most 4,000,000 bytes of UTF-8) and, for configuration,
+parsed as TOML 1.1 by the parser bundled in `scripts/_vendor`. Otherwise nothing
+is collected (`unreadable_configuration`). A store address or setting whose
+meaning the helper cannot determine is refused the same way
+(`ambiguous_configuration`).
+
 A project or SOPS destination is refused when its manifest, what that extends, a
 path it or your user configuration mentions, or the provider it resolves to
 reaches the broker's storage, declarations or settings, symlinks included. This
@@ -40,9 +48,12 @@ A destination whose manifest, extended manifests or user configuration declare
 any provider `cache` is refused (`cached_provider`): the engine would also copy
 values into the cache store, even under `--provider`.
 
-Preflight prints the store the engine resolved and, for a share, the `.sops.yaml`
-it would use and the public age recipients named there and in an existing file.
-Confirm them with the person. The helper repeats the check just before writing
+Preflight prints the store the engine resolved. For a share it also prints the
+encrypted file, the age recipients written in an existing file, the SOPS rules
+file and the age recipients written in it (comments included, whichever rule
+applies), and any key setting from the provider address or environment that can
+override the rules. Other key types are not listed. A new file with no rules file
+and no key setting is refused. Confirm what is shown with the person. The helper repeats the check just before writing
 and stores nothing if the store or its configuration changed
 (`destination_changed`).
 
@@ -103,7 +114,7 @@ a length.
 | --- | --- |
 | `outcome` | `preflight_ok`, `preflight_failed`, `stored`, `partial`, `unknown`, `nothing_stored`, `dry_run_ok`, `in_progress` |
 | `secrets[].status` | `pending`, `stored`, `not_stored`, `unknown`, `not_declared` |
-| `reason` | `null`, or `cancelled`, `validation_failed`, `input_failed`, `declare_failed`, `store_failed`, `client_missing`, `destination_check_failed`, `wrong_destination`, `not_declared`, `broker_storage`, `cached_provider`, `destination_changed`, `receipt_failed` |
+| `reason` | `null`, or `cancelled`, `validation_failed`, `input_failed`, `declare_failed`, `store_failed`, `client_missing`, `destination_check_failed`, `wrong_destination`, `not_declared`, `broker_storage`, `cached_provider`, `unreadable_configuration`, `ambiguous_configuration`, `destination_changed`, `receipt_failed` |
 | `store_warnings` | Present only when the engine warned after writing those names: verify them |
 | `clipboard` | `not_used`, `unchanged`, `cleared`, `not_cleared`, `may_hold_value` |
 | `notification` | `not_requested`, `sent`, `failed`, `skipped`, `unknown` |

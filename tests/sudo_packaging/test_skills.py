@@ -133,6 +133,13 @@ def test_linux_media_allowlist_matches_the_skill_files():
     assert listed == skill_files()
 
 
+def test_published_releases_keep_their_own_media_list():
+    release = load_release()
+    sudo_10 = release.LINUX_MEDIA_FILES_THROUGH_SUDO_10
+    assert not any("/_vendor/" in name for name in sudo_10)
+    assert any("/_vendor/" in name for name in release.LINUX_MEDIA_FILES - sudo_10)
+
+
 @pytest.mark.parametrize("serial", [3, 9])
 def test_published_linux_archives_keep_their_original_file_set(serial):
     release = load_release()

@@ -41,7 +41,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   declarations or settings, including through symlinks, are refused before the
   engine runs. Provider caches are refused; the resolved store and SOPS
   recipients are shown and rechecked before writing; a receipt that cannot be
-  updated stops the write. A broker killed by a signal now exits 125, and the
+  updated stops the write. Configuration and share files must be read and parsed
+  completely, as TOML 1.1 for configuration; anything missing, unreadable,
+  over-long or of uncertain meaning stops the run before values are collected. A broker killed by a signal now exits 125, and the
   helper reports 125 as an unknown outcome. A store with no recorded outcome is reported as unknown, store error
   text that repeats a value is withheld, and `--notify-to` now also reports
   incomplete stores. Invocations without `--destination` still store to the
