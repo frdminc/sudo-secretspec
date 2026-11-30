@@ -150,7 +150,10 @@ def old_keg(root, linked=True):
     old = root / "Cellar/sudo-secretspec/1.0"
     old.mkdir(parents=True)
     (old / "INSTALL_RECEIPT.json").write_text(json.dumps({"source": {"tap": TAP}}))
-    for rel, cli in [("bin/secretspec", "secretspec"), ("libexec/sudo-secretspec", "sudo-secretspec")]:
+    for rel, cli in [
+        ("bin/secretspec", "secretspec"),
+        ("libexec/sudo-secretspec", "sudo-secretspec"),
+    ]:
         binary = old / rel
         binary.parent.mkdir()
         binary.write_text(f"#!/bin/sh\necho {cli} 1.0\n")
@@ -191,7 +194,12 @@ def test_fresh_install_trusts_formula_before_reading_it(installation):
     result = run(env)
     assert result.returncode == 0, result.stderr
     calls = [json.loads(line)[0] for line in (root / "calls").read_text().splitlines()]
-    assert calls.index("trust") < calls.index("info") < calls.index("install") < calls.index("cleanup")
+    assert (
+        calls.index("trust")
+        < calls.index("info")
+        < calls.index("install")
+        < calls.index("cleanup")
+    )
 
 
 @pytest.mark.skipif(os.geteuid() == 0, reason="Homebrew intentionally refuses root")
