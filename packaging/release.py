@@ -232,7 +232,10 @@ BREW_ENV = {"HOMEBREW_NO_INSTALL_FROM_API": "1"}
 # The one place that names the escape hatch; every bottle failure repeats it.
 BOTTLE_FALLBACK_HINT = (
     "The tag and Release are already published, so re-running release.py is "
-    "refused. For an explicit local source build, use the matching release "
+    "refused. If the tap still names an earlier release, finish the no-formula-commit "
+    "recovery steps in the justfile: verify the tag archive and attestations, restamp "
+    "the formula, and sync the tagged installer to the tap. Once the tap offers the "
+    "intended version, for an explicit local source build use the matching release "
     "checkout and run packaging/homebrew/install-or-upgrade.sh --build-from-source "
     "<release-version>. This compiles the whole crate graph locally."
 )
