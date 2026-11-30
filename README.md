@@ -11,7 +11,9 @@ the store, pick another provider, or skip the audit log.
 
 This repository (`frdminc/sudo-secretspec`) is a downstream fork of
 [`cachix/secretspec`](https://github.com/cachix/secretspec). Upstream remains the
-declaration and provider engine; the fork adds the companion and its packaging.
+declaration and provider engine. This build also includes the SQLite provider and
+its `verify-history` command from `secretspec-sqlite`, the privilege-separated
+broker, and packages for macOS and Linux.
 
 ## Upstream base
 
@@ -19,7 +21,7 @@ declaration and provider engine; the fork adds the companion and its packaging.
 |---|---|
 | Upstream | [`cachix/secretspec`](https://github.com/cachix/secretspec) |
 | Based on | `v0.21.1` plus 49 upstream commits, up to [`d3a1d081`](https://github.com/cachix/secretspec/commit/d3a1d081e233e6f75c0238bac87e3a331f251bb3) (2026-10-31) |
-| Release stamp | `0.21.1-sudo.N` (current: [`0.21.1-sudo.7`](https://github.com/frdminc/sudo-secretspec/releases/tag/v0.21.1-sudo.7)) |
+| Downstream releases | `0.21.1-sudo.N` · [Latest published release and installers](https://github.com/frdminc/sudo-secretspec/releases/latest) |
 | Upstream README at that version | [`cachix/secretspec@d3a1d081` `README.md`](https://github.com/cachix/secretspec/blob/d3a1d081e233e6f75c0238bac87e3a331f251bb3/README.md) |
 | Upstream README, current | [`cachix/secretspec@main` `README.md`](https://github.com/cachix/secretspec/blob/main/README.md) |
 
