@@ -1,10 +1,12 @@
 """Synthetic events only; no Endpoint Security permission or real secret access."""
 import importlib.util
 import json
+import lzma
 import os
 from pathlib import Path
 import sys
 import tempfile
+import threading
 import unittest
 from unittest.mock import patch
 
@@ -170,6 +172,97 @@ class StorageTests(unittest.TestCase):
             self.assertEqual({json.loads(p.read_text())['event'] for p in logs}, {'first', 'second'})
             for p in logs:
                 self.assertEqual(p.stat().st_mode & 0o777, 0o600)
+
+    def test_compress_closed_rotations_with_byte_for_byte_readback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp).resolve()
+            for n in range(3):
+                observer.append_incident(state, {'event': str(n)}, limit=1)
+            originals = {p: p.read_bytes() for p in state.glob('incidents.*.jsonl')}
+            current = (state / 'incidents.jsonl').read_bytes()
+            self.assertEqual(observer.compress_incidents(state, 1)['rotations'], 1)
+            self.assertEqual(observer.compress_incidents(state, 10)['rotations'], 1)
+            self.assertEqual(observer.compress_incidents(state, 1)['rotations'], 0)
+            for path, content in originals.items():
+                dest = path.with_suffix('.jsonl.xz')
+                self.assertFalse(path.exists())
+                self.assertEqual(dest.stat().st_mode & 0o777, 0o600)
+                self.assertEqual(lzma.decompress(dest.read_bytes()), content)
+            self.assertEqual((state / 'incidents.jsonl').read_bytes(), current)
+
+    def test_maintenance_is_single_flight_and_spaces_work(self):
+        entered, release = threading.Event(), threading.Event()
+        def compact(state, limit):
+            entered.set()
+            self.assertTrue(release.wait(5))
+            return {'rotations': 1}
+        with patch.object(observer, 'compress_incidents', side_effect=compact) as run:
+            maintenance = observer.IncidentMaintenance(Path('.'), {})
+            try:
+                maintenance.tick(0)
+                self.assertTrue(entered.wait(5))
+                maintenance.tick(600)
+                self.assertEqual(run.call_count, 1)
+                release.set()
+                maintenance.pending.result(timeout=5)
+                maintenance.tick(601)
+                maintenance.tick(660)
+                self.assertEqual(run.call_count, 1)
+                maintenance.tick(661)
+            finally:
+                release.set()
+                maintenance.close()
+            self.assertEqual(run.call_count, 2)
+
+    def test_maintenance_reports_failure_and_retries(self):
+        health = {}
+        with patch.object(observer, 'compress_incidents', side_effect=[
+                observer.ObserverError('incident_archive_mismatch'), {'rotations': 0}]):
+            maintenance = observer.IncidentMaintenance(Path('.'), health)
+            try:
+                maintenance.tick(0)
+                with self.assertRaises(observer.ObserverError):
+                    maintenance.pending.result(timeout=5)
+                maintenance.tick(10)
+                self.assertEqual(health['incident_archive_error'], 'incident_archive_mismatch')
+                self.assertEqual(maintenance.next_check, 310)
+                maintenance.tick(310)
+                maintenance.pending.result(timeout=5)
+                maintenance.tick(320)
+                self.assertEqual(maintenance.next_check, 3920)
+                self.assertNotIn('incident_archive_error', health)
+            finally:
+                maintenance.close()
+
+    def test_existing_archive_must_match_before_raw_is_removed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp).resolve()
+            observer.append_incident(state, {'event': 'first'}, limit=1)
+            observer.append_incident(state, {'event': 'second'}, limit=1)
+            raw, = state.glob('incidents.*.jsonl')
+            dest = raw.with_suffix('.jsonl.xz')
+            dest.write_bytes(lzma.compress(b'different record'))
+            dest.chmod(0o600)
+            with self.assertRaisesRegex(observer.ObserverError, 'archive_mismatch'):
+                observer.compress_incidents(state, 1)
+            self.assertTrue(raw.exists())
+            dest.write_bytes(lzma.compress(raw.read_bytes()))
+            self.assertEqual(observer.compress_incidents(state, 1)['rotations'], 1)
+            self.assertFalse(raw.exists())
+
+    def test_archive_refuses_symlinks_and_ignores_unrelated_logs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp).resolve()
+            target = state / 'incidents.extra.jsonl'
+            target.write_bytes(b'unrelated')
+            target.chmod(0o600)
+            raw = state / ('incidents.123.' + 'a' * 32 + '.jsonl')
+            raw.symlink_to(target)
+            with self.assertRaises(OSError):
+                observer.compress_incidents(state, 1)
+            raw.unlink()
+            self.assertEqual(observer.compress_incidents(state, 1)['rotations'], 0)
+            self.assertEqual(target.read_bytes(), b'unrelated')
 
     def test_symlink_log_is_refused(self):
         with tempfile.TemporaryDirectory() as tmp:

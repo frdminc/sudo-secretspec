@@ -22,6 +22,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   working. Nothing switches until the backup configuration names the new
   archive, and the original history is never changed.
 
+- The deletion observer compresses closed incident logs in the background on macOS and Linux. Each XZ archive is checked against the original before reclaiming its space. Operators can also process a backlog with `observer.py compress-incidents`.
+
 - Encrypted backup mirrors stream large snapshots without delta search. Timed-out or interrupted pushes terminate their Git and SSH helpers, and failed mirrors retry after five minutes while local captures continue. A recovering mirror advances one verified snapshot at a time. Newly provisioned mirrors disable automatic repacking on receipt.
 
 - Downstream 0.21.1-sudo.10 ships a `/secretspec` agent skill covering managed
