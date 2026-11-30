@@ -706,8 +706,8 @@ def ci_gate(*, dry_run: bool) -> None:
     so the run is found and watched here, until the jobs' 60-minute limit.
     """
     run(["git", "fetch", "origin", "ci/base"], dry_run=dry_run)
-    # The wrapper prefers a local ci/base over origin's, and a fetch does not
-    # move it: a stale one would gate the release on an old workflow.
+    # The wrapper supports local workflow development. For releases, require
+    # any local base to match the freshly fetched published workflow.
     local = run(
         ["git", "rev-parse", "--verify", "--quiet", "refs/heads/ci/base"],
         check=False,
