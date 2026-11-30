@@ -350,6 +350,10 @@ jobs:
           path: artifacts
       - uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68 # v6.0.0
         if: matrix.musl == false
+        # An already-installed newer SDK can otherwise select stale .NET 8
+        # NativeAOT packs even after setup-dotnet installs a patched 8.0 SDK.
+        env:
+          DOTNET_INSTALL_DIR: ${{ runner.temp }}/dotnet-consumer
         with:
           dotnet-version: "8.0.x"
       - name: Install Linux NativeAOT toolchain
