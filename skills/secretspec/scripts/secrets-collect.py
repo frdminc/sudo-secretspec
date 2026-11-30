@@ -86,6 +86,7 @@ import contextlib
 import datetime
 import fcntl
 import getpass
+import hashlib
 import json
 import os
 import pwd
@@ -114,7 +115,9 @@ _clear_done = False  # set by clear_clipboard when pbcopy succeeded; reported in
 RECEIPT_SCHEMA = "secrets-collect-receipt/1"
 PREFLIGHT_TIMEOUT = 120
 STORE_TIMEOUT = 180  # project and SOPS only; the managed client may wait for a person
-OUTCOME_NOT_RECORDED = 126  # the broker ran but could not record what happened
+# 125: a failed broker change could not be rolled back, or its process was killed.
+# 126: the broker ran but could not record what happened.
+BROKER_UNKNOWN = (125, 126)
 # The engine reads these as defaults. Every selection is passed as a flag, so drop them.
 _SECRETSPEC_ENV = ("SECRETSPEC_FILE", "SECRETSPEC_PROVIDER", "SECRETSPEC_PROFILE",
                    "SECRETSPEC_SCOPE", "SECRETSPEC_REASON")
@@ -225,9 +228,27 @@ def _named_paths(text: str, fill: dict[str, str]) -> list[str]:
     return found
 
 
-def refuse_broker_storage(dest: Destination) -> None:
+_TOML_TOKEN = re.compile(r'''"""(?:\\.|[^\\])*?"""|'{3}.*?'{3}|"(?:\\.|[^"\\\n])*"|'[^'\n]*'|#[^\n]*''',
+                         re.S)
+_CACHE_KEY = re.compile(r"(?<![\w-])cache(?![\w-])\s*(?:=|\.|\])")
+_AGE_RECIPIENT = re.compile(r"\bage1[0-9a-z]{20,}")
+
+
+def _declares_cache(text: str) -> bool:
+    """Whether a TOML document uses `cache` as a key. Comments and other strings are ignored."""
+    def reduce(match: "re.Match[str]") -> str:
+        token = match.group()
+        if token.startswith("#"):
+            return ""
+        return " cache" if token.strip("\"'") == "cache" else '""'
+
+    return bool(_CACHE_KEY.search(_TOML_TOKEN.sub(reduce, text)))
+
+
+def inspect_configuration(dest: Destination) -> str:
     """A static check made before the engine opens anything: the manifest, what it extends, every
-    path it or the user configuration mentions, and the engine's default file names."""
+    path it or the user configuration mentions, and the engine's default file names. Refuses
+    broker storage and any cache policy; returns a fingerprint of the documents it read."""
     refused = PreflightError(
         "the destination reaches the managed broker's storage or declarations; use "
         "--destination managed for those", "broker_storage")
@@ -246,12 +267,20 @@ def refuse_broker_storage(dest: Destination) -> None:
                      "secretspec", "config.toml"),
         os.path.expanduser("~/Library/Application Support/secretspec/config.toml")]
     pending, seen = [dest.manifest, *user_configs], set()
+    digest = hashlib.sha256()
     while pending:
         source = allow(pending.pop())
         if os.path.realpath(source) in seen:
             continue
         seen.add(os.path.realpath(source))
         text = _read_settings(source)
+        digest.update(repr((source, os.path.realpath(source), text)).encode("utf-8", "replace"))
+        if _declares_cache(text):
+            # The engine keeps an alias's cache route under --provider and reports only the
+            # authoritative store, so `set` would also write somewhere nobody confirmed.
+            raise PreflightError(
+                f"{source} declares a provider cache, which would copy values to a second "
+                "store; use a configuration without a cache policy", "cached_provider")
         here = os.path.dirname(source)  # `extends` is relative to the file that names it
         for item in [*(a or b for a, b in _QUOTED.findall(text)), *_PROVIDER_DEFAULTS]:
             for part in _named_paths(item, fill):
@@ -262,6 +291,48 @@ def refuse_broker_storage(dest: Destination) -> None:
                                        else os.path.join(path, "secretspec.toml"))
                         if parent.endswith(".toml") and os.path.isfile(parent):
                             pending.append(parent)
+    return digest.hexdigest()
+
+
+class Route(NamedTuple):
+    """Where a project or SOPS write will go, as established without any value."""
+    uri: str
+    fingerprint: str
+    rules: str = ""  # the .sops.yaml the engine would use
+    recipients: tuple[str, ...] = ()  # public age recipients named there
+    existing: tuple[str, ...] = ()  # public age recipients of an existing encrypted file
+
+    def lines(self) -> list[str]:
+        public = re.sub(r"(?<=//)[^/@]*@", "", self.uri.split("?")[0].split("#")[0])
+        shown = [f"Store: {public}"]
+        if self.rules:
+            shown.append(f"Encryption rules: {self.rules}; age recipients named there: "
+                         f"{', '.join(self.recipients) or 'none'}")
+        if self.existing:
+            shown.append("The existing encrypted file keeps its own age recipients: "
+                         f"{', '.join(self.existing)}")
+        return shown
+
+
+def _route(dest: Destination, uri: str, fingerprint: str) -> Route:
+    if dest.kind != "sops":
+        return Route(uri, fingerprint)
+    leaf = os.path.dirname(dest.manifest)
+    rules, directory = "", leaf
+    while not rules:
+        candidate = os.path.join(directory, ".sops.yaml")
+        if os.path.isfile(candidate):
+            rules = candidate
+        elif os.path.dirname(directory) == directory:
+            break
+        directory = os.path.dirname(directory)
+    text = _read_settings(rules) if rules else ""
+    existing: set[str] = set()
+    for part in _named_paths(uri, {"profile": dest.profile}):
+        existing.update(_AGE_RECIPIENT.findall(_read_settings(os.path.join(leaf, part))))
+    digest = hashlib.sha256((fingerprint + text).encode("utf-8", "replace")).hexdigest()
+    return Route(uri, digest, rules, tuple(sorted(set(_AGE_RECIPIENT.findall(text)))),
+                 tuple(sorted(existing)))
 
 
 class Destination(NamedTuple):
@@ -326,12 +397,15 @@ class Receipt:
             with os.fdopen(fd, "w", encoding="utf-8") as f:
                 json.dump(self.data, f, indent=2)
                 f.write("\n")
+                f.flush()
+                os.fsync(f.fileno())
         except BaseException:
             os.unlink(tmp)
             raise
         return tmp
 
-    def save(self) -> None:
+    def save(self) -> bool:
+        """Replace the file durably; False (after a warning) when that could not be done."""
         try:
             tmp = self._temp()
             try:
@@ -339,11 +413,17 @@ class Receipt:
             except BaseException:
                 os.unlink(tmp)
                 raise
+            directory = os.open(os.path.dirname(self.path), os.O_RDONLY)
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
         except OSError as e:
             self.failed = True
             print(f"  WARNING: could not update the receipt ({type(e).__name__})", file=sys.stderr)
         else:
             self.failed = False
+        return not self.failed
 
 
 class Progress:
@@ -359,6 +439,7 @@ class Progress:
         self.clipboard = "not_used"
         self.notification = "not_requested"
         self.receipt: Receipt | None = None
+        self.warned: list[str] = []  # stored, but the engine printed a warning
 
     def as_dict(self) -> dict:
         return {
@@ -371,12 +452,14 @@ class Progress:
             "clipboard": self.clipboard,
             "notification": self.notification,
             "secrets": [{"name": n, "status": s} for n, s in self.status.items()],
+            **({"store_warnings": list(self.warned)} if self.warned else {}),
         }
 
-    def save(self) -> None:
-        if self.receipt:
-            self.receipt.data = self.as_dict()
-            self.receipt.save()
+    def save(self) -> bool:
+        if not self.receipt:
+            return True
+        self.receipt.data = self.as_dict()
+        return self.receipt.save()
 
     def finish(self, rc: int) -> None:
         """Settle the final outcome from the per-name statuses."""
@@ -645,7 +728,8 @@ def _query(argv: list[str], env: dict[str, str] | None) -> "subprocess.Completed
                              "destination_check_failed") from None
 
 
-def preflight(dest: Destination, names: list[str], reason: str, declaring: bool) -> None:
+def preflight(dest: Destination, names: list[str], reason: str,
+              declaring: bool) -> "Route | None":
     """Check, without any value, that the destination answers and declares every name."""
     client = "sudo-secretspec" if dest.kind == "managed" else "secretspec"
     if not shutil.which(client):
@@ -661,7 +745,7 @@ def preflight(dest: Destination, names: list[str], reason: str, declaring: bool)
                 f"the broker did not report its declared names (exit {proc.returncode}): "
                 f"{proc.stderr.strip()[:500]}", "destination_check_failed") from None
     else:
-        refuse_broker_storage(dest)
+        fingerprint = inspect_configuration(dest)
         proc = _query([client, "check", "--json", *_engine_args(dest, reason)], _engine_env())
         # Exit 1 with a report only means a required secret is missing.
         try:
@@ -688,10 +772,11 @@ def preflight(dest: Destination, names: list[str], reason: str, declaring: bool)
     if missing and not declaring:
         raise PreflightError(f"not declared in the destination: {', '.join(missing)}",
                              "not_declared", missing)
+    return None if dest.kind == "managed" else _route(dest, str(uri), fingerprint)
 
 
-def store(name: str, value: str, reason: str, dest: Destination = Destination()) -> None:
-    """Store one value on stdin, never argv."""
+def store(name: str, value: str, reason: str, dest: Destination = Destination()) -> bool:
+    """Store one value on stdin, never argv. True when a successful write came with a warning."""
     managed = dest.kind == "managed"
     argv = (["sudo-secretspec", "set", name, "--reason", reason] if managed
             else ["secretspec", "set", name, *_engine_args(dest, reason)])
@@ -712,8 +797,10 @@ def store(name: str, value: str, reason: str, dest: Destination = Destination())
             if line.startswith("  target: "):
                 print(safe_detail(line, [value]))
     if proc.returncode == 0:
-        return
-    unknown = proc.returncode < 0 or (managed and proc.returncode == OUTCOME_NOT_RECORDED)
+        return not managed and any(re.search(r"(?i)\bwarning\b|\u26a0", line)
+                                   for line in err.splitlines()
+                                   if not line.startswith("  target: "))
+    unknown = proc.returncode < 0 or (managed and proc.returncode in BROKER_UNKNOWN)
     head = (f"UNKNOWN whether {name} was stored" if unknown else f"FAILED to store {name}")
     if not managed:
         raise StoreError(f"{head} (exit {proc.returncode}); the error text is withheld because it "
@@ -899,6 +986,13 @@ def main() -> int:
             state[0].reason = "cancelled"
         print("\nInterrupted.", file=sys.stderr)
     finally:
+        # A person may already have copied the value when a run ends before reading it.
+        if (a.clipboard and rc != 0 and not (_clear_done or _clear_failed)
+                and not (state and state[0].reason == "validation_failed")):
+            if state:
+                state[0].clipboard = "not_cleared"
+            print("The clipboard was NOT cleared and may still hold the copied value. If one was "
+                  "copied, overwrite it now (`printf cleared | pbcopy`).", file=sys.stderr)
         if state:
             progress = state[0]
             old = signal.pthread_sigmask(signal.SIG_BLOCK, _CANCEL_SIGNALS)
@@ -981,11 +1075,12 @@ def _run(a: argparse.Namespace, state: list[Progress]) -> int:
     if a.notify_to:
         progress.notification = "skipped"
 
+    route: "Route | None" = None
     if dest.explicit:
         print(f"Destination: {dest.describe()}")
         print(f"Names: {', '.join(names)}")
         try:
-            preflight(dest, names, a.reason, a.declare)
+            route = preflight(dest, names, a.reason, a.declare)
         except KeyboardInterrupt:
             progress.outcome, progress.reason = "preflight_failed", "cancelled"
             print("\nAborted — nothing was read or stored.", file=sys.stderr)
@@ -996,6 +1091,8 @@ def _run(a: argparse.Namespace, state: list[Progress]) -> int:
                 progress.status[name] = "not_declared"
             print(f"PREFLIGHT FAILED: {e}\nNothing was read or stored.", file=sys.stderr)
             return 1
+        for line in route.lines() if route else []:
+            print(line)
         print("Preflight passed.")
         if a.preflight:
             progress.outcome = "preflight_ok"
@@ -1046,7 +1143,9 @@ def _run(a: argparse.Namespace, state: list[Progress]) -> int:
             collected.append((name, value))
             print(f"  ✓ {name} accepted\n")
 
-        print("Ready to store:")
+        print(f"Ready to store in {dest.describe()}:")
+        for line in route.lines() if route else []:
+            print(f"  {line}")
         for name, _ in collected:
             print(f"  {name}")
         if not a.yes and not ask("\nStore these? [y/N] "):
@@ -1069,13 +1168,39 @@ def _run(a: argparse.Namespace, state: list[Progress]) -> int:
             if declared:
                 print("  declared: " + ", ".join(declared))
 
+        if route is not None:  # the configuration may have changed while values were entered
+            try:
+                again = preflight(dest, names, a.reason, a.declare)
+            except PreflightError as e:
+                progress.reason = e.code
+                print(f"PREFLIGHT FAILED before storing: {e}\nNothing was stored.",
+                      file=sys.stderr)
+                return 1
+            if again != route:
+                progress.reason = "destination_changed"
+                print("The destination or its configuration changed after it was shown. Nothing "
+                      "was stored; run again and confirm the new destination.", file=sys.stderr)
+                return 1
+
         storing = True
         for name, value in collected:
             inflight = name
             progress.status[name] = "unknown"  # on disk before the write: a hard kill stays honest
-            progress.save()
+            if not progress.save():
+                progress.status[name] = "not_stored"
+                progress.reason = "receipt_failed"
+                print(f"NOT storing {name}: the receipt could not be updated before the write",
+                      file=sys.stderr)
+                report_partial(stored, [n for n, _ in collected if n not in stored])
+                if a.notify_to and stored:
+                    notifying = True
+                    send_notice(notifier, a.notify_to, progress, a.reason)
+                return 1
             try:
-                store(name, value, a.reason, dest)
+                if store(name, value, a.reason, dest):
+                    progress.warned.append(name)
+                    print(f"  WARNING: the engine reported a warning after writing {name}; its "
+                          "text is withheld. Verify the destination.", file=sys.stderr)
             except StoreError as e:
                 print(str(e), file=sys.stderr)
                 progress.status[name] = "unknown" if e.unknown else "not_stored"

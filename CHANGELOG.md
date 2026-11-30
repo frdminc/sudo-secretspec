@@ -30,7 +30,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   private names-and-status record, so the requesting agent can resume a partial
   batch. Project and SOPS destinations that reach the managed broker's storage,
   declarations or settings, including through symlinks, are refused before the
-  engine runs. A store with no recorded outcome is reported as unknown, store error
+  engine runs. Provider caches are refused; the resolved store and SOPS
+  recipients are shown and rechecked before writing; a receipt that cannot be
+  updated stops the write. A broker killed by a signal now exits 125, and the
+  helper reports 125 as an unknown outcome. A store with no recorded outcome is reported as unknown, store error
   text that repeats a value is withheld, and `--notify-to` now also reports
   incomplete stores. Invocations without `--destination` still store to the
   broker. A new onboarding guide with a disposable demo is in

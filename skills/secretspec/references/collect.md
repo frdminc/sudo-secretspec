@@ -36,6 +36,16 @@ reaches the broker's storage, declarations or settings, symlinks included. This
 is a static guard, not proof (it cannot see hard links or paths a provider
 builds itself): never point these destinations at broker files.
 
+A destination whose manifest, extended manifests or user configuration declare
+any provider `cache` is refused (`cached_provider`): the engine would also copy
+values into the cache store, even under `--provider`.
+
+Preflight prints the store the engine resolved and, for a share, the `.sops.yaml`
+it would use and the public age recipients named there and in an existing file.
+Confirm them with the person. The helper repeats the check just before writing
+and stores nothing if the store or its configuration changed
+(`destination_changed`).
+
 The preflight reads the destination but cannot prove a write will succeed, and
 for a share whose profile file does not exist yet it cannot test the identity.
 Verify presence afterwards with the same profile and alias.
@@ -64,8 +74,9 @@ each name in order at a hidden prompt and stores only after a final confirmation
 
 ### Fresh-copy handshake (macOS), run by you
 
-One name at a time: name the credential; the person copies it from the issuer and
-says it is copied; run the command for that name only; report its status; then
+Run a successful `--preflight` first, so the person is not asked to copy a value
+for a run that will be refused. Then one name at a time: name the credential; the
+person copies it from the issuer and says it is copied; run the command for that name only; report its status; then
 ask for the next.
 
 ```sh
@@ -92,7 +103,8 @@ a length.
 | --- | --- |
 | `outcome` | `preflight_ok`, `preflight_failed`, `stored`, `partial`, `unknown`, `nothing_stored`, `dry_run_ok`, `in_progress` |
 | `secrets[].status` | `pending`, `stored`, `not_stored`, `unknown`, `not_declared` |
-| `reason` | `null`, or `cancelled`, `validation_failed`, `input_failed`, `declare_failed`, `store_failed`, `client_missing`, `destination_check_failed`, `wrong_destination`, `not_declared`, `broker_storage` |
+| `reason` | `null`, or `cancelled`, `validation_failed`, `input_failed`, `declare_failed`, `store_failed`, `client_missing`, `destination_check_failed`, `wrong_destination`, `not_declared`, `broker_storage`, `cached_provider`, `destination_changed`, `receipt_failed` |
+| `store_warnings` | Present only when the engine warned after writing those names: verify them |
 | `clipboard` | `not_used`, `unchanged`, `cleared`, `not_cleared`, `may_hold_value` |
 | `notification` | `not_requested`, `sent`, `failed`, `skipped`, `unknown` |
 | `phase`, `exit_code`, `schema` | `preflight` or `collect`; the exit status (`null` while running); `secrets-collect-receipt/1` |
@@ -106,7 +118,10 @@ a length.
 - `in_progress` and no helper still running: it was killed. Treat names as
   listed (`pending` was not attempted), and overwrite the clipboard yourself if
   it says `may_hold_value`.
-- `clipboard` `not_cleared`: overwrite it now.
+- `clipboard` `not_cleared`: overwrite it now. This includes a run that ended
+  before reading: the value the person copied may still be there.
+- A name is stored only after the receipt already says `unknown`; if that update
+  fails, nothing more is written.
 
 ## Managed broker without a receipt
 
@@ -174,9 +189,23 @@ Take it from the issuer's documentation, not from a value.
 | 130 | Interrupted; read what was stored. |
 
 Overwrite the clipboard yourself (`printf cleared | pbcopy`) only after exit 3,
-a `NOT cleared` warning, or a run that was killed before reporting. Doing it
+a `NOT cleared` warning (also printed when a `--clipboard` run is refused,
+interrupted or fails preflight), or a run that was killed before reporting. Doing it
 after a normal run erases the marker.
 
+A broker client older than 0.21.1-sudo.11 exits 1 when its broker is killed, so
+verify presence after any failed managed store.
+
 Then verify presence: for the broker as described in
-[broker.md](broker.md#verifying-presence-without-values), and for a project or
-share as in the skill's project mode, with the same profile and alias.
+[broker.md](broker.md#verifying-presence-without-values). For a project or share:
+
+```sh
+secretspec check --json --file /abs/secretspec.toml --profile dev \
+  --provider team --scope "" --reason "verify enrollment" </dev/null 2>/dev/null
+```
+
+`resolved` alone does not prove a value was stored: it can come from a default,
+a composed value, a generator or a cache. Count a name only when its
+`source_provider` is the selected store and neither `default_applied` nor
+`generated` is true; otherwise report it as inconclusive. An older value in the
+same store also counts as present.

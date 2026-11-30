@@ -161,8 +161,8 @@ python3 -I "$S" --destination sops \
 without `--preflight`, with a new receipt name. Input is hidden, and nothing is
 stored until you confirm.
 
-**Or: one fresh copy at a time** (macOS). The assistant names one credential; you
-copy it from the issuer and say so; it runs:
+**Or: one fresh copy at a time** (macOS). After a successful preflight, the
+assistant names one credential; you copy it from the issuer and say so; it runs:
 
 ```sh
 python3 -I "$S" --destination sops \
@@ -191,11 +191,15 @@ lists every field.
 
 ```sh
 secretspec check --json --file /path/to/share/secretspec.toml \
-  --profile PROFILE --provider ALIAS --reason "verify enrollment" </dev/null 2>/dev/null
+  --profile PROFILE --provider ALIAS --scope "" \
+  --reason "verify enrollment" </dev/null 2>/dev/null
 ```
 
-Each enrolled name must be `resolved`. `missing_optional` means it is absent,
-even though the command exits 0. For a share, commit only encrypted files and follow its maintainers' review
+Each enrolled name must be `resolved`, with `source_provider` naming the store
+you chose and neither `default_applied` nor `generated` true; a default, composed
+value or generator can resolve a name that was never stored, so treat anything
+else as inconclusive. `missing_optional` means it is absent, even though the
+command exits 0. For a share, commit only encrypted files and follow its maintainers' review
 process.
 
 ## When something fails
@@ -204,6 +208,9 @@ process.
 | --- | --- |
 | `PREFLIGHT FAILED ... destination check failed` | Wrong path, profile or alias, or your identity cannot decrypt. Run the `check --json` command without `2>/dev/null` in your own terminal. |
 | `not declared in the destination` | Ask the share or project maintainer to declare the name. |
+| `declares a provider cache` | A cache would copy values to a second store. Use a configuration without one. |
+| `destination or its configuration changed` | Nothing was stored. Run again and confirm the new destination. |
+| `clipboard was NOT cleared` | Overwrite it now, including any clipboard history. |
 | `is not a sops:// store` | Wrong alias. Do not switch destination to get past it. |
 | `reaches the managed broker's storage` | The manifest, user configuration or alias points at broker files. Fix the path; broker secrets go only through `--destination managed`. |
 | `--clipboard needs pbpaste and pbcopy` | Use typed entry in your terminal. |
