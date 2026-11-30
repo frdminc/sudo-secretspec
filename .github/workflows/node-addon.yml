@@ -101,6 +101,22 @@ jobs:
           bash scripts/install-rustup.sh
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
 
+      # The addon links the secretspec crate, whose default features include
+      # sqlite (rusqlite is not `bundled`). This runner has no pkg-config, so
+      # libsqlite3-sys needs the MSVC library from vcpkg.
+      - name: Install static SQLite (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          # Link SQLite statically so the published addon does not need a
+          # sqlite3.dll next to it. The static-md triplet keeps the dynamic C
+          # runtime that Rust's MSVC target uses.
+          vcpkg install sqlite3:x64-windows-static-md
+          $prefix = Join-Path $env:VCPKG_INSTALLATION_ROOT "installed\x64-windows-static-md"
+          echo "SQLITE3_LIB_DIR=$prefix\lib" >> $env:GITHUB_ENV
+          echo "SQLITE3_INCLUDE_DIR=$prefix\include" >> $env:GITHUB_ENV
+          echo "SQLITE3_STATIC=1" >> $env:GITHUB_ENV
+
       - name: Install Rust (pinned by rust-toolchain.toml)
         run: rustup toolchain install
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
