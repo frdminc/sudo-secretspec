@@ -69,18 +69,10 @@ review it, and run the installer from the extracted tree. NixOS uses the
 [`packaging/README.md`](packaging/README.md) and
 [`sudo-secretspec/README.md`](sudo-secretspec/README.md).
 
-Installing the package does **not** create the privilege boundary. That needs an
-explicit, interactive install (Touch ID or `sudo` password):
-
-```bash
-sudo-secretspec install                    # first install; prompts and auto-detects
-sudo-secretspec install --adopt-existing   # adopt a vault found only by path scan
-```
-
-Upgrades are not `brew upgrade` alone: Homebrew replaces files but never the
-installed boundary, which keeps running the old version until `install` is run
-again from the newly staged copy. See
-[`sudo-secretspec/README.md`](sudo-secretspec/README.md#quick-start-short-forms).
+To enable privilege separation, an operator runs the bootstrap from the installed
+package or declares the broker in the NixOS configuration. Package upgrades
+stage the new broker for the operator to activate.
+[Broker setup for your platform](sudo-secretspec/README.md#quick-start-short-forms)
 
 ## Use
 

@@ -23,14 +23,23 @@ Package installation never configures this privileged service automatically.
 
 ## Quick start (short forms)
 
-Starting with 0.21.1-sudo.11 on Apple Silicon, use the [single-version Homebrew installer](../packaging/README.md#keep-one-installed-fork-version) to install or upgrade the fork. Once its binaries are available:
+An operator sets up the broker once and uses the same package-specific
+entry point to activate a staged upgrade.
+
+| Package | Broker setup |
+| --- | --- |
+| [Homebrew](../packaging/README.md#keep-one-installed-fork-version) | Run `"$(brew --prefix)/opt/sudo-secretspec/libexec/sudo-secretspec" install` from your operator account. |
+| [Debian or Ubuntu package](../packaging/README.md#debian-packages-0211-sudo10) | Run `sudo /usr/lib/sudo-secretspec/installer/libexec/sudo-secretspec install --declarations /path/to/secretspec.toml` with your reviewed declarations. |
+| Linux release tarball | From the extracted directory, run `sudo ./libexec/sudo-secretspec install --declarations /path/to/secretspec.toml`. |
+| [NixOS](../nix/module.nix) | Configure `services.sudo-secretspec` and activate the system configuration. |
+
+If backups are configured, run `sudo-secretspec backup status` before and after
+changing the broker. Pause on a nonzero exit and inspect `capture_error` and
+`mirror_error`. [Backup status and recovery](BACKUPS.md)
+
+Once the operator has granted access, use the installed client:
 
 ```bash
-# Preferred short install forms
-sudo-secretspec install
-sudo-secretspec install --adopt-existing
-
-# Day-to-day use
 sudo-secretspec check --reason "smoke"
 sudo-secretspec run --reason "start gateway" -- your-command
 ```
@@ -51,20 +60,10 @@ installed config names without `--adopt-existing`, announcing it on
 stderr, so the plain form above is also the upgrade form. `--adopt-existing`
 is still required for a vault found only by scanning well-known paths, which
 includes the retired wrapper's store that migration leaves in place. Use flags
-only to override defaults:
-
-> **Which binary runs `install` matters.** `install` copies from the tree its
-> own executable lives in, so it must be run from the copy your package manager
-> ships — `"$(brew --prefix)"/opt/sudo-secretspec/libexec/sudo-secretspec`,
-> which is kept off `PATH` so it cannot shadow the installed client. The short
-> forms above are what you type for a *first* install, when nothing is installed
-> yet and that keg copy is the only one present. Once a boundary is installed,
-> `sudo-secretspec install` would reach the installed client, whose tree is the
-> destination; since `0.19.1-sudo.13` that is refused with the correct command
-> in the error, and on earlier versions it silently upgraded nothing.
+only to override defaults. For example, with Homebrew:
 
 ```bash
-sudo-secretspec install \
+"$(brew --prefix)/opt/sudo-secretspec/libexec/sudo-secretspec" install \
   --declarations /path/to/secretspec.toml.example \
   --vault /var/db/stayturgid-secrets \
   --service-user _secretspec \
@@ -176,9 +175,9 @@ built:
 | System | How the boundary is managed |
 |---|---|
 | NixOS | Declaratively by `services.sudo-secretspec` (`nixosModules.default`). `install`, `uninstall`, `rollback` and `doctor` refuse and point there; a rebuild is the only way the boundary changes. |
-| Debian and other Linux | `sudo-secretspec install`, as on macOS, with the paths below. |
+| Debian and other Linux | Run the bootstrap shipped in the package or extracted release media, as shown in [Quick start](#quick-start-short-forms). |
 
-On Debian, install from the extracted Linux x86_64 release artifact (see
+If using the Linux x86_64 release tarball on Debian, install from the extracted artifact (see
 [`../packaging/README.md`](../packaging/README.md)); the media is the directory
 tree you extracted, not an installed copy:
 

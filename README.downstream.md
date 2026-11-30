@@ -20,8 +20,9 @@ This fork adds **`sudo-secretspec`**: a single Rust binary that mediates all
 credential CRUD/use through a privilege-separated broker, fail-closed value-free audit,
 and metadata-only doctor checks.
 
+After an operator completes [broker setup](sudo-secretspec/README.md#quick-start-short-forms), run an application through the installed client.
+
 ```bash
-sudo-secretspec install                 # prompts / auto-detects when possible
 sudo-secretspec run --reason "start app" -- your-command
 ```
 

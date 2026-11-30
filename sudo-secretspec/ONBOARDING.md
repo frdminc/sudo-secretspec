@@ -45,12 +45,10 @@ yourself.
 | `sudo-secretspec`, installed by an operator | The managed broker only |
 | `pbpaste` and `pbcopy` (macOS), or a Linux desktop session with [wl-clipboard](https://github.com/bugaevc/wl-clipboard) (Wayland) or `xclip` (X11) | Entering values by fresh copy only, not by typing |
 
-0.21.1-sudo.11 is not yet released; this page describes it in advance. The
-version requirement applies to the skill and its helper; the helper was tested
-with the 0.21.1-sudo.9 `secretspec` engine. Installing a package does not set up a managed boundary, enroll anything or
-grant access to a share. Check versions with `secretspec --version` (and, for
-the broker only, `sudo-secretspec --version`). A source checkout newer than the installed release
-may describe options your installation lacks.
+Check the client with `secretspec --version`. For a managed broker, also check
+`sudo-secretspec --version`. Broker setup and share enrollment each require a
+separate operator action. Before entering credentials, verify that the installed
+helper lists `--destination`, `--preflight` and `--receipt`.
 
 ## 2. Install the skill
 
