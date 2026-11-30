@@ -97,6 +97,7 @@ jobs:
           bash packaging/build-deb.sh target/release/secretspec target/release/sudo-secretspec "$version" "$RUNNER_TEMP/debs"
           cd "$RUNNER_TEMP/debs"
           sha256sum --check ./*.sha256
+          for d in ./*.deb; do echo "installed-size $d $(dpkg-deb --field "$d" Installed-Size) KiB"; done
           apt-get install -y --no-install-recommends ./*.deb
           test "$(secretspec --version)" = "secretspec $version"
           for helper in git-credential-secretspec docker-credential-secretspec; do
@@ -145,6 +146,7 @@ jobs:
           set -euo pipefail
           cd debs
           sha256sum --check ./*.sha256
+          for d in ./*.deb; do echo "installed-size $d $(dpkg-deb --field "$d" Installed-Size) KiB"; done
           for _ in {1..60}; do
             if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then break; fi
             sleep 10
