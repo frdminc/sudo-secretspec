@@ -245,6 +245,11 @@ BOTTLE_FALLBACK_HINT = (
     "checkout and run packaging/homebrew/install-or-upgrade.sh --build-from-source "
     "<release-version>. This compiles the whole crate graph locally."
 )
+CHECKED_INSTALLER_HINT = (
+    "Follow the installer's diagnostic above, then retry from the matching release "
+    "checkout: packaging/homebrew/install-or-upgrade.sh {version}. The release is "
+    "already published."
+)
 HEAD_KEG_HINT = (
     "The installed HEAD keg ({keg}) needs an explicit choice before a stable "
     "fork release can take its place. Keep the working HEAD installation until "
@@ -1947,9 +1952,7 @@ def brew_install_and_test(
         _require(
             result.returncode == 0,
             f"The installer for {FORMULA_NAME} exited with status {result.returncode}. "
-            "Follow its diagnostic above, then retry the installer from the matching "
-            f"release checkout: packaging/homebrew/install-or-upgrade.sh {version}. "
-            "The release is already published.",
+            + CHECKED_INSTALLER_HINT.format(version=version),
             self_sufficient=True,
         )
     prefix = (
