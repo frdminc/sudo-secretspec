@@ -23,15 +23,24 @@ if ! git remote get-url "$remote" >/dev/null 2>&1; then
   exit 2
 fi
 
-base_ref=
-if git show-ref --verify --quiet refs/heads/ci/base; then
-  base_ref=refs/heads/ci/base
-elif git show-ref --verify --quiet refs/remotes/"$remote"/ci/base; then
-  base_ref=refs/remotes/"$remote"/ci/base
+local_base=refs/heads/ci/base
+remote_base=refs/remotes/"$remote"/ci/base
+if git show-ref --verify --quiet "$local_base"; then
+  base_ref=$local_base
+  # A fetch advances the tracking ref even when ci/base is checked out
+  # elsewhere. Use its newer workflow without touching that worktree.
+  if git show-ref --verify --quiet "$remote_base" &&
+     git merge-base --is-ancestor "$local_base" "$remote_base"; then
+    base_ref=$remote_base
+  fi
+elif git show-ref --verify --quiet "$remote_base"; then
+  base_ref=$remote_base
 else
   echo "github-ci-run: ci/base not found locally or on $remote" >&2
   exit 2
 fi
+# Pin the chosen tree so a concurrent fetch cannot mix workflow revisions.
+base_ref=$(git rev-parse --verify "$base_ref^{commit}")
 
 target_sha=$(git rev-parse --verify "$ref^{commit}")
 short=$(git rev-parse --short=8 "$target_sha")
