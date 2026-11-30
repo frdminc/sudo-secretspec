@@ -11,6 +11,11 @@ for file in \
     secretspec/references/broker.md \
     secretspec/references/collect.md \
     secretspec/scripts/secrets-collect.py \
+    secretspec/scripts/_vendor/tomli/LICENSE \
+    secretspec/scripts/_vendor/tomli/__init__.py \
+    secretspec/scripts/_vendor/tomli/_parser.py \
+    secretspec/scripts/_vendor/tomli/_re.py \
+    secretspec/scripts/_vendor/tomli/_types.py \
     sudo-secretspec/SKILL.md \
     sudo-secretspec/scripts/secrets-collect.py
 do

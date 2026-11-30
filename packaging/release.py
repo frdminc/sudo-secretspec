@@ -186,6 +186,12 @@ LINUX_MEDIA_FILES |= {
         )
     ),
 }
+# 0.21.1-sudo.10 shipped the set above; later releases add the helper's TOML parser.
+LINUX_MEDIA_FILES_THROUGH_SUDO_10 = frozenset(LINUX_MEDIA_FILES)
+LINUX_MEDIA_FILES |= {
+    f"share/sudo-secretspec/skills/secretspec/scripts/_vendor/tomli/{name}"
+    for name in ("LICENSE", "__init__.py", "_parser.py", "_re.py", "_types.py")
+}
 # Mode 0755 in the archive; every other member must be 0644.
 LINUX_MEDIA_EXECUTABLES = frozenset({"libexec/sudo-secretspec", LINUX_OBSERVER})
 # The sha256 of the source archive the CI build compiled, shipped in the artifact
@@ -1441,6 +1447,8 @@ def linux_media_files(release: Release) -> frozenset[str]:
     """The exact file set of this release's Linux installer media."""
     if UPSTREAM_VERSION == "0.21.1" and release.serial <= 9:
         return LINUX_MEDIA_FILES_THROUGH_SUDO_9
+    if UPSTREAM_VERSION == "0.21.1" and release.serial == 10:
+        return LINUX_MEDIA_FILES_THROUGH_SUDO_10
     return LINUX_MEDIA_FILES
 
 

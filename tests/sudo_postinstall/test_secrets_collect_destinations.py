@@ -109,6 +109,7 @@ class Fixture:
         self.log = tmp_path / "calls.jsonl"
         self.manifest = tmp_path / "secretspec.toml"
         self.manifest.write_text("# stubbed\n")
+        (tmp_path / ".sops.yaml").write_text(f"creation_rules:\n  - age: age1{'p' * 58}\n")
         self.private = tmp_path / "private"
         self.private.mkdir(mode=0o700)
         self.receipt = self.private / "receipt.json"
@@ -694,10 +695,11 @@ def test_a_cache_policy_anywhere_is_refused(module, broker, providers, where):
 
 
 def test_the_word_cache_in_comments_and_text_is_allowed(module):
-    assert not module._declares_cache(
+    assert not module._declares_cache(module._parse_toml(
+        "synthetic",
         '# cache = off\n[providers]\nteam = "sops://cache.yaml" # cache.\n'
         'A = { description = "Token for the build cache." }\nCACHE = { description = "x" }\n'
-        'B = { description = """a\ncache = 1""" }\n')
+        'B = { description = """a\ncache = 1""" }\n'))
 
 
 @pytest.mark.parametrize("code", ["125", "126"])
@@ -768,6 +770,221 @@ def test_a_cached_alias_the_real_engine_accepts_is_refused(fx):
     r = fx.run(fx.sops("--secret", "A=a", "--preflight", kind="project"),
                PATH=os.environ["PATH"])
     assert r.returncode == 1 and fx.read_receipt()["reason"] == "cached_provider"
+
+
+# --- configuration that cannot be read or understood completely --------------------------------
+
+ESCAPED_CACHE = '"c\\u0061che"'
+PLACES = ["manifest", "extended", "user", "broker settings"]
+
+
+def configured(broker, where):
+    """A manifest that is accepted as written, and the file the case is about."""
+    manifest = write_manifest(broker / "work/secretspec.toml", "sops://s.yaml")
+    target = manifest
+    if where == "extended":
+        manifest.write_text('[project]\nname = "p"\nextends = ["../parent"]\n')
+        target = write_manifest(broker / "parent/secretspec.toml", "sops://s.yaml")
+    elif where == "user":
+        target = broker / "xdg/secretspec/config.toml"
+        target.parent.mkdir(parents=True)
+        target.write_text("[defaults]\n")
+    elif where == "broker settings":
+        target = broker / "broker.toml"
+    return manifest, target
+
+
+def spoil(target, how):
+    if how == "oversize":
+        with target.open("a") as f:
+            f.write("#" * 100 + "\n[providers.late]\nuri = 'sops://l.yaml'\n")
+    elif how == "unreadable":
+        if os.geteuid() == 0:
+            pytest.skip("root reads every file")
+        target.chmod(0)
+    elif how == "not utf-8":
+        target.write_bytes(target.read_bytes() + b"# \xff\n")
+    elif how == "not toml":
+        target.write_text(target.read_text() + "= broken\n")
+    else:
+        target.unlink()
+        if how == "directory":
+            target.mkdir()
+        elif how == "pipe":
+            os.mkfifo(target)
+        elif how == "dangling link":
+            target.symlink_to(target.parent / "nowhere")
+
+
+@pytest.mark.parametrize("how", ["oversize", "unreadable", "not utf-8", "not toml", "directory",
+                                 "pipe", "dangling link"])
+@pytest.mark.parametrize("where", PLACES)
+def test_configuration_that_cannot_be_read_completely_is_refused(module, broker, monkeypatch,
+                                                                 where, how):
+    manifest, target = configured(broker, where)
+    if how == "oversize":
+        monkeypatch.setattr(module, "SETTINGS_LIMIT", target.stat().st_size + 50)
+    spoil(target, how)
+    assert refused_code(module, manifest, "sops") == "unreadable_configuration"
+
+
+@pytest.mark.parametrize("where", ["manifest", "extended"])
+def test_a_named_manifest_that_is_absent_is_refused(module, broker, where):
+    manifest, target = configured(broker, where)
+    target.unlink()
+    assert refused_code(module, manifest, "sops") == "unreadable_configuration"
+
+
+def test_the_full_length_limit_refuses_rather_than_truncates(module, broker):
+    manifest, _ = configured(broker, "manifest")
+    with manifest.open("a") as f:
+        f.write("#" * module.SETTINGS_LIMIT + "\n")
+    assert refused_code(module, manifest, "sops") == "unreadable_configuration"
+
+
+@pytest.mark.parametrize("providers", [
+    f'team = {{ uri = "sops://s.yaml", {ESCAPED_CACHE} = {{ provider = "c", max_age = "1h" }} }}',
+    # TOML 1.1, which the engine reads: a multi-line inline table with a trailing comma.
+    'team = {\n  uri = "sops://s.yaml",\n  cache = { provider = "c", max_age = "1h" },\n}',
+])
+def test_cache_keys_are_read_as_toml_not_as_text(module, broker, providers):
+    manifest = broker / "work/secretspec.toml"
+    manifest.write_text(f'[project]\nname = "p"\n[providers]\n{providers}\n')
+    assert refused_code(module, manifest, "sops") == "cached_provider"
+
+
+def test_an_escaped_extends_key_is_followed(module, broker):
+    manifest = broker / "work/secretspec.toml"
+    manifest.write_text('[project]\nname = "p"\n"ext\\u0065nds" = ["../p\\u0061rent"]\n')
+    write_manifest(broker / "parent/secretspec.toml", "sops://s.yaml")
+    with (broker / "parent/secretspec.toml").open("a") as f:
+        f.write('other = { uri = "sops://o.yaml", cache = { provider = "c" } }\n')
+    assert refused_code(module, manifest, "sops") == "cached_provider"
+
+
+def test_an_escaped_path_to_broker_storage_is_refused(module, broker):
+    manifest = write_manifest(broker / "work/secretspec.toml",
+                              "sops://../broker-st\\u0061te/x.yaml")
+    assert refused_code(module, manifest, "sops") == "broker_storage"
+
+
+@pytest.mark.parametrize("extends", ['"../parent"', "[1]"])
+def test_an_extends_of_the_wrong_shape_is_refused(module, broker, extends):
+    manifest = broker / "work/secretspec.toml"
+    manifest.write_text(f'[project]\nname = "p"\nextends = {extends}\n')
+    assert refused_code(module, manifest, "sops") == "ambiguous_configuration"
+
+
+def test_the_bundled_parser_leaves_the_skill_unchanged(fx):
+    r = fx.run(fx.sops("--secret", "A=a", "--preflight"))
+    assert r.returncode == 0, r.stderr
+    assert not list((SCRIPT.parent / "_vendor").rglob("__pycache__"))
+
+
+# --- who a share is encrypted to ---------------------------------------------------------------
+
+RULES = "age1" + "r" * 58
+FILE = "age1" + "f" * 58
+OTHER = "age1" + "v" * 58
+
+
+def share(broker, uri="sops://secrets/{profile}.enc.yaml", rules=True):
+    work = broker / "work"
+    if rules:
+        (work / ".sops.yaml").write_text(f"creation_rules:\n  - age: {RULES}\n")
+    return uri, work
+
+
+def routed(module, work, uri):
+    dest = module.Destination("sops", str(work / "secretspec.toml"), "dev", "team", True)
+    return module._route(dest, uri, "fp", "p")
+
+
+def route_code(module, work, uri):
+    with pytest.raises(module.PreflightError) as caught:
+        routed(module, work, uri)
+    return caught.value.code
+
+
+@pytest.mark.parametrize("how", ["oversize", "unreadable", "not utf-8", "directory", "pipe",
+                                 "dangling link"])
+@pytest.mark.parametrize("which", ["rules", "encrypted file"])
+def test_share_files_that_cannot_be_read_completely_are_refused(module, broker, monkeypatch,
+                                                                which, how):
+    uri, work = share(broker)
+    # A readable parent rules file must never stand in for the unreadable nearer one.
+    (broker / ".sops.yaml").write_text(f"creation_rules:\n  - age: {OTHER}\n")
+    (work / "secrets").mkdir()
+    (work / "secrets/dev.enc.yaml").write_text(f"sops:\n  age:\n    - recipient: {FILE}\n")
+    target = work / (".sops.yaml" if which == "rules" else "secrets/dev.enc.yaml")
+    if how == "oversize":
+        monkeypatch.setattr(module, "SETTINGS_LIMIT", 200)
+        target.write_text("# " + "x" * 300 + f"\n# {FILE}\n")
+    else:
+        spoil(target, how)
+    assert route_code(module, work, uri) == "unreadable_configuration"
+
+
+def test_recipients_are_found_for_a_project_placeholder(module, broker):
+    uri, work = share(broker, "sops://secrets/{project}/{profile}.enc.yaml")
+    (work / "secrets/p").mkdir(parents=True)
+    (work / "secrets/p/dev.enc.yaml").write_text(f"sops:\n  age:\n    - recipient: {FILE}\n")
+    route = routed(module, work, uri)
+    assert route.exists and route.existing == (FILE,) and route.recipients == (RULES,)
+    assert FILE in "\n".join(route.lines())
+
+
+def test_a_new_file_with_nothing_naming_its_readers_is_refused(module, broker, monkeypatch):
+    uri, work = share(broker, rules=False)
+    for _, variable in module._KEY_SETTINGS:
+        monkeypatch.delenv(variable, raising=False)
+    monkeypatch.delenv("SOPS_CONFIG", raising=False)
+    assert route_code(module, work, uri) == "ambiguous_configuration"
+
+
+@pytest.mark.parametrize("uri", [
+    "sops://secrets/{key}.yaml", "sops://secrets/%64ev.yaml", "sops://secrets/dev.yaml#x",
+    "sops://~/dev.yaml", "sops://dev.yaml?format=yaml&format=json", "sops://dev.yaml?broken",
+])
+def test_a_store_address_with_an_uncertain_meaning_is_refused(module, broker, uri):
+    _, work = share(broker)
+    assert route_code(module, work, uri) == "ambiguous_configuration"
+
+
+@pytest.mark.parametrize("source", ["address", "environment"])
+def test_key_settings_that_override_the_rules_are_shown(module, broker, monkeypatch, source):
+    uri, work = share(broker)
+    if source == "address":
+        uri += f"?age_recipients={OTHER}&kms_arn=synthetic-arn"
+    else:
+        monkeypatch.setenv("SOPS_AGE_RECIPIENTS", OTHER)
+        monkeypatch.setenv("SOPS_KMS_ARN", "synthetic-arn")
+    shown = "\n".join(routed(module, work, uri).lines())
+    assert f"SOPS_AGE_RECIPIENTS={OTHER}" in shown and "SOPS_KMS_ARN (set)" in shown
+    assert "synthetic-arn" not in shown
+
+
+def test_a_rules_file_named_by_the_address_is_the_one_shown(module, broker):
+    uri, work = share(broker)
+    (work / "other.yaml").write_text(f"creation_rules:\n  - age: {OTHER}\n")
+    assert routed(module, work, uri + "?sops_config=other.yaml").recipients == (OTHER,)
+    assert route_code(module, work, uri + "?sops_config=absent.yaml") \
+        == "unreadable_configuration"
+    assert route_code(module, work, uri + "?sops_config=../broker-state/r.yaml") \
+        == "broker_storage"
+
+
+def test_changed_rules_or_a_new_file_change_the_route(module, broker):
+    uri, work = share(broker)
+    first = routed(module, work, uri)
+    assert routed(module, work, uri) == first
+    with (work / ".sops.yaml").open("a") as f:
+        f.write("# changed\n")
+    second = routed(module, work, uri)
+    assert second != first
+    (work / "secrets").mkdir()
+    (work / "secrets/dev.enc.yaml").write_text("synthetic\n")
+    assert routed(module, work, uri) != second
 
 
 # --- redaction -------------------------------------------------------------------------------

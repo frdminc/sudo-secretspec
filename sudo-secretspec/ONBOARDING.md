@@ -208,6 +208,8 @@ process.
 | --- | --- |
 | `PREFLIGHT FAILED ... destination check failed` | Wrong path, profile or alias, or your identity cannot decrypt. Run the `check --json` command without `2>/dev/null` in your own terminal. |
 | `not declared in the destination` | Ask the share or project maintainer to declare the name. |
+| `cannot check ... completely` | A named file is missing, unreadable, too long or not valid TOML. Fix that file; nothing was stored. |
+| `no .sops.yaml or key setting` | Nothing says who a new share file would be readable by. Ask the share maintainer. |
 | `declares a provider cache` | A cache would copy values to a second store. Use a configuration without one. |
 | `destination or its configuration changed` | Nothing was stored. Run again and confirm the new destination. |
 | `clipboard was NOT cleared` | Overwrite it now, including any clipboard history. |
