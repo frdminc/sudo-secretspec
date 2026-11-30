@@ -7,6 +7,78 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- `sudo-secretspec backup status` exits nonzero when a compact archive fails its integrity check, even if its local and mirrored commits match.
+
+- Vault backups can group audit-only activity for up to five minutes while
+  capturing secret and configuration changes promptly (0.21.1-sudo.11+).
+  Under continuous writes, failed captures return to the ordinary 30-second retry deadline.
+  SQLite reads now preserve the change time of an already-private secrets database.
+
+- Vault backup captures use much less CPU when the audit history was already
+  verified (0.21.1-sudo.11+). Unchanged audit rows are compared exactly instead
+  of having their hashes derived again; a changed older row is still refused.
+  `compact-migrate` now refuses a source commit older than what it already
+  migrated or was asked to migrate (`MIGRATION_SOURCE_OLDER`), and migration and
+  verification hold the files of one recovery point at a time.
+
+- Backup setup can start new installations in the compact format
+  (0.21.1-sudo.11+): `install.py --compact-archive` on macOS, Debian and Ubuntu,
+  and `services.sudo-secretspec.backup.compact` on NixOS. Running the installer
+  again now keeps the existing format, keys, mirror and settings, makes no change
+  on the mirror, and refuses a different destination before changing anything.
+  On NixOS a host with full-format history must complete `compact-migrate` before
+  the compact options take effect.
+- Compact backups (0.21.1-sudo.11+) check the newest segment before appending or
+  mirroring, write periodic and recovery full points, check stored objects daily,
+  refuse to start over unmigrated or newer full-format history, and remove
+  plaintext staging left by interrupted runs. A default restore falls back to the
+  original history and says so. Archive paths the service cannot write, volatile
+  ones and ones below a directory others can replace are refused. Restore,
+  verification and migration decrypt and read archives a block at a time, which
+  sharply lowers their peak memory use.
+- Compact capture and `compact-migrate` no longer grow by about one database of
+  memory for every recovery point on macOS (0.21.1-sudo.11+). Peak memory now
+  depends on the size of the vault, not on how many points one process handles.
+- Vault backups have an optional compact archive (downstream 0.21.1-sudo.11+).
+  Each recovery point stores only the changed pages, compressed and encrypted to
+  the recovery recipient. New commands migrate the existing history into a new
+  directory, verify it against the originals, and list its points. `restore`
+  accepts original and compact commit ids, and the original format keeps
+  working. Nothing switches until the backup configuration names the new
+  archive, and the original history is never changed.
+
+- The deletion observer compresses closed incident logs in the background on macOS and Linux. Each XZ archive is checked against the original before reclaiming its space. Operators can also process a backlog with `observer.py compress-incidents`.
+
+- The secret collection helper (0.21.1-sudo.11+) can take a fresh copy on a
+  Linux desktop, using `wl-paste` and `wl-copy` on Wayland or `xclip` on X11
+  (`xsel` is not supported). It asks for the copied content once, reports the
+  clipboard cleared only when the clipboard offers the helper's own marker type,
+  without reading the content again, and prints the overwrite command for that
+  desktop. Headless hosts are refused before anything is read; type the value
+  instead. `pbpaste` and `pbcopy` are now used on macOS only. Preflight now
+  describes the age recipients in SOPS rules as candidates.
+
+- The secret collection helper (0.21.1-sudo.11+) accepts an explicit
+  destination: the managed broker, a project provider or a SOPS/age share, with
+  a value-free `--preflight` of the destination and names. `--receipt` writes a
+  private names-and-status record, so the requesting agent can resume a partial
+  batch. Project and SOPS destinations that reach the managed broker's storage,
+  declarations or settings, including through symlinks, are refused before the
+  engine runs. Provider caches are refused; the resolved store and SOPS
+  recipients are shown and rechecked before writing; a receipt that cannot be
+  updated stops the write. Configuration and share files must be read and parsed
+  completely, as TOML 1.1 for configuration; anything missing, unreadable,
+  over-long or of uncertain meaning stops the run before values are collected. A broker killed by a signal now exits 125, and the
+  helper reports 125 as an unknown outcome. A store with no recorded outcome is reported as unknown, store error
+  text that repeats a value is withheld, and `--notify-to` now also reports
+  incomplete stores. Invocations without `--destination` still store to the
+  broker. A new onboarding guide with a disposable demo is in
+  `sudo-secretspec/ONBOARDING.md`.
+
+- Homebrew upgrades can stage a replacement and verify both fork binaries before removing older kegs. The NixOS module checks that its active broker and optional CLI use one release.
+
+- Encrypted backup mirrors stream large snapshots without delta search. Timed-out or interrupted pushes terminate their Git and SSH helpers, and failed mirrors retry after five minutes while local captures continue. A recovering mirror advances one verified snapshot at a time. Newly provisioned mirrors disable automatic repacking on receipt.
+
 - Downstream 0.21.1-sudo.10 ships a `/secretspec` agent skill covering managed
   credentials, plain SecretSpec projects and team SOPS/age sharing, with
   value-free presence checks and no fallback to another provider.

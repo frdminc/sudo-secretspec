@@ -11,14 +11,18 @@ health failures. Raw events, stderr, argv and environments are never persisted.
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import datetime as dt
 import fcntl
 import hashlib
 import importlib.util
 import json
+import lzma
 import os
 from pathlib import Path
+import re
 import selectors
+import shutil
 import signal
 import stat
 import subprocess
@@ -191,6 +195,150 @@ def append_incident(state: Path, record: dict, limit: int = ROTATE_BYTES) -> Non
         stream.write(json.dumps(record, sort_keys=True) + '\n')
         stream.flush()
         os.fsync(stream.fileno())
+
+
+
+ROTATED_LOG = re.compile(r'incidents\.[0-9]+\.[0-9a-f]{32}\.jsonl')
+
+
+def open_incident(path: Path):
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid() or stat.S_IMODE(st.st_mode) != 0o600:
+        os.close(fd)
+        raise ObserverError('incident_file_permissions')
+    return os.fdopen(fd, 'rb')
+
+
+def verify_archive(source, archive):
+    source.seek(0)
+    archive.seek(0)
+    with lzma.open(archive, mode='rb') as recovered:
+        while True:
+            block = source.read(65536)
+            if recovered.read(len(block) or 1) != block:
+                raise ObserverError('incident_archive_mismatch')
+            if not block:
+                return
+
+
+def archive_rotation(raw: Path, marker: Path, scratch: Path, dir_fd: int) -> tuple[int, int]:
+    dest = raw.with_suffix('.jsonl.xz')
+    with open_incident(raw) as src:
+        start = os.fstat(src.fileno())
+        if not os.path.lexists(dest):
+            fd = os.open(scratch, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+            try:
+                with os.fdopen(fd, 'w+b') as tmp:
+                    with lzma.open(tmp, mode='wb', format=lzma.FORMAT_XZ, preset=1) as compressed:
+                        shutil.copyfileobj(src, compressed, length=65536)
+                    tmp.flush()
+                    os.fsync(tmp.fileno())
+                    verify_archive(src, tmp)
+                    os.link(scratch, dest)
+            finally:
+                scratch.unlink(missing_ok=True)
+        else:
+            with open_incident(dest) as archive:
+                verify_archive(src, archive)
+        os.fsync(dir_fd)
+        end = raw.lstat()
+        if (start.st_dev, start.st_ino, start.st_size, start.st_ctime_ns) != (
+                end.st_dev, end.st_ino, end.st_size, end.st_ctime_ns):
+            raise ObserverError('rotated_incident_changed')
+        marker.unlink(missing_ok=True)
+        raw.unlink()
+        os.fsync(dir_fd)
+        return start.st_size, dest.lstat().st_size
+
+
+def compress_incidents(state: Path, limit: int) -> dict:
+    """Process at most limit closed rotations, including failed attempts."""
+    if limit < 1 or not state.is_dir():
+        raise ObserverError('invalid_incident_archive_request')
+    secure_directory(state)
+    dir_fd = os.open(state, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    count = before = after = 0
+    first_error = None
+    try:
+        fcntl.flock(dir_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        # One compressor, one private scratch name. Reclaim a killed writer's partial output.
+        scratch = state / '.incident-xz.partial'
+        if os.path.lexists(scratch):
+            with open_incident(scratch):
+                scratch.unlink()
+        candidates = []
+        for raw in state.glob('incidents.*.jsonl'):
+            if ROTATED_LOG.fullmatch(raw.name):
+                marker = raw.with_suffix('.archive-error.json')
+                try:
+                    priority = marker.lstat().st_mtime_ns
+                except FileNotFoundError:
+                    priority = -1
+                candidates.append((priority, raw, marker))
+        # Untouched files first. Among failures, retry the least recently attempted.
+        for _, raw, marker in sorted(candidates)[:limit]:
+            try:
+                original, compressed = archive_rotation(raw, marker, scratch, dir_fd)
+            except (ObserverError, OSError, EOFError, lzma.LZMAError) as exc:
+                code = str(exc) if isinstance(exc, ObserverError) else type(exc).__name__
+                atomic_json(marker, {'error': code})
+                if first_error is None:
+                    first_error = exc
+                continue
+            count += 1
+            before += original
+            after += compressed
+        if first_error is not None:
+            raise first_error
+        failed = sum(1 for _ in state.glob('incidents.*.archive-error.json'))
+    finally:
+        os.close(dir_fd)
+    return {'rotations': count, 'original_bytes': before, 'compressed_bytes': after,
+            'failed_rotations': failed}
+
+
+class IncidentMaintenance:
+    """Compress one closed log at a time without stalling the event reader."""
+
+    def __init__(self, state, health):
+        self.state = state
+        self.health = health
+        self.executor = ThreadPoolExecutor(max_workers=1)
+        self.pending = None
+        self.next_check = 0.0
+
+    def collect(self, now):
+        try:
+            result = self.pending.result()
+        except BlockingIOError:
+            # An explicit maintenance command already owns the directory lock.
+            self.next_check = now + 60
+        except (ObserverError, OSError, EOFError, lzma.LZMAError) as exc:
+            code = str(exc) if isinstance(exc, ObserverError) else type(exc).__name__
+            if self.health.get('incident_archive_error') != code:
+                print('observer: incident archive: ' + code, file=sys.stderr, flush=True)
+            self.health['incident_archive_error'] = code
+            self.next_check = now + 300
+        else:
+            if result.get('failed_rotations'):
+                self.health.setdefault('incident_archive_error', 'unresolved_rotation')
+            else:
+                self.health.pop('incident_archive_error', None)
+            # Drain an existing backlog gradually; check an idle directory hourly.
+            self.next_check = now + (60 if result['rotations'] else 3600)
+        self.pending = None
+
+    def tick(self, now):
+        if self.pending is not None and self.pending.done():
+            self.collect(now)
+        if self.pending is None and now >= self.next_check:
+            self.pending = self.executor.submit(compress_incidents, self.state, 1)
+
+    def close(self):
+        self.executor.shutdown(wait=True)
+        if self.pending is not None:
+            self.collect(time.monotonic())
 
 
 def cpu_seconds(value: str) -> float:
@@ -532,6 +680,8 @@ def observe(state: Path, vault: str, benchmark_seconds: float | None,
     metrics_samples = 0
     fatal = False
 
+    maintenance = IncidentMaintenance(state, health)
+
     def consume(data: bytes) -> None:
         nonlocal buffer
         buffer += data
@@ -587,6 +737,7 @@ def observe(state: Path, vault: str, benchmark_seconds: float | None,
                 child_cpu = max(child_cpu, cpu)
                 max_rss = max(max_rss, rss)
                 metrics_samples += 1
+                maintenance.tick(now)
                 sample_loss()
                 health.update(max_rss_bytes=max_rss, status=(
                     'degraded' if source.event_loss else 'starting' if not source.ready
@@ -645,6 +796,7 @@ def observe(state: Path, vault: str, benchmark_seconds: float | None,
         selector.close()
         child.stdout.close()
         child.stderr.close()
+        maintenance.close()
     elapsed = time.monotonic() - started
     # Without its closing totals a clean stop could be hiding lost events.
     if linux and not fatal and getattr(source.parser, 'final', True) is False:
@@ -696,7 +848,7 @@ def observe(state: Path, vault: str, benchmark_seconds: float | None,
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     linux = sys.platform.startswith('linux')
-    parser.add_argument('mode', choices=['observe', 'benchmark', 'gate'],
+    parser.add_argument('mode', choices=['observe', 'benchmark', 'gate', 'compress-incidents'],
                         help='gate (Linux): report whether the saved benchmark authorizes observation')
     parser.add_argument('--state', type=Path, default=LINUX_STATE if linux else DEFAULT_STATE)
     parser.add_argument('--vault', default=LINUX_VAULT if linux else DEFAULT_VAULT)
@@ -704,6 +856,8 @@ def main() -> int:
                         help='benchmark duration; production acceptance requires at least 600 seconds')
     parser.add_argument('--tool', action='append', default=[], metavar='NAME=PATH',
                         help='Linux: absolute path of a backend program (default: beside this file)')
+    parser.add_argument('--max-files', type=int, default=1,
+                        help='maximum number of closed rotations to compress per maintenance run')
     args = parser.parse_args()
     if args.seconds <= 0:
         parser.error('--seconds must be positive')
@@ -715,6 +869,9 @@ def main() -> int:
         tools[name] = path
     os.umask(0o077)
     try:
+        if args.mode == 'compress-incidents':
+            print(json.dumps(compress_incidents(args.state, args.max_files), sort_keys=True))
+            return 0
         if args.mode == 'gate':
             if not linux:
                 parser.error('gate is Linux only')
@@ -724,7 +881,7 @@ def main() -> int:
             return EXIT_UNQUALIFIED if problem else 0
         return run_observer(args.state, args.vault,
                             args.seconds if args.mode == 'benchmark' else None, tools)
-    except (ObserverError, OSError) as exc:
+    except (ObserverError, OSError, EOFError, lzma.LZMAError) as exc:
         print('observer: ' + (str(exc) if isinstance(exc, ObserverError) else type(exc).__name__), file=sys.stderr)
         return 1
 

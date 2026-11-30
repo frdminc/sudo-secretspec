@@ -70,6 +70,13 @@
       specialisation.backup-disabled.configuration = {
         services.sudo-secretspec.backup.enable = lib.mkForce false;
       };
+      # The compact format (0.21.1-sudo.11+) on a host with full-format history.
+      specialisation.backup-compact.configuration = {
+        services.sudo-secretspec.backup.compact = {
+          archive = "/var/lib/sudo-secretspec-backup/compact";
+          remote = "mirror@localhost:/home/mirror/vault-compact.git";
+        };
+      };
       specialisation.backup-observer.configuration = {
         services.sudo-secretspec.backup.observer.enable = true;
       };
@@ -372,6 +379,54 @@
           machine.succeed(f"systemctl is-active {observer_unit}")
       switch_to(base_system)
       machine.fail(f"systemctl cat {observer_unit}")
+
+      # ---- compact format: no implicit switch, then migrate and restore ------
+      compact_system = f"{base_system}/specialisation/backup-compact"
+      compact_archive = f"{state}/compact"
+      compact_mirror = "git --git-dir=/home/mirror/vault-compact.git"
+      compact_helper = f"${cfg.package.passthru.backupPython} -I {helper} --config {config}"
+      fourth = wait_healthy()
+      legacy_head = mirror_head()
+      # Without a completed migration no configuration is written.
+      machine.fail(f"{compact_system}/bin/switch-to-configuration test")
+      machine.fail(f"test -e {config}")
+      machine.fail(f"test -e {compact_archive}")
+      machine.execute("systemctl reset-failed 'sudo-secretspec-backup*'")
+      switch_to(base_system)
+      wait_healthy()
+      machine.succeed("systemctl stop sudo-secretspec-backup.service")
+      machine.succeed(f"{compact_helper} compact-migrate {compact_archive}")
+      machine.succeed(
+          f"{compact_helper} compact-verify --archive {compact_archive} --source-repo {state}/history"
+      )
+      machine.succeed(
+          "su mirror -c 'git init --quiet --bare --initial-branch=main /home/mirror/vault-compact.git' && "
+          f"su mirror -c '{compact_mirror} config receive.denyDeletes true' && "
+          f"su mirror -c '{compact_mirror} config receive.denyNonFastForwards true'"
+      )
+      switch_to(compact_system)
+      machine.wait_until_succeeds(
+          f"jq -e '.archive_format == \"compact\" and {healthy}' {health}", timeout=180
+      )
+      migrated = current_commit()
+      set_probe("probe-value-compact")
+      machine.wait_until_succeeds(
+          f"jq -e --arg old {migrated} '{healthy} and .commit != $old' {health}", timeout=180
+      )
+      latest = current_commit()
+      assert machine.succeed(
+          f"su mirror -c '{compact_mirror} rev-parse refs/heads/main'"
+      ).strip() == latest
+      assert mirror_head() == legacy_head
+      for commit, value, destination in [
+          (first, "probe-value-one", "/root/restored-compact-first"),
+          (latest, "probe-value-compact", "/root/restored-compact-latest"),
+      ]:
+          machine.succeed(f"sudo-secretspec backup restore {commit} {destination}")
+          machine.succeed(f"grep -aq {value} {destination}/secrets.db")
+      switch_to(base_system)
+      set_probe("probe-value-four")
+      wait_healthy()
 
       # ---- disabling removes the service, never keys or history --------------
       switch_to("/run/current-system/specialisation/backup-disabled")

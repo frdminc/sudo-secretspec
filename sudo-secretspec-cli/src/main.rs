@@ -1034,6 +1034,9 @@ fn broker_hint(code: i32, broker_stderr: &str) -> Option<&'static str> {
     None
 }
 
+/// A broker killed by a signal has no status: whether it changed anything is unknown.
+const UNKNOWN_OUTCOME: i32 = 125;
+
 /// Report a broker exit, adding a hint where [`broker_hint`] has one.
 fn exit_from_broker(code: i32, broker_stderr: &str) -> ! {
     if let Some(hint) = broker_hint(code, broker_stderr) {
@@ -1099,7 +1102,7 @@ fn lifecycle_add(
         std::process::exit(2);
     });
     if !status.success() {
-        exit_from_broker(status.code().unwrap_or(1), &broker_stderr);
+        exit_from_broker(status.code().unwrap_or(UNKNOWN_OUTCOME), &broker_stderr);
     }
 }
 
@@ -1110,7 +1113,7 @@ fn audit_verify(selector: Option<&str>) {
         std::process::exit(2);
     });
     if !status.success() {
-        exit_from_broker(status.code().unwrap_or(1), &broker_stderr);
+        exit_from_broker(status.code().unwrap_or(UNKNOWN_OUTCOME), &broker_stderr);
     }
 }
 
@@ -1135,7 +1138,7 @@ fn lifecycle(selector: Option<&str>, op: &str, name: &str, reason: &str) {
         std::process::exit(2);
     });
     if !status.success() {
-        exit_from_broker(status.code().unwrap_or(1), &broker_stderr);
+        exit_from_broker(status.code().unwrap_or(UNKNOWN_OUTCOME), &broker_stderr);
     }
 }
 
@@ -1188,7 +1191,7 @@ fn lifecycle_restore(
         std::process::exit(2);
     });
     if !status.success() {
-        exit_from_broker(status.code().unwrap_or(1), &broker_stderr);
+        exit_from_broker(status.code().unwrap_or(UNKNOWN_OUTCOME), &broker_stderr);
     }
 }
 
@@ -1206,7 +1209,7 @@ fn lifecycle_destroy(selector: Option<&str>, name: &str, reason: &str) {
         std::process::exit(2);
     });
     if !status.success() {
-        exit_from_broker(status.code().unwrap_or(1), &broker_stderr);
+        exit_from_broker(status.code().unwrap_or(UNKNOWN_OUTCOME), &broker_stderr);
     }
 }
 

@@ -376,5 +376,5 @@ macOS bottle (2026-10-18): `sudo-release.yml`'s `bottle` job (read-only token) b
 macOS runner on every release tag and uploads an artifact; `publish-bottle` (write token, no cargo) attaches it to the
 tag's release, only on a tag push (`gh workflow run sudo-release.yml --ref BRANCH` proves the build without publishing).
 `packaging/release.py` waits for that push run, verifies the hashes, merges the `bottle do` block into the tap and pours
-it; it never compiles here unless asked: `--build-from-source` (through `bg`, from `$HOME`; bg inside bg cannot wait on
-its parent's slot, see `install_from_source`). See `packaging/README.md`.
+it with the tagged installer. An explicit `--build-from-source` requests a local build. On the maintainer's Mac,
+`install_from_source` invokes the installer from the home directory through `bgrun` with one build job. See `packaging/README.md`.

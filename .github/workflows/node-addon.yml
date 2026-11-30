@@ -13,6 +13,11 @@ name: "Node addon"
 # RHEL 9-family distros (issue #136). A post-build step fails the job if the
 # addon's glibc floor or NEEDED libraries regress.
 #
+# The Linux and Windows addons have SQLite built in: the sqlite provider is a
+# default feature, and a published addon must load where no libsqlite3 is
+# installed (the node:alpine and slim images ship none). macOS uses the
+# system's SQLite.
+#
 # The musl builds live in a separate `musl` job, because an Alpine job container
 # cannot run JavaScript actions on an ARM runner. npm keeps the two libc variants
 # apart through the `libc` field in each platform package (issue #383).
@@ -49,6 +54,7 @@ on:
     paths:
       - "secretspec-node/**"
       - ".github/workflows/node-addon.yml"
+      - "scripts/build-static-sqlite.sh"
       - "scripts/install-rustup.sh"
       - "scripts/sync-sdk-versions.sh"
 
@@ -95,6 +101,22 @@ jobs:
           bash scripts/install-rustup.sh
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
 
+      # The addon links the secretspec crate, whose default features include
+      # sqlite (rusqlite is not `bundled`). This runner has no pkg-config, so
+      # libsqlite3-sys needs the MSVC library from vcpkg.
+      - name: Install static SQLite (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          # Link SQLite statically so the published addon does not need a
+          # sqlite3.dll next to it. The static-md triplet keeps the dynamic C
+          # runtime that Rust's MSVC target uses.
+          vcpkg install sqlite3:x64-windows-static-md
+          $prefix = Join-Path $env:VCPKG_INSTALLATION_ROOT "installed\x64-windows-static-md"
+          echo "SQLITE3_LIB_DIR=$prefix\lib" >> $env:GITHUB_ENV
+          echo "SQLITE3_INCLUDE_DIR=$prefix\include" >> $env:GITHUB_ENV
+          echo "SQLITE3_STATIC=1" >> $env:GITHUB_ENV
+
       - name: Install Rust (pinned by rust-toolchain.toml)
         run: rustup toolchain install
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
@@ -104,16 +126,42 @@ jobs:
         run: npm ci
         working-directory: secretspec-node
 
+      # Left alone, the build links the image's private SQLite under
+      # /opt/_internal, and the addon then fails to load for want of
+      # libsqlite3.so.
+      - name: Build static SQLite (manylinux)
+        if: matrix.container
+        shell: bash
+        run: |
+          dir="$PWD/target/static-sqlite"
+          bash scripts/build-static-sqlite.sh "$dir"
+          {
+            echo "SQLITE3_LIB_DIR=$dir"
+            echo "SQLITE3_INCLUDE_DIR=$dir"
+            echo "SQLITE3_STATIC=1"
+            echo "SQLITE3_NO_PKG_CONFIG=1"
+          } >> "$GITHUB_ENV"
+
       - name: Build the addon and run the SDK tests
         shell: bash
         run: |
           bash secretspec-node/scripts/build-addon.sh
+          # Load the file just built first: index.js falls back to the published
+          # npm package, whose error would hide why a local build does not load.
+          node -e 'require("./secretspec-node/secretspec.node")'
           ( cd secretspec-node && node --test )
 
-      - name: Verify addon portability (glibc <= 2.28, no libdbus)
+      - name: Verify addon portability (glibc <= 2.28, no libdbus, SQLite built in)
         if: matrix.container
         shell: bash
-        run: bash scripts/check-linux-portability.sh secretspec-node/secretspec.node
+        run: |
+          bash scripts/check-linux-portability.sh secretspec-node/secretspec.node
+          needed="$(readelf -d secretspec-node/secretspec.node | grep NEEDED)"
+          echo "$needed"
+          if grep -q libsqlite3 <<<"$needed"; then
+            echo "secretspec.node needs a shared libsqlite3; SQLite must be built in" >&2
+            exit 1
+          fi
 
       - name: Copy the addon to its platform-specific filename for publishing
         shell: bash
@@ -181,13 +229,27 @@ jobs:
               export PATH="$HOME/.cargo/bin:$PATH"
               rustup toolchain install
               ( cd secretspec-node && npm ci )
+              # SQLite is built in: node:alpine ships no libsqlite3, and the CLI
+              # that one SDK test compiles links statically on musl.
+              dir=/workspace/target/static-sqlite
+              bash scripts/build-static-sqlite.sh "$dir"
+              export SQLITE3_LIB_DIR="$dir" SQLITE3_INCLUDE_DIR="$dir"
+              export SQLITE3_STATIC=1 SQLITE3_NO_PKG_CONFIG=1
               bash secretspec-node/scripts/build-addon.sh
+              node -e "require(\"./secretspec-node/secretspec.node\")"
               ( cd secretspec-node && node --test )
             '
 
-      - name: Verify addon portability (musl libc, no libdbus)
+      - name: Verify addon portability (musl libc, no libdbus, SQLite built in)
         shell: bash
-        run: bash scripts/check-musl-portability.sh secretspec-node/secretspec.node
+        run: |
+          bash scripts/check-musl-portability.sh secretspec-node/secretspec.node
+          needed="$(readelf -d secretspec-node/secretspec.node | grep NEEDED)"
+          echo "$needed"
+          if grep -q libsqlite3 <<<"$needed"; then
+            echo "secretspec.node needs a shared libsqlite3; SQLite must be built in" >&2
+            exit 1
+          fi
 
       - name: Load the addon on node:alpine
         shell: bash
@@ -198,7 +260,7 @@ jobs:
             --volume "$GITHUB_WORKSPACE:/workspace" \
             --workdir /workspace/secretspec-node \
             node:24-alpine@sha256:d32cdf619f63fe0471182d08996dd516c6275bb5fd31ae06e55a570bd9e1ad43 \
-            node --test
+            sh -c 'node -e "require(\"./secretspec.node\")" && node --test'
 
       - name: Copy the addon to its platform-specific filename for publishing
         shell: bash

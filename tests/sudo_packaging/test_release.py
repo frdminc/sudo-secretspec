@@ -59,6 +59,33 @@ def workspace_release(release):
     return release.parse_release(match.group(1))
 
 
+def test_python_manifests_follow_the_downstream_release_stamp(
+    tmp_path, monkeypatch, release, cut
+):
+    spec = importlib.util.spec_from_file_location(
+        "stamp", ROOT / "packaging" / "stamp.py"
+    )
+    assert spec and spec.loader
+    stamp = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(stamp)
+    for relpath in (*stamp.STAMP_SITES, *stamp.PYTHON_STAMP_SITES):
+        dest = tmp_path / relpath
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes((ROOT / relpath).read_bytes())
+    monkeypatch.setattr(stamp, "ROOT", tmp_path)
+    monkeypatch.setattr(stamp, "load_release_module", lambda: release)
+    monkeypatch.setattr(stamp.subprocess, "run", lambda *a, **kw: None)
+    for serial in (cut.serial, cut.serial + 1, cut.serial + 1):
+        version = f"{release.UPSTREAM_VERSION}-sudo.{serial}"
+        assert stamp.main(["--version", version]) == 0
+        assert f'version = "{version}"' in (tmp_path / "Cargo.toml").read_text()
+        for relpath in ("secretspec-py/Cargo.toml", "secretspec-py/pyproject.toml"):
+            assert (
+                f'version = "{release.UPSTREAM_VERSION}+sudo.{serial}"'
+                in (tmp_path / relpath).read_text()
+            )
+
+
 # The git half of a passing preflight; each test supplies its own `gh` response.
 PREFLIGHT_GIT_OUTPUTS = {
     ("git", "status", "--porcelain"): "",
@@ -1396,11 +1423,16 @@ def test_a_linked_head_keg_is_named_instead_of_blamed_on_the_bottle(
 
     monkeypatch.setattr(release, "run", fake_run)
     with pytest.raises(release.ReleaseError) as excinfo:
-        release.brew_install_and_test(build_from_source=False, dry_run=False)
+        release.brew_install_and_test(
+            installer=Path("/test/installer"),
+            version="2.0",
+            build_from_source=False,
+            dry_run=False,
+        )
     message = str(excinfo.value)
     assert "HEAD-7c1f700" in message
-    assert "brew unlink" in message and "--force-bottle" in message
-    assert "link --overwrite" in message
+    assert "checked installer" in message
+    assert "link --overwrite" not in message
     assert "--build-from-source" not in message
     assert not any(argv[:2] == ["brew", "reinstall"] for argv in calls)
 
@@ -1417,9 +1449,14 @@ def test_a_stable_linked_keg_still_pours(monkeypatch, release):
         return completed(argv)
 
     monkeypatch.setattr(release, "run", fake_run)
-    prefix = release.brew_install_and_test(build_from_source=False, dry_run=False)
+    prefix = release.brew_install_and_test(
+        installer=Path("/test/installer"),
+        version="2.0",
+        build_from_source=False,
+        dry_run=False,
+    )
     assert prefix == "/opt/homebrew/opt/sudo-secretspec"
-    assert ["brew", "reinstall", "--force-bottle", release.FORMULA_NAME] in calls
+    assert ["/test/installer", "2.0"] in calls
 
 
 def test_unreadable_brew_info_never_fails_the_release(monkeypatch, release):
@@ -2370,23 +2407,36 @@ def test_install_pours_the_bottle_and_never_builds_from_source(
         return completed(argv, "/opt/homebrew/opt/sudo-secretspec\n")
 
     monkeypatch.setattr(release, "run", fake_run)
-    release.brew_install_and_test(build_from_source=False, dry_run=False)
-    install = next(a for a, _k in calls if a[:2] == ["brew", "reinstall"])
-    assert install == ["brew", "reinstall", "--force-bottle", release.FORMULA_NAME]
+    release.brew_install_and_test(
+        installer=Path("/test/installer"),
+        version="2.0",
+        build_from_source=False,
+        dry_run=False,
+    )
+    assert ["/test/installer", "2.0"] in [a for a, _ in calls]
     assert "--build-from-source" not in " ".join(" ".join(a) for a, _k in calls)
     assert calls[0][1]["env"]["HOMEBREW_NO_INSTALL_FROM_API"] == "1"
     assert any(a[:2] == ["brew", "test"] for a, _k in calls)
 
 
-def test_install_with_no_pourable_bottle_is_an_error_not_a_compile(
-    monkeypatch, release
-):
+def test_checked_installer_refusal_preserves_its_diagnostic(monkeypatch, release):
     def fake_run(argv, **kwargs):
-        return completed(argv, returncode=1 if argv[:2] == ["brew", "reinstall"] else 0)
+        if argv[0] == "/test/installer":
+            assert kwargs["capture"] is False
+            return completed(argv, returncode=3)
+        return completed(argv)
 
     monkeypatch.setattr(release, "run", fake_run)
-    with pytest.raises(release.ReleaseError, match="--build-from-source"):
-        release.brew_install_and_test(build_from_source=False, dry_run=False)
+    with pytest.raises(release.ReleaseError, match="exited with status 3") as error:
+        release.brew_install_and_test(
+            installer=Path("/test/installer"),
+            version="2.0",
+            build_from_source=False,
+            dry_run=False,
+        )
+    message = str(error.value)
+    assert "packaging/homebrew/install-or-upgrade.sh 2.0" in message
+    assert "--build-from-source" not in message
 
 
 def test_build_from_source_compiles_through_bg_from_home(monkeypatch, release):
@@ -2397,15 +2447,15 @@ def test_build_from_source_compiles_through_bg_from_home(monkeypatch, release):
         return completed(argv, "/opt/homebrew/opt/sudo-secretspec\n")
 
     monkeypatch.setattr(release, "run", fake_run)
-    release.brew_install_and_test(build_from_source=True, dry_run=True)
+    release.brew_install_and_test(
+        installer=Path("/test/installer"),
+        version="2.0",
+        build_from_source=True,
+        dry_run=True,
+    )
     argv, kwargs = calls[0]
-    assert argv[0].endswith("ops/site-private/bin/bg")
-    assert argv[1:] == [
-        "brew",
-        "reinstall",
-        "--build-from-source",
-        release.FORMULA_NAME,
-    ]
+    assert argv[0].endswith("ops/site-private-djbclark/bin/bgrun")
+    assert argv[1:] == ["/test/installer", "--build-from-source", "2.0"]
     # bg refuses a build whose cwd is a CI-first repo; brew never reads this one.
     assert kwargs["cwd"] == Path.home()
     assert kwargs["env"]["HOMEBREW_MAKE_JOBS"] == "1"
@@ -2512,6 +2562,7 @@ def _published(monkeypatch, release, *, release_created=True):
     monkeypatch.setattr(release, "sync_tap", lambda *a, **k: None)
     monkeypatch.setattr(release, "merge_bottle", lambda *a, **k: None)
     monkeypatch.setattr(release, "brew_refresh", lambda *a, **k: Path("/tap"))
+    monkeypatch.setattr(release, "write_tagged_installer", lambda *a, **k: None)
 
 
 # How many `ReleaseError`/`_require` calls declare themselves self-sufficient.
@@ -3625,47 +3676,12 @@ def test_linux_verification_is_required_independently_of_homebrew(
     assert seen == ["linux"]
 
 
-def _gnu_tool_dir(tmp_path: Path) -> Path | None:
-    """A PATH directory of GNU tools (tar, realpath, install, sha256sum).
-
-    The artifact script targets Debian's coreutils; macOS ships BSD variants
-    that lack `realpath -m`, `install -D` and `tar --sort`, whose GNU builds are
-    `g`-prefixed under Homebrew.
-    """
-    import shutil
-
-    shim = tmp_path / "gnu-bin"
-    shim.mkdir()
-    for tool in ("tar", "realpath", "install", "sha256sum"):
-        for candidate in (tool, f"g{tool}"):
-            found = shutil.which(candidate)
-            if (
-                found
-                and "GNU"
-                in subprocess.run(
-                    [found, "--version"], check=False, capture_output=True, text=True
-                ).stdout
-            ):
-                (shim / tool).symlink_to(found)
-                break
-        else:
-            return None
-    return shim
-
-
 def test_linux_artifact_script_builds_media_for_the_current_upstream_base(tmp_path):
     # The script runs only inside a tag build, so a version-shape check left on
     # an old base failed every release of a re-based fork (it pinned 0.19.1
     # after the base moved to 0.21.1) with nothing exercising it beforehand.
-    shim = _gnu_tool_dir(tmp_path)
-    if shim is None:
-        pytest.skip(
-            "needs GNU tar/realpath/install/sha256sum; the debian CI job runs the script itself"
-        )
     base = load_release().UPSTREAM_VERSION
-    binary = tmp_path / "bin"
-    binary.write_bytes(b"\x7fELF fake")
-    env = {**os.environ, "PATH": f"{shim}:{os.environ['PATH']}"}
+    binary = Path("/bin/true")  # Small native ELF fixture on Linux.
     script = ROOT / "packaging" / "build-linux-artifact.sh"
     out = tmp_path / "out"
 
@@ -3674,17 +3690,21 @@ def test_linux_artifact_script_builds_media_for_the_current_upstream_base(tmp_pa
             ["bash", str(script), str(binary), version, "1700000000", str(out)],
             check=False,
             cwd=ROOT,
-            env=env,
             capture_output=True,
             text=True,
         )
 
-    # This checkout's script builds new tags, so its output is the .10+ layout.
-    ok = build(f"{base}-sudo.10")
+    # This checkout's script builds new tags, so its output is the .11+ layout.
+    ok = build(f"{base}-sudo.11")
+    if sys.platform != "linux" or os.uname().machine != "x86_64":
+        assert ok.returncode != 0
+        assert "requires an x86_64 Linux build host" in ok.stderr
+        assert not out.exists()
+        return
     assert ok.returncode == 0, ok.stderr
-    tarball = out / f"sudo-secretspec-{base}-sudo.10-x86_64-unknown-linux-gnu.tar.gz"
+    tarball = out / f"sudo-secretspec-{base}-sudo.11-x86_64-unknown-linux-gnu.tar.gz"
     release = load_release()
-    release.validate_linux_media(release.parse_release(f"{base}-sudo.10"), tarball)
+    release.validate_linux_media(release.parse_release(f"{base}-sudo.11"), tarball)
     with tarfile.open(tarball) as tar:
         names = tar.getnames()
     top = tarball.name.removesuffix(".tar.gz")
@@ -3693,6 +3713,13 @@ def test_linux_artifact_script_builds_media_for_the_current_upstream_base(tmp_pa
     assert (out / f"{tarball.name}.sha256").is_file()
     for bad in (f"{base}-sudo.0", f"{base}-sudo.01", f"{base}", "0.21.1-djbclark.1"):
         assert build(bad).returncode != 0, bad
+    binary = tmp_path / "wrong-architecture"
+    header = bytearray(Path("/bin/true").read_bytes())
+    header[18:20] = (183).to_bytes(2, "little")  # ELF e_machine = EM_AARCH64.
+    binary.write_bytes(header)
+    rejected = build(f"{base}-sudo.11")
+    assert rejected.returncode != 0
+    assert "broker binary must be an x86_64 ELF" in rejected.stderr
 
 
 def push_tag_blocks(text):
@@ -3843,3 +3870,43 @@ def test_watch_jobs_can_recover_during_extra_wait(monkeypatch, release):
     )
     assert sum(sleeps) > 30
     assert len(seen) == 3
+
+
+def test_sync_tap_installs_matching_executable_command(
+    monkeypatch, release, cut, tmp_path
+):
+    (tmp_path / ".git").mkdir()
+    commands = []
+    tagged = b"#!/bin/sh\n# version from the tag\r\n"
+
+    def git_output(argv, **kwargs):
+        if argv[:2] == ["git", "ls-tree"]:
+            assert argv[2] == cut.tag
+            return f"100755 blob {'1' * 40}\t{release.INSTALLER_REL}"
+        return ""
+
+    def git_run(argv, **kwargs):
+        commands.append(argv)
+        return completed(argv)
+
+    def git_blob(argv, *, cwd):
+        assert argv == ["git", "cat-file", "blob", "1" * 40]
+        assert cwd == release.ROOT
+        return tagged
+
+    monkeypatch.setattr(release.subprocess, "check_output", git_blob)
+    monkeypatch.setattr(release, "output", git_output)
+    monkeypatch.setattr(release, "run", git_run)
+    release.sync_tap(cut, tmp_path, dry_run=False)
+    command = tmp_path / release.TAP_INSTALLER_REL
+    assert command.read_bytes() == tagged
+    assert command.stat().st_mode & 0o111 == 0o111
+    assert (
+        tmp_path / release.TAP_FORMULA_REL
+    ).read_bytes() == release.FORMULA.read_bytes()
+    assert [
+        "git",
+        "add",
+        str(release.TAP_FORMULA_REL),
+        str(release.TAP_INSTALLER_REL),
+    ] in commands

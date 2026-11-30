@@ -86,7 +86,11 @@ jobs:
           python -m ruff format --check packaging tests/sudo_packaging
           python -m pytest tests/sudo_packaging -q
       - name: Test the skill collection helper (stub commands only)
-        run: python -m pytest tests/sudo_postinstall/test_secrets_collect.py -q
+        # -rs names the skips: the real-engine demo cases need secretspec, sops
+        # and age on PATH.
+        run: >-
+          python -m pytest tests/sudo_postinstall/test_secrets_collect.py
+          tests/sudo_postinstall/test_secrets_collect_destinations.py -q -rs
       - name: Check formula style and syntax
         run: |
           ruby -c packaging/homebrew/sudo-secretspec.rb

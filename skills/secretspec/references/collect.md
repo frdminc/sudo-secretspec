@@ -1,13 +1,147 @@
-# Collecting values from a person (managed broker)
+# Collecting values from a person
 
 [`scripts/secrets-collect.py`](../scripts/secrets-collect.py) takes values from
-a person and stores them with `sudo-secretspec set` on standard input. It prints
-names and statuses, never values or their lengths. It stores only through the
-managed broker.
+a person and stores them on the store command's standard input. It prints names
+and statuses, never values or their lengths. It stores to one destination: the
+managed broker, or (0.21.1-sudo.11+) a project or SOPS/age target the user chose.
 
-Requires Python 3.9 or newer (standard library only) and `sudo-secretspec` on
-`PATH`. Clipboard mode also needs `pbpaste` and `pbcopy` (macOS); elsewhere, use
-typed input.
+Requires Python 3.9 or newer (standard library only), on macOS or Linux, and the
+destination's client on `PATH`: `sudo-secretspec`, or `secretspec` (plus `sops`
+and `age` for a share). Clipboard mode also needs a
+[clipboard tool](#clipboard-tools): `pbpaste` and `pbcopy` (macOS), or
+(0.21.1-sudo.11+) a Linux desktop session with wl-clipboard or `xclip`.
+Without one, including on a headless host, use typed input in the person's
+terminal.
+
+The person chooses every value: they type it, or copy it for the one name you
+asked for and then say so. Never watch or poll the clipboard, never read it for
+any other purpose, and never run clipboard mode before they confirm.
+
+## Destinations (0.21.1-sudo.11+)
+
+`python3 -I "$S" --help` lists `--destination` when the helper has it. An older
+helper stores to the managed broker only; do not use it for any other target.
+
+| Destination | Flags | Preflight, without values |
+| --- | --- | --- |
+| Managed broker | `--destination managed` | `sudo-secretspec schema` lists each name (or `--declare` is given). |
+| Project | `--destination project --manifest FILE --profile P --provider ALIAS` | `secretspec check --json` answers for that profile and declares each name. |
+| SOPS/age share | `--destination sops` and the same three flags | As project, and the alias is a `sops://` store. |
+
+`FILE` is an absolute path and `ALIAS` a provider alias or name, never a URI.
+Always pass `--destination`. Omitting it stores to the managed broker (the
+behaviour of earlier releases), which is never a substitute for another target.
+A failed preflight or store stops there; no other destination is tried.
+
+Every manifest, extended manifest, user configuration, broker settings file,
+SOPS rules file and existing encrypted file that the preflight consults must be
+read completely (at most 4,000,000 bytes of UTF-8) and, for configuration,
+parsed as TOML 1.1 by the parser bundled in `scripts/_vendor`. Otherwise nothing
+is collected (`unreadable_configuration`). A store address or setting whose
+meaning the helper cannot determine is refused the same way
+(`ambiguous_configuration`).
+
+A project or SOPS destination is refused when its manifest, what that extends, a
+path it or your user configuration mentions, or the provider it resolves to
+reaches the broker's storage, declarations or settings, symlinks included. This
+is a static guard, not proof (it cannot see hard links or paths a provider
+builds itself): never point these destinations at broker files.
+
+A destination whose manifest, extended manifests or user configuration declare
+any provider `cache` is refused (`cached_provider`): the engine would also copy
+values into the cache store, even under `--provider`.
+
+Preflight prints the store the engine resolved. For a share it also prints the
+encrypted file, the age recipients written in an existing file, the SOPS rules
+file and the candidate age recipients written in it (comments included,
+whichever rule applies), and any key setting from the provider address or
+environment that can override the rules. Other key types are not listed. A new
+file with no rules file and no key setting is refused. Confirm what is shown with
+the person. The helper repeats the check just before writing and stores nothing
+if the store or its configuration changed (`destination_changed`).
+
+Recipients listed in SOPS rules are only candidates. Only the resulting
+encrypted file identifies the recipients actually used: after the store, read the
+recipient entries in its `sops` metadata.
+
+The preflight reads the destination but cannot prove a write will succeed, and
+for a share whose profile file does not exist yet it cannot test the identity.
+Verify presence afterwards with the same profile and alias.
+
+## Request, collect, resume (0.21.1-sudo.11+)
+
+1. Confirm with the person the destination, profile and names.
+2. Make a private directory for receipts: `mktemp -d`. Each run needs a new file
+   name; an existing one is refused.
+3. Preflight. Nothing is read, so no value needs to exist yet:
+
+   ```sh
+   python3 -I "$S" --destination sops --manifest /abs/secretspec.toml \
+     --profile dev --provider team --reason "enroll dev credentials" \
+     --secret 'SERVICE_ID=client ID' --secret 'SERVICE_API_KEY=client secret' \
+     --preflight --receipt /private/dir/preflight.json
+   ```
+
+4. Collect with one of the two workflows below, with a new `--receipt` path.
+5. Read the receipt. Report names and statuses, then verify presence.
+
+### In the person's terminal (any supported platform)
+
+Give them the whole command, without `--preflight` and `--clipboard`. It asks for
+each name in order at a hidden prompt and stores only after a final confirmation.
+
+### Fresh-copy handshake (macOS or Linux desktop), run by you
+
+Run a successful `--preflight` first, so the person is not asked to copy a value
+for a run that will be refused. Then one name at a time: name the credential; the
+person copies it from the issuer and says it is copied; run the command for that name only; report its status; then
+ask for the next.
+
+```sh
+python3 -I "$S" --destination sops --manifest /abs/secretspec.toml \
+  --profile dev --provider team --reason "enroll dev credentials" \
+  --secret 'SERVICE_API_KEY=client secret:LEN' --clipboard --yes \
+  --receipt /private/dir/SERVICE_API_KEY.json
+```
+
+`LEN` is required: see [below](#without-a-terminal---clipboard---yes). With
+`--destination`, `--clipboard` without `--yes` is refused, since it would leave
+the value on the clipboard. Clearing replaces the current clipboard only; a
+clipboard manager or a synced clipboard may keep its own copy, so ask the person
+to remove it there.
+
+## Receipt (0.21.1-sudo.11+)
+
+`--receipt FILE` writes a JSON file readable only by its owner, in a directory
+only they can write, and updates it as the run proceeds. It holds the
+destination (including the manifest path), names and statuses, never a value or
+a length.
+
+| Field | Values |
+| --- | --- |
+| `outcome` | `preflight_ok`, `preflight_failed`, `stored`, `partial`, `unknown`, `nothing_stored`, `dry_run_ok`, `in_progress` |
+| `secrets[].status` | `pending`, `stored`, `not_stored`, `unknown`, `not_declared` |
+| `reason` | `null`, or `cancelled`, `validation_failed`, `input_failed`, `declare_failed`, `store_failed`, `client_missing`, `destination_check_failed`, `wrong_destination`, `not_declared`, `broker_storage`, `cached_provider`, `unreadable_configuration`, `ambiguous_configuration`, `destination_changed`, `receipt_failed` |
+| `store_warnings` | Present only when the engine warned after writing those names: verify them |
+| `clipboard` | `not_used`, `unchanged`, `cleared`, `not_cleared`, `may_hold_value` |
+| `notification` | `not_requested`, `sent`, `failed`, `skipped`, `unknown` |
+| `phase`, `exit_code`, `schema` | `preflight` or `collect`; the exit status (`null` while running); `secrets-collect-receipt/1` |
+
+- No receipt file: the run was refused or never started, and nothing was read or
+  stored. Read the terminal message.
+- `stored`: verify presence, then continue.
+- `not_stored`: collect that name again after fixing the reason.
+- `unknown`: the value may or may not be stored. Verify presence; an older value
+  also counts as present, so collect it again when you cannot tell.
+- `in_progress` and no helper still running: it was killed. Treat names as
+  listed (`pending` was not attempted), and overwrite the clipboard yourself if
+  it says `may_hold_value`.
+- `clipboard` `not_cleared`: overwrite it now. This includes a run that ended
+  before reading: the value the person copied may still be there.
+- A name is stored only after the receipt already says `unknown`; if that update
+  fails, nothing more is written.
+
+## Managed broker without a receipt
 
 Set `S` to the script's absolute path inside this skill's directory, then:
 
@@ -36,13 +170,68 @@ Take it from the issuer's documentation, not from a value.
    masked renderings and copied labels. `--literal` removes that check and is for
    endpoints and URLs. A key whose alphabet includes `/`, `+` or `=` also needs
    `--literal`; give its documented `LEN` too.
-4. `--declare` runs `add --optional` for names not yet declared. It creates
-   runtime drift on hosts with tracked declarations (see
+4. `--declare` (managed only) runs `add --optional` for names not yet declared. It
+   creates runtime drift on hosts with tracked declarations (see
    [broker.md](broker.md#declaration-lifecycle)).
-5. `--reason` sets the audit reason.
-6. `--notify-to ROLE` sends the stored names to another party. It needs
+5. `--reason` sets the audit reason. Keep it free of values.
+6. `--notify-to ROLE` sends names to another party: the stored names, or
+   (0.21.1-sudo.11+) every name with its status when a store fails. It needs
    `SECRETS_COLLECT_NOTIFIER` set to an executable that takes the role as its one
-   argument and reads the message on standard input.
+   argument and reads the message on standard input. Without a notifier, use a
+   receipt.
+7. A store command's error text is withheld when it repeats part of a value, and
+   always for a project or share, where it can quote stored data.
+
+## Clipboard tools
+
+| System | The helper uses | Overwrite it yourself with |
+| --- | --- | --- |
+| macOS | `pbpaste` and `pbcopy` | `printf cleared \| pbcopy` |
+| Linux (0.21.1-sudo.11+) with `WAYLAND_DISPLAY` set | `wl-paste` and `wl-copy` ([wl-clipboard](https://github.com/bugaevc/wl-clipboard)) | `printf cleared \| wl-copy >/dev/null 2>&1` |
+| Linux (0.21.1-sudo.11+), else with `DISPLAY` set | [`xclip`](https://github.com/astrand/xclip) | `printf cleared \| xclip -selection clipboard >/dev/null 2>&1` |
+
+From 0.21.1-sudo.11, `pbpaste` and `pbcopy` are used on macOS only; commands
+with those names elsewhere are ignored.
+
+On Linux (0.21.1-sudo.11+):
+
+- Anything else is refused before anything is read: a headless host, a service or
+  SSH shell with neither variable, or a missing tool. With `WAYLAND_DISPLAY` set,
+  wl-clipboard is required; `xclip` is not used instead.
+- `xsel` is not supported. It cannot list what the clipboard offers or label what
+  it writes, so checking a clear would mean reading the content again. Install
+  `xclip`, or type the value.
+- Run it in the desktop session where the person copies. Over SSH with X
+  forwarding, `DISPLAY` reaches the clipboard of the computer they connected from.
+- Only the clipboard that Copy fills is read and overwritten. The primary
+  selection (text highlighted with the mouse, pasted with a middle click) is never
+  read or cleared and may still hold a value they highlighted: have them highlight
+  something else afterwards.
+- A `--clipboard --yes` run asks for the content at most once. It first lists the types on
+  offer. The helper writes its marker under a type of its own
+  (`text/x-secrets-collect-marker;...`, naming the run and time), so a later run
+  recognises a marker from that list without reading it.
+- `cleared` is reported only after that exact type appears in the list; the
+  content is not read to check. Otherwise the run prints `NOT cleared` and exits
+  3. That includes a clear that happened but could not be confirmed, for example
+  because the check timed out or another program replaced the marker at once.
+- After `cleared`, a paste does not give the value. On Wayland it gives the marker
+  text. On X11 many applications (a GTK one and `xsel` were tried) paste nothing,
+  because the marker is offered only under its own type; `xclip -o` shows it.
+- A `wl-copy` or `xclip` process stays running after the helper exits to serve the
+  marker until something else is copied. If it is ended, the clipboard is empty or
+  the desktop keeps the marker text, which the next run reads once and refuses.
+- A clipboard that cannot be listed or read is left as it is: nothing is stored
+  and the `NOT cleared` warning is printed. An empty clipboard counts as this, and
+  with `wl-paste` so does a non-text one.
+- On X11 the list comes from the application that owns the clipboard. One that
+  broke the protocol by answering that request with its content would hand the
+  content to the helper, which does not print or keep it. On Wayland the list
+  comes from the desktop.
+- Tested only in virtual sessions on Ubuntu 24.04 arm64: X11 on Xvfb under
+  Openbox and under Mutter 46, and Wayland on headless Sway 1.9 and headless
+  Mutter 46 (with a virtual keyboard; without a keyboard the clipboard could not
+  be read). No physical desktop, KDE or clipboard manager was tested.
 
 ## Without a terminal: `--clipboard --yes`
 
@@ -61,15 +250,32 @@ Take it from the issuer's documentation, not from a value.
 
 | Exit | Meaning and next step |
 | --- | --- |
-| 0 | Stored (or dry run passed), clipboard cleared. |
-| 1 | Refused or failed; read the message. |
+| 0 | Stored (or preflight or dry run passed), clipboard cleared if it was read. |
+| 1 | Refused or failed; read the message and the receipt. |
 | 2 | Invalid call; the clipboard was not read. Fix the call. |
-| 3 | Done, but the clipboard was **not** cleared. Overwrite it now. |
+| 3 | Done, but the clipboard was **not** cleared, or on Linux (0.21.1-sudo.11+) the clear could not be confirmed. Overwrite it now. |
+| 4 | Done, but the receipt could not be finalised; rely on the terminal output. |
 | 130 | Interrupted; read what was stored. |
 
-Overwrite the clipboard yourself (`printf cleared | pbcopy`) only after exit 3,
-a `NOT cleared` warning, or a run that was killed before reporting. Doing it
-after a normal run erases the marker.
+Overwrite the clipboard yourself, with the command the message prints (see
+[clipboard tools](#clipboard-tools)), only after exit 3, a `NOT cleared` warning
+(also printed when a `--clipboard` run is refused, interrupted or fails
+preflight), or a run that was killed before reporting. Doing it after a normal run
+erases the marker.
 
-Then verify presence as described in
-[broker.md](broker.md#verifying-presence-without-values).
+A broker client older than 0.21.1-sudo.11 exits 1 when its broker is killed, so
+verify presence after any failed managed store.
+
+Then verify presence: for the broker as described in
+[broker.md](broker.md#verifying-presence-without-values). For a project or share:
+
+```sh
+secretspec check --json --file /abs/secretspec.toml --profile dev \
+  --provider team --scope "" --reason "verify enrollment" </dev/null 2>/dev/null
+```
+
+`resolved` alone does not prove a value was stored: it can come from a default,
+a composed value, a generator or a cache. Count a name only when its
+`source_provider` is the selected store and neither `default_applied` nor
+`generated` is true; otherwise report it as inconclusive. An older value in the
+same store also counts as present.

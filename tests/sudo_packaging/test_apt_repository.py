@@ -147,11 +147,12 @@ def make_deb(
     links=(),
     owner=("--root-owner-group",),
     compression="xz",
+    version=VERSION,
 ) -> Path:
     """A real package built by dpkg-deb from a synthetic tree."""
     stage = directory / "stage"
     files = {}
-    for name in sorted(aptrepo.REQUIRED_FILES):
+    for name in sorted(aptrepo.required_files(version)):
         binary = name in aptrepo.EXECUTABLES
         files[name] = (elf(arch) if binary else b"text\n", 0o755 if binary else 0o644)
     files.update(replace or {})
@@ -166,7 +167,7 @@ def make_deb(
         (stage / name).symlink_to("/etc/shadow")
     (stage / "DEBIAN").mkdir()
     (stage / "DEBIAN" / "control").write_text(
-        f"Package: sudo-secretspec\nVersion: {VERSION}\nArchitecture: {arch}\n"
+        f"Package: sudo-secretspec\nVersion: {version}\nArchitecture: {arch}\n"
         "Maintainer: Synthetic <synthetic@invalid.example>\n"
         f"{control_extra}Description: synthetic\n body\n"
     )
@@ -176,10 +177,19 @@ def make_deb(
     for path in [stage, *stage.rglob("*")]:
         if path.is_dir() and not path.is_symlink():
             path.chmod(0o755)
-    deb = directory / aptrepo.deb_name(VERSION, arch)
+    deb = directory / aptrepo.deb_name(version, arch)
     argv = ["dpkg-deb", f"-Z{compression}", *owner, "--build", str(stage), str(deb)]
     subprocess.run(argv, check=True, capture_output=True)
     return deb
+
+
+@needs_dpkg
+def test_new_package_requires_the_collectors_parser(tmp_path):
+    version = "0.21.1+sudo.11"
+    parser = f"{aptrepo.SHARE}/skills/secretspec/scripts/_vendor/tomli/_parser.py"
+    deb = make_deb(tmp_path, version=version, replace={parser: None})
+    with pytest.raises(aptrepo.Refused, match="missing files"):
+        aptrepo.inspect_deb(deb, version, "amd64")
 
 
 @needs_dpkg

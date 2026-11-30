@@ -1,18 +1,91 @@
 import contextlib
+import fcntl
 import hashlib
 import json
 import os
 from pathlib import Path
 import select
 import shutil
+import signal
 import sqlite3
 import subprocess
+import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 import uuid
 
 import backup
+
+
+class CommandCleanupTests(unittest.TestCase):
+    # The direct child exits immediately. Its grandchild keeps the pipes open,
+    # as an orphaned packer or SSH client can, and holds a lock while alive.
+    def check_cleanup(self, stop):
+        with tempfile.TemporaryDirectory() as tmp:
+            ready = Path(tmp) / 'ready'
+            lock = Path(tmp) / 'lock'
+            grandchild = """
+import fcntl, os, pathlib, signal, sys, time
+# Record TERM but keep running to exercise the bounded KILL fallback.
+signal.signal(signal.SIGTERM, lambda *_: pathlib.Path(sys.argv[2] + '.term').touch())
+with open(sys.argv[1], 'a') as lock:
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    pathlib.Path(sys.argv[2]).write_text(str(os.getpgrp()))
+    time.sleep(20)
+"""
+            child = """import os, subprocess, sys
+subprocess.Popen([sys.executable, '-c', *sys.argv[1:]])
+os._exit(0)
+"""
+            supervisor = """
+import backup, signal, sys
+signal.signal(signal.SIGTERM, backup.request_stop)
+try:
+    backup.run([sys.executable, '-c', *sys.argv[2:]], timeout=int(sys.argv[1]))
+except backup.BackupError as exc:
+    print(str(exc))
+    sys.exit(3)
+"""
+            proc = subprocess.Popen([sys.executable, '-c', supervisor, '15' if stop else '2',
+                                     child, grandchild, str(lock), str(ready)],
+                                    cwd=Path(backup.__file__).parent, stdout=subprocess.PIPE)
+            try:
+                deadline = time.monotonic() + 5
+                while not (ready.exists() and ready.stat().st_size):
+                    self.assertLess(time.monotonic(), deadline, 'grandchild did not start')
+                    time.sleep(0.02)
+                if stop:
+                    proc.terminate()
+                output, _ = proc.communicate(timeout=5)
+                self.assertEqual(proc.returncode, 128 + signal.SIGTERM if stop else 3)
+                if not stop:
+                    self.assertIn(b'command timed out:', output)
+                self.assertTrue(Path(str(ready) + '.term').exists())
+                deadline = time.monotonic() + 2
+                with lock.open('a') as handle:
+                    while True:
+                        try:
+                            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                            break
+                        except BlockingIOError:
+                            self.assertLess(time.monotonic(), deadline, 'orphan still running')
+                            time.sleep(0.02)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait()
+                if ready.exists() and ready.stat().st_size:
+                    with contextlib.suppress(ProcessLookupError):
+                        os.killpg(int(ready.read_text()), signal.SIGKILL)
+                proc.stdout.close()
+
+    def test_timeout_terminates_grandchild_after_parent_exit(self):
+        self.check_cleanup(False)
+
+    def test_service_stop_terminates_grandchild_after_parent_exit(self):
+        self.check_cleanup(True)
 
 
 def audit_fixture(path):
@@ -330,6 +403,52 @@ class EncryptionHistoryTests(CaptureTests):
         subprocess.run(['git', 'init', '--bare', self.b.cfg['remote']], check=True, capture_output=True)
         self.b.replicate()
         self.assertIsNone(self.b.status['mirror_error'])
+
+    def test_failed_mirror_does_not_push_on_every_capture(self):
+        self.b.cfg['remote'] = str(self.root / 'offline.git')
+        self.assertTrue(self.b.once())
+        self.assertEqual(self.b.status['mirror_error'], 'MIRROR_FAILED')
+        with patch.object(self.b, 'git_run', wraps=self.b.git_run) as git:
+            self.assertTrue(self.b.once())
+            self.assertFalse(any(call.args[0] in ('ls-remote', 'push') for call in git.call_args_list))
+        subprocess.run(['git', 'init', '--bare', self.b.cfg['remote']], check=True, capture_output=True)
+        with patch.object(backup.time, 'monotonic', return_value=self.b.mirror_retry_at + 1):
+            self.assertTrue(self.b.once())
+        self.assertEqual(self.b.status['mirrored_commit'], self.b.status['commit'])
+        self.assertIsNone(self.b.status['mirror_error'])
+
+    def test_backlog_resumes_from_actual_remote_one_snapshot_at_a_time(self):
+        # Capture three distinct snapshots while the mirror has no commits.
+        with patch.dict(self.cfg, remote=None):
+            snapshots = []
+            for sequence in range(3):
+                (self.vault / 'secretspec.toml').write_text('generation = %d' % sequence)
+                self.assertTrue(self.b.once())
+                snapshots.append(self.b.status['commit'])
+        self.b.init_repo()
+        for sequence, target in enumerate(snapshots):
+            # A stale status file must not roll back a previously accepted push.
+            self.b.save_status(mirrored_commit=None)
+            self.b.replicate()
+            self.assertEqual(self.b.git_run('ls-remote', 'mirror', 'refs/heads/main').split()[0],
+                             target.encode())
+            self.assertEqual(self.b.status['mirrored_commit'], target)
+            self.assertEqual(self.b.status['commit'], snapshots[-1])
+            self.assertEqual(self.b.mirror_interval, 300 if sequence == 2 else 5)
+
+    def test_divergent_mirror_is_preserved(self):
+        self.assertTrue(self.b.once())
+        local_head = self.b.status['commit']
+        tree = self.b.git_run('rev-parse', 'HEAD^{tree}').decode().strip()
+        remote_git = ['git', '-C', str(self.remote), '-c', 'user.name=fixture',
+                      '-c', 'user.email=fixture@localhost']
+        other_root = subprocess.check_output(remote_git + ['commit-tree', tree, '-m', 'fixture'],
+                                             text=True).strip()
+        subprocess.run(remote_git + ['update-ref', 'refs/heads/main', other_root, local_head], check=True)
+        self.b.replicate()
+        self.assertEqual(self.b.status['mirror_error'], 'MIRROR_FAILED')
+        self.assertEqual(self.b.mirror_head(), other_root)
+        self.assertEqual(self.b.status['commit'], local_head)
 
     def test_missing_vault_preserves_last_good_history(self):
         self.assertTrue(self.b.once())

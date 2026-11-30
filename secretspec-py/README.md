@@ -62,3 +62,11 @@ installed wheel, so there is nothing to locate at runtime. The prebuilt `abi3`
 wheels are self-contained (`pip install secretspec`). From a source checkout
 the extension is built on demand by the test harness via `maturin develop`,
 which needs `maturin` and a Rust toolchain on `PATH`.
+
+For a release wheel built from source on macOS, run this from `secretspec-py/`.
+The pinned Rust toolchain's strip step can misalign the extension's symbol
+table and prevent Python from importing it. [Rust issue 157750](https://github.com/rust-lang/rust/issues/157750)
+
+```sh
+maturin build --release -- -Cstrip=none
+```

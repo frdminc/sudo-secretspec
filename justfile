@@ -59,9 +59,11 @@
 #      comes after the install, never before.
 # - Failed AFTER "git push origin <tag>" (tag/Release/formula/tap already
 #   public): do NOT re-run — release.py preflight will refuse the published
-#   serial. Finish by hand: `brew update --force && brew reinstall
-#   frdminc/sudo-secretspec/sudo-secretspec && brew test ...`. This is exactly
-#   how the v0.19.1-sudo.15 release died (disk hit 100% mid-brew).
+#   serial. Finish from the matching release checkout. For 0.21.1-sudo.11+
+#   run packaging/homebrew/install-or-upgrade.sh <version>, brew test on the
+#   fork formula, then verify_readback. Use the release's documented source
+#   build option only for an explicit source install. Earlier tags retain
+#   their original recovery instructions in their justfile.
 
 # Recipe arguments also arrive as $1, $2, ...; `release` hands its flags to
 # release.py as "${@:2}" rather than splicing `{{flags}}` into the script text.
@@ -105,7 +107,8 @@ release version *flags: preflight-disk
     #!/usr/bin/env bash
     set -euo pipefail
     packaging/stamp.py --version "$1"
-    git add Cargo.toml Cargo.lock secretspec-derive/Cargo.toml sudo-secretspec-cli/Cargo.toml
+    git add Cargo.toml Cargo.lock secretspec-derive/Cargo.toml sudo-secretspec-cli/Cargo.toml \
+        secretspec-py/Cargo.toml secretspec-py/pyproject.toml
     if ! git diff --cached --quiet; then
         git commit -m "chore: stamp workspace $1"
     fi

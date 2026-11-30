@@ -223,10 +223,12 @@ interactive `sudo` even with `--dry-run`, so never loop or schedule them.
 
 ```sh
 sudo-secretspec audit-verify
-sudo-secretspec doctor
 ```
 
-`audit-verify` reads no secrets. `doctor` may ask for authentication on Linux.
+`audit-verify` checks the ledger without reading secret values. On macOS,
+operators can also run `sudo-secretspec doctor`. On Debian and Ubuntu, ask a
+host administrator to run it. On NixOS, check the declarative module and use
+the mediated `check` and `audit-verify` commands.
 Exit 0 can include advisory findings: read each finding's `advisory` field,
 report advisories and continue. Any non-advisory finding is a hard stop.
 `CLIENT_SHADOWED` means another binary would run instead of the installed
