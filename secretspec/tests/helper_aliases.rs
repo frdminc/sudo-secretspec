@@ -92,6 +92,7 @@ TOKEN = { description = "Synthetic token", default = "token=value", providers = 
             "USERNAME",
             "--provider",
             "null",
+            "--yes",
         ]);
         fixture.isolate(&mut configure, &fixture.packaged);
         let output = configure.output().unwrap();
