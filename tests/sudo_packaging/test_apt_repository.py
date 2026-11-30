@@ -148,6 +148,7 @@ def make_deb(
     owner=("--root-owner-group",),
     compression="xz",
     version=VERSION,
+    retarget=None,
 ) -> Path:
     """A real package built by dpkg-deb from a synthetic tree."""
     stage = directory / "stage"
@@ -163,8 +164,13 @@ def make_deb(
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(value[0])
             path.chmod(value[1])
-    for name in links:
-        (stage / name).symlink_to("/etc/shadow")
+    wanted = dict(aptrepo.required_links(version))
+    wanted.update({name: "/etc/shadow" for name in links})
+    wanted.update(retarget or {})
+    for name, target in wanted.items():
+        if target is not None:
+            (stage / name).parent.mkdir(parents=True, exist_ok=True)
+            (stage / name).symlink_to(target)
     (stage / "DEBIAN").mkdir()
     (stage / "DEBIAN" / "control").write_text(
         f"Package: sudo-secretspec\nVersion: {version}\nArchitecture: {arch}\n"
@@ -189,6 +195,60 @@ def test_new_package_requires_the_collectors_parser(tmp_path):
     parser = f"{aptrepo.SHARE}/skills/secretspec/scripts/_vendor/tomli/_parser.py"
     deb = make_deb(tmp_path, version=version, replace={parser: None})
     with pytest.raises(aptrepo.Refused, match="missing files"):
+        aptrepo.inspect_deb(deb, version, "amd64")
+
+
+GIT_HELPER = "usr/bin/git-credential-secretspec"
+DOCKER_HELPER = "usr/bin/docker-credential-secretspec"
+LINKED = "0.21.1+sudo.12"
+
+
+@needs_dpkg
+@pytest.mark.parametrize("arch", aptrepo.ARCHES)
+def test_package_with_helper_links(tmp_path, arch):
+    assert aptrepo.required_links(LINKED) == {
+        DOCKER_HELPER: "secretspec",
+        GIT_HELPER: "secretspec",
+    }
+    deb = make_deb(tmp_path, arch, version=LINKED)
+    aptrepo.inspect_deb(deb, LINKED, arch)
+
+
+@needs_dpkg
+@pytest.mark.parametrize(
+    ("kwargs", "message"),
+    [
+        ({"retarget": {GIT_HELPER: None}}, "missing helper links"),
+        ({"retarget": {DOCKER_HELPER: None}}, "missing helper links"),
+        ({"retarget": {GIT_HELPER: "/usr/bin/secretspec"}}, "links and special"),
+        ({"retarget": {GIT_HELPER: "./secretspec"}}, "links and special"),
+        ({"retarget": {DOCKER_HELPER: "/etc/shadow"}}, "links and special"),
+        ({"retarget": {"usr/bin/secretspec-alias": "secretspec"}}, "links and"),
+        (
+            {"retarget": {"usr/lib/sudo-secretspec/link": "secretspec"}},
+            "links and special",
+        ),
+        (
+            {
+                "retarget": {GIT_HELPER: None},
+                "extra": {GIT_HELPER: (b"x", 0o755)},
+            },
+            "outside its paths",
+        ),
+    ],
+)
+def test_refused_helper_links(tmp_path, kwargs, message):
+    deb = make_deb(tmp_path, version=LINKED, **kwargs)
+    with pytest.raises(aptrepo.Refused, match=message):
+        aptrepo.inspect_deb(deb, LINKED, "amd64")
+
+
+@needs_dpkg
+@pytest.mark.parametrize("version", ["0.21.1+sudo.10", "0.21.1+sudo.11"])
+def test_earlier_release_still_refuses_helper_links(tmp_path, version):
+    assert not aptrepo.required_links(version)
+    deb = make_deb(tmp_path, version=version, retarget={GIT_HELPER: "secretspec"})
+    with pytest.raises(aptrepo.Refused, match="links and special files"):
         aptrepo.inspect_deb(deb, version, "amd64")
 
 

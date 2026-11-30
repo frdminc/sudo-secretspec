@@ -46,6 +46,9 @@ jobs:
           python -m pytest -q \
             tests/sudo_packaging/test_release.py \
             tests/sudo_packaging/test_apt_repository.py::test_good_package \
+            tests/sudo_packaging/test_apt_repository.py::test_package_with_helper_links \
+            tests/sudo_packaging/test_apt_repository.py::test_refused_helper_links \
+            tests/sudo_packaging/test_apt_repository.py::test_earlier_release_still_refuses_helper_links \
             tests/sudo_packaging/test_apt_repository.py::test_new_package_requires_the_collectors_parser
 
   build:
@@ -96,6 +99,13 @@ jobs:
           sha256sum --check ./*.sha256
           apt-get install -y --no-install-recommends ./*.deb
           test "$(secretspec --version)" = "secretspec $version"
+          for helper in git-credential-secretspec docker-credential-secretspec; do
+            test "$(readlink "/usr/bin/$helper")" = secretspec
+            test "$("$helper" --version)" = "$helper $version"
+            test "$("/usr/bin/$helper" --version)" = "$helper $version"
+          done
+          stat -c '%s %n' /usr/bin/secretspec
+          dpkg-query -W -f='installed-size-kib ${Installed-Size}\n' sudo-secretspec
           test "$(/usr/lib/sudo-secretspec/installer/libexec/sudo-secretspec --version)" = "sudo-secretspec $version"
           test ! -e /etc/sudoers.d/sudo-secretspec
           test ! -e /var/lib/sudo-secretspec

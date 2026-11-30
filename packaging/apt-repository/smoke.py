@@ -70,6 +70,9 @@ def make_deb(directory: Path, version: str, arch: str) -> aptrepo.Package:
         binary = name in aptrepo.EXECUTABLES
         path.write_bytes(bytes(elf) if binary else f"{name} {version}\n".encode())
         path.chmod(0o755 if binary else 0o644)
+    for name, target in aptrepo.required_links(version).items():
+        (stage / name).parent.mkdir(parents=True, exist_ok=True)
+        (stage / name).symlink_to(target)
     (stage / "DEBIAN").mkdir()
     (stage / "DEBIAN" / "control").write_text(
         f"Package: {aptrepo.PACKAGE}\nVersion: {version}\nSection: utils\n"
@@ -177,6 +180,14 @@ def check_real(deb: Path, apt_url: str, live: Path, fingerprint: str, key: bytes
         command("/usr/bin/secretspec", "--version").stdout.strip()
         == f"secretspec {engine_version}"
     )
+    for name, target in aptrepo.required_links(version).items():
+        assert os.readlink(f"/{name}") == target
+        helper = Path(name).name
+        # Found through PATH, as Git and Docker start it.
+        assert (
+            command(helper, "--version").stdout.strip()
+            == f"{helper} {engine_version}"
+        )
     broker = "/" + aptrepo.BROKER
     assert (
         command(broker, "--version").stdout.strip()

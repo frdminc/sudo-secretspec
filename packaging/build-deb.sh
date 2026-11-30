@@ -34,6 +34,10 @@ Description: SecretSpec user CLI and broker installer media
 CONTROL
 media="$stage/usr/lib/sudo-secretspec/installer"
 install -Dm755 "$engine" "$stage/usr/bin/secretspec"
+# The engine selects each credential helper from the name it was started by.
+for helper in git-credential-secretspec docker-credential-secretspec; do
+    ln -s secretspec "$stage/usr/bin/$helper"
+done
 install -Dm755 "$broker" "$media/libexec/sudo-secretspec"
 share="$media/share/sudo-secretspec"
 observer="$share/backup/sudo-secretspec-fsobserve"

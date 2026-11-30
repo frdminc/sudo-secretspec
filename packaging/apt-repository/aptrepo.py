@@ -57,6 +57,11 @@ BROKER = f"{MEDIA}/libexec/sudo-secretspec"
 SHARE = f"{MEDIA}/share/sudo-secretspec"
 OBSERVER = f"{SHARE}/backup/sudo-secretspec-fsobserve"
 EXECUTABLES = (ENGINE, BROKER, OBSERVER)
+# The only links a package may carry, as {path: target}. See required_links().
+HELPER_LINKS = {
+    f"usr/bin/{name}": "secretspec"
+    for name in ("docker-credential-secretspec", "git-credential-secretspec")
+}
 DOC = "usr/share/doc/sudo-secretspec"
 REQUIRED_FILES = frozenset(
     {
@@ -148,6 +153,11 @@ def required_files(version: str) -> frozenset[str]:
         f"{vendor}/{name}"
         for name in ("LICENSE", "__init__.py", "_parser.py", "_re.py", "_types.py")
     )
+
+
+def required_links(version: str) -> Mapping[str, str]:
+    """Releases after 0.21.1-sudo.11 link the credential helpers to the engine."""
+    return HELPER_LINKS if deb_key(version) > (0, 21, 1, 11) else {}
 
 
 def deb_version(tag: str) -> str:
@@ -273,11 +283,18 @@ def inspect_deb(deb: Path, version: str, arch: str) -> None:
         refuse("package priority must be optional")
 
     files = {}
+    links = required_links(version)
+    linked = set()
     for path, (info, body) in package_tar(deb, "--fsys-tarfile").items():
-        if not (info.isreg() or info.isdir()):
+        helper = info.issym() and info.linkname == links.get(path)
+        if not (info.isreg() or info.isdir() or helper):
             refuse(f"links and special files are not allowed: {path}")
         if info.uid or info.gid:
             refuse(f"member is not owned by root: {path}")
+        if helper:
+            # A symbolic link's own mode is always 0777 and grants nothing.
+            linked.add(path)
+            continue
         if info.mode & 0o7022:
             refuse(f"unsafe mode {info.mode:o} on /{path}")
         owned = path.startswith(OWNED_PREFIXES)
@@ -291,6 +308,9 @@ def inspect_deb(deb: Path, version: str, arch: str) -> None:
     missing = sorted(required_files(version) - set(files))
     if missing:
         refuse(f"package is missing files: {missing}")
+    unlinked = sorted(set(links) - linked)
+    if unlinked:
+        refuse(f"package is missing helper links: {unlinked}")
     for path in EXECUTABLES:
         mode, body = files[path]
         if not mode & 0o100:

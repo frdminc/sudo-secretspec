@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- Homebrew, Debian/Ubuntu and Nix packages provide `git-credential-secretspec`
+  and `docker-credential-secretspec` as links to the `secretspec` binary
+  (0.21.1-sudo.12+). Debian and Ubuntu packages did not include these Git and
+  Docker credential helpers before; Homebrew and Nix installations become about
+  two binaries smaller. `cargo install` still builds the standalone helpers.
+
 - `sudo-secretspec backup status` exits nonzero when a compact archive fails its integrity check, even if its local and mirrored commits match.
 
 - Vault backups can group audit-only activity for up to five minutes while

@@ -181,8 +181,12 @@ For every release that goes into the index (the newest `retain`, default 2):
   `Provides`, `Conflicts`, `Breaks` or `Pre-Depends`; only root-owned regular
   files and directories without set-id or group/world write bits; files only at
   `/usr/bin/secretspec`, `/usr/lib/sudo-secretspec/` and
-  `/usr/share/doc/sudo-secretspec/`; both executables are ELF files for the
+  `/usr/share/doc/sudo-secretspec/`; the executables are ELF files for the
   architecture; the broker is not a test-boundary build.
+- From 0.21.1-sudo.12, a package must also hold exactly two root-owned symbolic
+  links, `/usr/bin/git-credential-secretspec` and
+  `/usr/bin/docker-credential-secretspec`, each with the target `secretspec`.
+  Every other link is refused, and earlier releases may hold no link at all.
 
 A package change that adds a maintainer script, a control field or an install
 location therefore needs a matching change to
