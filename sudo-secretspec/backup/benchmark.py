@@ -6,6 +6,7 @@ by short-lived processes under an unprivileged UID are each attributed to the
 right PID, UID, executable and paths throughout the run.
 """
 import argparse
+import lzma
 import importlib.util
 import json
 import os
@@ -134,15 +135,20 @@ class Fixture:
 
 
 def read_incidents(state: Path):
-    records = []
-    for path in sorted(state.glob('incidents*.jsonl')):
-        with open(path) as stream:
+    # Raw and verified compressed forms may coexist during an interrupted compaction.
+    names = {p.name.removesuffix('.xz') for p in state.glob('incidents*.jsonl*')
+             if p.name.endswith(('.jsonl', '.jsonl.xz'))}
+    for name in sorted(names):
+        try:
+            stream = open(state / name)
+        except FileNotFoundError:
+            stream = lzma.open(state / (name + '.xz'), 'rt')
+        with stream:
             for line in stream:
-                records.append(json.loads(line))
-    return records
+                yield json.loads(line)
 
 
-def attribution(fixture: Fixture, records: list) -> dict:
+def attribution(fixture: Fixture, records) -> dict:
     """Every expected operation exactly once; no record of a refused one."""
     root = str(fixture.root) + '/'
     seen = {}

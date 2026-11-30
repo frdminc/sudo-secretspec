@@ -359,3 +359,26 @@ it raises `DATABASE_EXCEEDS_MEMORY_SNAPSHOT_LIMIT` and retains the last good
 backup. An operator can raise `snapshot_memory_limit_bytes` in the protected
 backup JSON configuration after checking available RAM. Archives are compressed
 before encryption. No history is pruned to meet a resource limit.
+
+
+### Compress closed observer logs (0.21.1-sudo.11+)
+
+On macOS, run the following command as the host operator. On Debian or Ubuntu
+use the installed observer helper under `/usr/libexec/sudo-secretspec-backup`.
+For NixOS use the observer helper from the configured backup package and pass
+the service's observer state directory with `--state`.
+
+```sh
+sudo /usr/bin/python3 -I /usr/local/libexec/sudo-secretspec-backup/observer.py compress-incidents --max-files 4
+```
+
+The observer checks for closed rotations on startup and hourly when idle. It
+compresses one at a time in the background, spacing backlog work by at least
+one minute. A storage error appears as `incident_archive_error` in
+`health.json` and is retried after five minutes. The command above handles
+up to four closed JSON-lines files with XZ at preset 1. It
+checks the decompressed bytes against the original and syncs the archive before
+removing the uncompressed rotation. The observer can keep writing its current
+log. The command reports file and byte counts. Use `xz -dc` to read an
+individual rotation in a protected operator session. Repeating the command
+continues the backlog.
