@@ -148,7 +148,21 @@ jobs:
           if ($wheels.Count -ne 1) { throw "Expected exactly one wheel" }
           & $env:WHEEL_PYTHON -m pip install --no-index --no-deps $wheels[0].FullName
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & $env:WHEEL_PYTHON -I -c "import os, sys; from importlib.metadata import version; from secretspec._native import abi_version; assert abi_version() == version('secretspec'); assert os.environ['FREE_THREADED'] != 'yes' or not sys._is_gil_enabled()"
+          @'
+          import os
+          import sys
+          from importlib.metadata import version
+          from secretspec._native import abi_version
+
+          native_version = abi_version()
+          assert native_version, "native extension did not report an ABI version"
+          workspace = os.environ["PROJECT_VERSION"]
+          if "-sudo." in workspace:
+              expected = workspace.replace("-sudo.", "+sudo.")
+              assert native_version == version("secretspec") == expected
+          if os.environ["FREE_THREADED"] == "yes":
+              assert not sys._is_gil_enabled(), "importing the wheel enabled the GIL"
+          '@ | & $env:WHEEL_PYTHON -I -
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: wheels-${{ matrix.target }}${{ matrix.freethreaded && '-freethreaded' || '' }}
