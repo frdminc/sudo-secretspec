@@ -72,6 +72,8 @@ LINUX_PROGRAMS = ('/usr/bin/git', '/usr/bin/ssh', '/usr/bin/ssh-keygen', '/usr/b
 ARCHIVE_UNSUITABLE = tuple(map(Path, (
     '/tmp', '/var/tmp', '/private/tmp', '/private/var/tmp', '/run', '/private/var/run', '/dev', '/proc',
     '/sys', '/home', '/root', '/etc', '/usr/bin', '/usr/lib', '/usr/libexec', '/boot')))
+# ProtectSystem=full also makes all of these read-only for the Linux service.
+LINUX_READ_ONLY = tuple(map(Path, ('/usr', '/efi')))
 # Names the backup helper uses inside its state directory.
 STATE_NAMES = ('history', 'observer', 'logs', 'status.json', 'backup.lock', 'incidents.jsonl')
 
@@ -186,7 +188,8 @@ def compact_destination(path, layout):
             raise RuntimeError('unprotected path component: ' + str(component))
     resolved = raw.resolve()
     require_protected(resolved)
-    if any(within(resolved, root.resolve()) for root in ARCHIVE_UNSUITABLE):
+    unsuitable = ARCHIVE_UNSUITABLE + (LINUX_READ_ONLY if sys.platform.startswith('linux') else ())
+    if any(within(resolved, root.resolve()) for root in unsuitable):
         raise RuntimeError('compact archive must not be in a temporary or system directory')
     state = layout.state.resolve()
     reserved = [item.resolve() for item in

@@ -12,7 +12,6 @@ import errno
 import fcntl
 import gzip
 import hashlib
-import io
 import json
 import lzma
 import marshal
@@ -99,14 +98,15 @@ def check_stop():
         raise SystemExit(128 + _stop_signal)
 
 
-def run(argv, *, cwd=None, input=None, timeout=120, env=None):
+def run(argv, *, cwd=None, input=None, timeout=120, env=None, output=None):
     # Command errors can contain secret material (age, SQLite, restore input).
     # Return only the command basename and exit code; never raw subprocess output.
     global _active_group
     check_stop()
     with subprocess.Popen(argv, cwd=cwd, env=env, start_new_session=True,
                           stdin=subprocess.PIPE if input is not None else None,
-                          stdout=subprocess.PIPE, stderr=subprocess.PIPE) as child:
+                          stdout=subprocess.PIPE if output is None else output,
+                          stderr=subprocess.PIPE) as child:
         completed = False
         try:
             _active_group = child.pid
@@ -124,6 +124,65 @@ def run(argv, *, cwd=None, input=None, timeout=120, env=None):
             raise BackupError('command failed: %s (exit %s)' %
                               (Path(argv[0]).name, child.returncode))
         return stdout
+
+
+class PipeReader:
+    """A command's output, read piece by piece under one deadline."""
+    def __init__(self, pipe, name, timeout):
+        self.fd = pipe.fileno()
+        self.name = name
+        self.deadline = time.monotonic() + timeout
+
+    def read(self, size):
+        check_stop()
+        remaining = self.deadline - time.monotonic()
+        if remaining <= 0 or not select.select([self.fd], [], [], remaining)[0]:
+            raise BackupError('command timed out: ' + self.name)
+        return os.read(self.fd, size)
+
+
+@contextlib.contextmanager
+def streamed(argv, source, timeout=600):
+    """Run one command on an open file and hand over its output as it arrives.
+
+    The caller must read to the end. Nothing it derived from the output is
+    final until this exits without an error.
+    """
+    global _active_group
+    check_stop()
+    name = Path(argv[0]).name
+    with subprocess.Popen(argv, start_new_session=True, stdin=source,
+                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as child:
+        completed = False
+        try:
+            _active_group = child.pid
+            check_stop()
+            output = PipeReader(child.stdout, name, timeout)
+            try:
+                yield output
+                if output.read(1):
+                    raise BackupError('command output not consumed: ' + name)
+                try:
+                    child.wait(timeout=max(1, output.deadline - time.monotonic()))
+                except subprocess.TimeoutExpired:
+                    raise BackupError('command timed out: ' + name) from None
+            except BackupError:
+                # A command which failed explains whatever was made of its output.
+                child.stdout.close()
+                with contextlib.suppress(subprocess.TimeoutExpired):
+                    if child.wait(timeout=5) > 0:
+                        raise BackupError('command failed: %s (exit %s)' %
+                                          (name, child.returncode)) from None
+                raise
+            check_stop()
+            completed = True
+        finally:
+            _active_group = None
+            if not completed:
+                with contextlib.suppress(PermissionError):
+                    terminate_command_group(child.pid)
+        if child.returncode:
+            raise BackupError('command failed: %s (exit %s)' % (name, child.returncode))
 
 
 def digest(path):
@@ -1343,6 +1402,7 @@ COMPACT_LENGTH = struct.Struct('>I')
 COMPACT_FRAME = struct.Struct('>IQI')  # entry index, file offset, length
 COMPACT_PRESET = 4
 COMPACT_DECODER_MEMORY = 64 * 1024 * 1024
+COMPACT_CHUNK = 1024 * 1024
 COMPACT_MEMORY_LIMIT = 1024 * 1024 * 1024
 COMPACT_MAX_ENTRIES = 65535
 COMPACT_PUSH_BYTES = 4 * 1024 * 1024
@@ -1489,17 +1549,40 @@ def compact_encode(members, fields, previous, key, previous_data=None, limit=COM
     return b''.join(output), pages
 
 
-def compact_decode(data, limit):
-    # Bound both the decoder dictionary and the output of an untrusted stream.
-    decoder = lzma.LZMADecompressor(format=lzma.FORMAT_XZ, memlimit=COMPACT_DECODER_MEMORY)
-    bound = decoded_bound(limit)
-    try:
-        raw = decoder.decompress(data, max_length=bound + 1)
-    except (lzma.LZMAError, EOFError):
-        raise BackupError('COMPACT_SEGMENT_INVALID') from None
-    if not decoder.eof or decoder.unused_data or len(raw) > bound:
-        raise BackupError('COMPACT_SEGMENT_INVALID')
-    return raw
+class SegmentReader:
+    """Decompress one segment as it arrives, bounding dictionary and output."""
+    def __init__(self, source, limit):
+        self.source = source
+        self.decoder = lzma.LZMADecompressor(format=lzma.FORMAT_XZ,
+                                             memlimit=COMPACT_DECODER_MEMORY)
+        self.bound = decoded_bound(limit)
+        self.buffer = bytearray()
+        self.produced = 0
+
+    def read(self, size):
+        """Return size bytes, or fewer only where the segment ends."""
+        while len(self.buffer) < size and not self.decoder.eof:
+            data = b''
+            if self.decoder.needs_input:
+                data = self.source.read(COMPACT_CHUNK)
+                if not data:
+                    raise BackupError('COMPACT_SEGMENT_INVALID')
+            try:
+                block = self.decoder.decompress(data, max_length=COMPACT_CHUNK)
+            except (lzma.LZMAError, EOFError):
+                raise BackupError('COMPACT_SEGMENT_INVALID') from None
+            self.produced += len(block)
+            if self.produced > self.bound:
+                raise BackupError('COMPACT_SEGMENT_INVALID')
+            self.buffer += block
+        result = bytes(self.buffer[:size])
+        del self.buffer[:size]
+        return result
+
+    def finish(self):
+        """Require that nothing follows what has been read."""
+        if self.read(1) or self.decoder.unused_data or self.source.read(1):
+            raise BackupError('COMPACT_SEGMENT_INVALID')
 
 
 def check_origin(origin, previous, first):
@@ -1530,24 +1613,31 @@ class CompactReplay:
         self.origin = None
 
     def apply(self, ciphertext, point, verify='changed'):
-        """verify: 'changed' hashes touched files, 'all' every file, None neither."""
-        compressed = run([self.cfg.get('age', DEFAULT_AGE), '-d', '-i', self.cfg['identity']],
-                         input=ciphertext, timeout=600)
-        raw = compact_decode(compressed, memory_limit(self.cfg))
-        try:
-            self._apply(raw, point, verify)
-        except (KeyError, TypeError, ValueError, IndexError, struct.error, UnicodeError):
-            raise BackupError('COMPACT_SEGMENT_INVALID') from None
+        """verify: 'changed' hashes touched files, 'all' every file, None neither.
+
+        The segment is applied while it is still being decrypted, so a replay
+        which raised holds partial data and must be discarded.
+        """
+        with tempfile.TemporaryFile() as source:  # ciphertext only
+            source.write(ciphertext)
+            source.seek(0)
+            with streamed([self.cfg.get('age', DEFAULT_AGE), '-d', '-i', self.cfg['identity']],
+                          source) as plain:
+                reader = SegmentReader(plain, memory_limit(self.cfg))
+                try:
+                    self._apply(reader, point, verify)
+                except (KeyError, TypeError, ValueError, IndexError, struct.error,
+                        UnicodeError):
+                    raise BackupError('COMPACT_SEGMENT_INVALID') from None
+                reader.finish()
         self.parent = hashlib.sha256(ciphertext).hexdigest()
         self.next += 1
 
-    def _apply(self, raw, point, verify):
-        if not raw.startswith(COMPACT_MAGIC):
+    def _apply(self, reader, point, verify):
+        if reader.read(len(COMPACT_MAGIC)) != COMPACT_MAGIC:
             raise BackupError('COMPACT_SEGMENT_INVALID')
-        offset = len(COMPACT_MAGIC) + COMPACT_LENGTH.size
-        size = COMPACT_LENGTH.unpack_from(raw, len(COMPACT_MAGIC))[0]
-        header = json.loads(raw[offset:offset + size])
-        offset += size
+        size = COMPACT_LENGTH.unpack(reader.read(COMPACT_LENGTH.size))[0]
+        header = json.loads(reader.read(size))
         if header['format'] != COMPACT_FORMAT or header['version'] != 1:
             raise BackupError('COMPACT_FORMAT_UNKNOWN')
         if header['parent'] != self.parent and self.next == self.start > 0 and point.full:
@@ -1572,23 +1662,29 @@ class CompactReplay:
             del self.files[name]
         touched = set()
         for name, (length, sha) in wanted.items():
-            buffer = self.files.setdefault(name, bytearray())
+            buffer = self.files.get(name)
+            if buffer is None:
+                buffer = self.files[name] = bytearray(length)
             if len(buffer) != length or self.digests.get(name) != sha:
                 touched.add(name)
             del buffer[length:]
-            buffer.extend(bytes(length - len(buffer)))
+            while len(buffer) < length:
+                buffer += bytes(min(COMPACT_CHUNK, length - len(buffer)))
         last = (-1, -1)
-        while offset < len(raw):
-            number, start, count = COMPACT_FRAME.unpack_from(raw, offset)
-            offset += COMPACT_FRAME.size
+        while True:
+            frame = reader.read(COMPACT_FRAME.size)
+            if not frame:
+                break
+            number, start, count = COMPACT_FRAME.unpack(frame)
             name, length = entries[number][:2]
             if ((number, start) <= last or name not in wanted or start % COMPACT_PAGE
-                    or not 0 < count <= COMPACT_PAGE or start + count > length
-                    or offset + count > len(raw)):
+                    or not 0 < count <= COMPACT_PAGE or start + count > length):
                 raise BackupError('COMPACT_SEGMENT_INVALID')
-            self.files[name][start:start + count] = raw[offset:offset + count]
+            piece = reader.read(count)
+            if len(piece) != count:
+                raise BackupError('COMPACT_SEGMENT_INVALID')
+            self.files[name][start:start + count] = piece
             touched.add(name)
-            offset += count
             last = (number, start)
         for name in (wanted if verify == 'all' else touched if verify else ()):
             if hashlib.sha256(self.files[name]).hexdigest() != wanted[name][1]:
@@ -1922,9 +2018,9 @@ class LegacyHistory:
         self.cfg = cfg
         self.repo = Path(repo)
 
-    def git(self, *args):
+    def git(self, *args, output=None):
         return run([self.cfg.get('git', '/usr/bin/git'), '-c', 'core.hooksPath=/dev/null',
-                    '-C', str(self.repo), *args],
+                    '-C', str(self.repo), *args], output=output,
                    env=dict(git_environment(self.cfg), GIT_OPTIONAL_LOCKS='0'))
 
     def revisions(self, tip=None):
@@ -1936,46 +2032,73 @@ class LegacyHistory:
             raise BackupError('MIGRATION_SOURCE_NOT_LINEAR')
         return revisions
 
-    def snapshot(self, revision):
-        """Decrypt one original snapshot through pipes; nothing reaches disk."""
+    def snapshot(self, revision, keep=True):
+        """Check one original snapshot as it is decrypted; no plaintext reaches disk.
+
+        Returns its members and each file's SHA-256. Without keep, contents are
+        only hashed a block at a time and no members are returned.
+        """
         limit = memory_limit(self.cfg)
-        plain = run([self.cfg.get('age', DEFAULT_AGE), '-d', '-i', self.cfg['identity']],
-                    input=self.git('cat-file', 'blob', revision + ':vault.tar.age'), timeout=600)
-        members, directories, total = [], set(), 0
-        stream = gzip.GzipFile(fileobj=io.BytesIO(plain))
-        try:
-            with tarfile.open(fileobj=stream, mode='r|') as archive:
-                for member in archive:
-                    if not (member.isfile() or member.isdir()):
-                        raise BackupError('UNSAFE_ARCHIVE_MEMBER')
-                    check_member_name(member.name, directories)
-                    total += member.size
-                    if total > limit or len(members) >= COMPACT_MAX_ENTRIES:
-                        raise BackupError('COMPACT_MEMORY_LIMIT')
-                    if member.isdir():
-                        data = None
-                        directories.add(member.name)
-                    else:
-                        data = archive.extractfile(member).read()
-                    members.append(Member(member.name, data, member.mode, member.uid,
-                                          member.gid, member.mtime))
-            tail = 0
-            while True:  # reaching the end makes gzip check its trailer
-                block = stream.read(1024 * 1024)
-                if not block:
-                    break
-                tail += len(block)
-                if tail > 1024 * 1024:
-                    raise BackupError('UNSAFE_ARCHIVE_MEMBER')
-        except (tarfile.TarError, EOFError, zlib.error):
-            raise BackupError('ORIGINAL_ARCHIVE_INVALID') from None
-        digests = {m.name: None if m.data is None else hashlib.sha256(m.data).hexdigest()
-                   for m in members}
-        if len(digests) != len(members):
+        members, digests, directories, total, count, manifest = [], {}, set(), 0, 0, b''
+        with tempfile.TemporaryFile() as source:  # ciphertext only
+            self.git('cat-file', 'blob', revision + ':vault.tar.age', output=source)
+            source.seek(0)
+            with streamed([self.cfg.get('age', DEFAULT_AGE), '-d', '-i', self.cfg['identity']],
+                          source) as plain:
+                try:
+                    stream = gzip.GzipFile(fileobj=plain)
+                    with tarfile.open(fileobj=stream, mode='r|') as archive:
+                        for member in archive:
+                            if not (member.isfile() or member.isdir()) or member.size < 0:
+                                raise BackupError('UNSAFE_ARCHIVE_MEMBER')
+                            check_member_name(member.name, directories)
+                            total += member.size
+                            count += 1
+                            if total > limit or count > COMPACT_MAX_ENTRIES:
+                                raise BackupError('COMPACT_MEMORY_LIMIT')
+                            data = sha = None
+                            if member.isdir():
+                                directories.add(member.name)
+                            else:
+                                named = member.name == 'vault/backup-manifest.json'
+                                if keep or named:
+                                    data = bytearray(member.size)
+                                sha = self.read_member(archive.extractfile(member),
+                                                       member.size, data)
+                                if named:
+                                    manifest = data
+                            digests[member.name] = sha
+                            if keep:
+                                members.append(Member(member.name, data, member.mode,
+                                                      member.uid, member.gid, member.mtime))
+                    tail = 0
+                    while True:  # reaching the end makes gzip check its trailer
+                        block = stream.read(COMPACT_CHUNK)
+                        if not block:
+                            break
+                        tail += len(block)
+                        if tail > COMPACT_CHUNK:
+                            raise BackupError('UNSAFE_ARCHIVE_MEMBER')
+                except (tarfile.TarError, EOFError, zlib.error, gzip.BadGzipFile):
+                    raise BackupError('ORIGINAL_ARCHIVE_INVALID') from None
+        if len(digests) != count:
             raise BackupError('UNSAFE_ARCHIVE_MEMBER')
-        manifest = next((m.data for m in members if m.name == 'vault/backup-manifest.json'), None)
-        check_manifest(manifest or b'', digests)
+        check_manifest(manifest, digests)
         return members, digests
+
+    @staticmethod
+    def read_member(handle, size, data):
+        """Hash one file's contents, filling data (preallocated) when given."""
+        hasher, at = hashlib.sha256(), 0
+        while at < size:
+            block = handle.read(min(COMPACT_CHUNK, size - at))
+            if not block:
+                raise BackupError('ORIGINAL_ARCHIVE_INVALID')
+            hasher.update(block)
+            if data is not None:
+                data[at:at + len(block)] = block
+            at += len(block)
+        return hasher.hexdigest()
 
 
 def disk_allocated(path):
@@ -2098,7 +2221,7 @@ def compact_verify(cfg, path, *, tip=None, source_repo=None, source_tip=None,
         replay.check_manifest()
         hashes += len(replay.digests)
         if point.number < len(revisions):
-            original = source.snapshot(point.origin)[1]  # digests only; members are freed
+            original = source.snapshot(point.origin, keep=False)[1]
             if replay.digests != {n: d for n, d in original.items() if d is not None}:
                 raise BackupError('COMPACT_FILE_HASH_MISMATCH')
             compared += len(replay.digests)

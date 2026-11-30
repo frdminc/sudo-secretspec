@@ -204,11 +204,17 @@ backups stay stopped until the options are removed or the migration is finished.
 | `compact_archive` | New dedicated directory. Ongoing capture writes here and leaves the original history alone. | unset |
 | `compact_remote` | New bare mirror for the compact archive. It must differ from `remote`; without it there is no replication. | unset |
 | `compact_push_batch_bytes` | Ciphertext grouped into one catch-up push. A larger single segment is pushed alone. | 4 MiB |
-| `compact_memory_limit_bytes` | Largest total file size of one point held in memory. | 1 GiB |
+| `compact_memory_limit_bytes` | Largest total file size of one point. Capture, migration, restore and verification refuse more (see Memory use). | 1 GiB |
+| `compact_checkpoint_points` | Write a self-contained full point after this many points. `0` disables. | 1024 |
+| `compact_checkpoint_bytes` | Write one after this much delta ciphertext. `0` disables. | 256 MiB |
+| `compact_scrub_interval_seconds` | How often every stored object is checked against its id. `0` disables. | 86400 |
 | `min_change_interval_seconds` | Minimum spacing between change-triggered captures, grouping frequent small writes into one point. Hourly capture is unaffected. | 0 |
 
 The directory's parent must be owned by the executing user and not writable by
-others. A directory holding anything else is refused. The mirror needs the same
+others, and no other user may be able to replace any directory above it. A
+directory holding anything else is refused. The installer and the NixOS module
+also refuse temporary directories and directories the service cannot write, such
+as `/usr` and `/efi` on Linux. The mirror needs the same
 append-only settings as the original one (no deletes, no non-fast-forward
 updates, automatic maintenance off), and its SSH restriction must allow the new
 repository path.
@@ -245,7 +251,12 @@ temporary copy is removed.
 
 To switch: stop the backup service, run `compact-migrate` once more, verify, add
 `compact_archive` (and `compact_remote`) to the configuration, then start the
-service. Keep the original history until both compact copies have passed restores
+service. Capture refuses to start over full-format history which the archive does
+not hold completely: `COMPACT_MIGRATION_REQUIRED` for an empty archive,
+`COMPACT_MIGRATION_STALE` when the history is newer than the last migrated point.
+Run `compact-migrate` again in either case. The first point captured into a
+migrated archive is a full one, so allow space for it locally and on the mirror.
+Keep the original history until both compact copies have passed restores
 and removal has been approved separately. Removing the two keys returns to the
 original format with a fresh snapshot. Once an archive has captured its own
 points, `compact-migrate` cannot add later original points to it. Those stay
@@ -260,7 +271,10 @@ sudo /usr/bin/python3 -I "$helper" restore COMMIT /var/db/sudo-secretspec-recove
 ```
 
 With `compact_archive` configured, `sudo-secretspec backup restore` finds the
-commit there and falls back to the original history for points never migrated.
+commit there and falls back to the original history if the archive cannot restore
+it. The result then says `"source": "original_history"` and carries the archive's
+error as `compact_error`; treat that error as damage to investigate unless the
+point was simply never migrated.
 `--repo` accepts a recovered compact mirror. `compact-list` prints each point's
 compact and original commit ids. A restored point has the same files, modes and
 owners as an original restore, passes the same manifest, database and audit
@@ -278,6 +292,20 @@ checks, and keeps any historical audit anchor.
   trusted commit id. `--tip COMMIT` restores from that exact history.
 - Later points depend on every earlier segment back to the last full one. One
   damaged segment makes them unrecoverable from that copy; recover from the other.
+  Periodic full points bound that range. A restore which starts at a full point
+  whose predecessor is damaged succeeds and reports `damaged_before_point`. Each
+  full point is about the size of a compressed vault, so frequent ones can use
+  more space than the changes between them.
+- Before appending or mirroring, capture checks that the newest segment is the one
+  it published. If it is damaged, a full point is written even when the vault is
+  unchanged (`COMPACT_HEAD_DAMAGED`, `COMPACT_FULL_CHECKPOINT`). The daily check of
+  all stored objects reports `COMPACT_SCRUB_FAILED` and asks for one full point;
+  it cannot check decryption or file contents, which `compact-verify` does.
+- A mirror only receives commits the writer published. Otherwise the health status
+  shows `mirror_error` with `COMPACT_ARCHIVE_DIVERGED`, `COMPACT_HEAD_DAMAGED` or
+  `COMPACT_SEGMENT_MISSING`. `COMPACT_PUBLISH_FAILED` (often a full disk) is not
+  retried until the next capture, and `COMPACT_REPACK_FAILED` means a published
+  point could not yet be packed. `OUT_OF_MEMORY` reports a capture which ran out.
 - Capture needs only the recipient. It keeps `writer-state.json` in the archive
   directory: keyed digests of each page, readable by root only and never pushed.
   If it is lost, the next point is a full one (`COMPACT_FULL_CHECKPOINT`
@@ -286,7 +314,26 @@ checks, and keeps any historical audit anchor.
   needs an operator.
 - Restore replays segments in order, so it takes longer for later points.
 - Capture uses the same short-lived, root-only plaintext staging as the original
-  format. Migration and verification without `--workdir` write no plaintext.
+  format. Migration and verification without `--workdir` write no plaintext; they
+  and restore use unnamed temporary files for ciphertext only. Staging left by a
+  killed run is removed by the next capture (`STAGING_REMOVED`).
+
+### Memory use (0.21.1-sudo.11+)
+
+Restore and verification hold the files of one recovery point in memory and read
+everything else a block at a time. Migration holds the current and the previous
+point. Peak resident memory, including child commands, measured on twelve points
+of a synthetic 123 MiB database:
+
+| Command | Linux | macOS |
+|---|---|---|
+| Compact restore | 189 MiB | 256 MiB |
+| `compact-verify`, with or without `--source-repo` and `--workdir` | 189 MiB | 258 MiB |
+| `compact-migrate` | 339 MiB | 1.7 GiB |
+| Original-format restore | 94 MiB | 138 MiB |
+
+Expect these to grow with the size of a point. On macOS, allow well over ten
+times the vault size for migration.
 
 ## Isolated recovery (0.21.1-sudo.6+)
 

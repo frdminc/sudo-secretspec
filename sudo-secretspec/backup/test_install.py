@@ -474,6 +474,18 @@ class CompactSandbox(Sandbox):
         return ARGS + ['--age', str(self.root / 'age'),
                        '--age-keygen', str(self.root / 'age-keygen')], layout
 
+    def test_read_only_system_roots_depend_on_the_platform(self):
+        layout = self.route('darwin')[1]
+        for path in ('/usr/local/ssb-archive-test', '/efi/ssb-archive-test'):
+            with self.subTest(path):
+                self.patch('ARCHIVE_UNSUITABLE', ())
+                self.patch('sys.platform', 'linux')
+                with self.assertRaisesRegex(RuntimeError, 'temporary or system directory'):
+                    install.compact_destination(path, layout)
+        self.patch('sys.platform', 'darwin')
+        self.assertEqual(install.compact_destination('/usr/local/ssb-archive-test', layout),
+                         Path('/usr/local/ssb-archive-test').resolve())
+
     def forget(self):
         self.commands.clear()
         self.writes.clear()

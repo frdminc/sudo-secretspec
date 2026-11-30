@@ -10,6 +10,8 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import time
+import tracemalloc
 import unittest
 from unittest.mock import patch
 import uuid
@@ -630,15 +632,26 @@ class SegmentTests(unittest.TestCase):
             with self.assertRaises(backup.BackupError, msg=name):
                 backup.check_member_name(name, {'vault'})
 
+    def decode(self, data):
+        reader = backup.SegmentReader(io.BytesIO(data), 1024)
+        result = bytearray()
+        for block in iter(lambda: reader.read(7), b''):
+            result += block
+        reader.finish()
+        return bytes(result)
+
     def test_decoder_bounds_and_trailing_data(self):
         compressed = backup.lzma.compress(bytes(64))
-        self.assertEqual(backup.compact_decode(compressed, 1024), bytes(64))
-        for data in (compressed + b'x', compressed[:-3], b'not xz'):
+        self.assertEqual(self.decode(compressed), bytes(64))
+        for data in (compressed + b'x', compressed[:-3], b'not xz', b''):
             with self.assertRaisesRegex(backup.BackupError, 'SEGMENT_INVALID'):
-                backup.compact_decode(data, 1024)
+                self.decode(data)
+        with patch.object(backup, 'decoded_bound', lambda limit: 63):
+            with self.assertRaisesRegex(backup.BackupError, 'SEGMENT_INVALID'):
+                self.decode(compressed)
         with patch.object(backup, 'COMPACT_DECODER_MEMORY', 1024):
             with self.assertRaisesRegex(backup.BackupError, 'SEGMENT_INVALID'):
-                backup.compact_decode(compressed, 1024)
+                self.decode(compressed)
 
     def test_page_index_finds_exact_changes(self):
         old = bytearray(os.urandom(3 * backup.COMPACT_BLOCK + 100))
@@ -937,9 +950,10 @@ class MigrationResumeTests(CompactCase):
 
         earlier = []
 
-        def watched(source, revision):
+        def watched(source, revision, keep=True):
             self.assertEqual([r for r in earlier if r() is not None], [])
-            members, digests = real(source, revision)
+            members, digests = real(source, revision, keep=keep)
+            self.assertEqual(bool(members), keep)  # verification keeps no contents
             members = Members(members)
             earlier.append(weakref.ref(members))
             return members, digests
@@ -950,6 +964,249 @@ class MigrationResumeTests(CompactCase):
             backup.compact_verify(self.cfg, self.archive, source_repo=source, emit=lambda _: None)
         self.assertEqual(len(earlier), 8)
 
+
+
+class BoundedMemoryTests(CompactCase):
+    SIZE = 16 * 1024 * 1024
+    ALLOWANCE = 10 * 1024 * 1024
+
+    def peak(self, action):
+        tracemalloc.start()
+        try:
+            action()
+            return tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+
+    def test_verify_and_restore_hold_one_copy_of_a_point(self):
+        (self.vault / 'large.bin').write_bytes(os.urandom(self.SIZE))
+        commits = self.legacy(2)
+        self.migrate()
+        history = self.root / 'backup state' / 'history'
+        verify = self.peak(lambda: backup.compact_verify(
+            self.cfg, self.archive, source_repo=history, emit=lambda _: None))
+        # One point's files, plus the compressed copy of a full segment.
+        self.assertLess(verify, 2 * self.SIZE + self.ALLOWANCE)
+        source = backup.LegacyHistory(self.cfg, history)
+        hashed = self.peak(lambda: source.snapshot(commits[-1], keep=False))
+        self.assertLess(hashed, self.ALLOWANCE)
+        restored = self.peak(lambda: self.restore(commits[-1], archive=self.archive))
+        self.assertLess(restored, 2 * self.SIZE + self.ALLOWANCE)
+
+
+class StreamedCommandTests(unittest.TestCase):
+    """No age executable needed."""
+    def consume(self, argv, read=True, timeout=30):
+        result = bytearray()
+        with open(__file__, 'rb') as source:
+            with backup.streamed(argv, source, timeout=timeout) as output:
+                if read:
+                    for block in iter(lambda: output.read(4096), b''):
+                        result += block
+        return bytes(result)
+
+    def test_output_arrives_whole(self):
+        self.assertEqual(self.consume(['/bin/cat']), Path(__file__).read_bytes())
+
+    def test_failure_and_unread_output_are_errors(self):
+        with self.assertRaisesRegex(backup.BackupError, r'command failed: sh \(exit 7\)'):
+            self.consume(['/bin/sh', '-c', 'echo partial; exit 7'])
+        with self.assertRaisesRegex(backup.BackupError, 'not consumed'):
+            self.consume(['/bin/cat'], read=False)
+
+    def test_failed_command_explains_the_readers_error(self):
+        with open(__file__, 'rb') as source:
+            with self.assertRaisesRegex(backup.BackupError, r'command failed: sh \(exit 3\)'):
+                with backup.streamed(['/bin/sh', '-c', 'exit 3'], source) as output:
+                    output.read(1)
+                    raise backup.BackupError('COMPACT_SEGMENT_INVALID')
+
+    def test_readers_error_survives_a_healthy_command(self):
+        with open(os.devnull, 'rb') as source:
+            with self.assertRaisesRegex(backup.BackupError, 'COMPACT_MEMORY_LIMIT'):
+                with backup.streamed(['/bin/sh', '-c', 'exec cat /dev/zero'], source) as output:
+                    output.read(1)
+                    raise backup.BackupError('COMPACT_MEMORY_LIMIT')
+        self.assertIsNone(backup._active_group)
+
+    def test_silent_command_times_out(self):
+        started = time.monotonic()
+        with self.assertRaisesRegex(backup.BackupError, 'command timed out: sh'):
+            self.consume(['/bin/sh', '-c', 'exec sleep 30'], timeout=0.3)
+        self.assertLess(time.monotonic() - started, 10)
+        self.assertIsNone(backup._active_group)
+
+
+class ReviewRegressionTests(CompactCase):
+    """Points stay restorable, damage is reported and plaintext does not linger."""
+    def native(self, cfg=None, change=True):
+        if change:
+            self.event()
+        instance = backup.Backup(cfg or self.compact_cfg())
+        self.assertTrue(instance.once(), instance.status)
+        return instance
+
+    def failed(self, cfg=None):
+        instance = backup.Backup(cfg or self.compact_cfg())
+        self.assertFalse(instance.once())
+        return instance.status['capture_error']
+
+    def codes(self):
+        path = self.root / 'backup state' / 'incidents.jsonl'
+        return [json.loads(line)['code'] for line in path.read_text().splitlines()]
+
+    def full(self):
+        return [point.full for point in self.points()]
+
+    def damage(self, commit):
+        blob = self.git('rev-parse', commit + ':segment.age').decode().strip()
+        path = self.archive / 'repo.git' / 'objects' / blob[:2] / blob[2:]
+        path.chmod(0o600)
+        path.write_bytes(b'damaged')
+
+    def test_writer_refuses_what_restore_would_refuse(self):
+        head = self.native().status['commit']
+        for name, value in (('COMPACT_MAX_ENTRIES', 3), ('decoded_bound', lambda limit: 64)):
+            with self.subTest(name), patch.object(backup, name, value):
+                self.event()
+                self.assertRegex(self.failed(), 'COMPACT_(SEGMENT_INVALID|MEMORY_LIMIT)')
+        (self.vault / 'secretspec.toml').chmod(0o4600)
+        self.assertEqual(self.failed(), 'VAULT_METADATA_INVALID')
+        self.assertEqual([p.commit for p in self.points()], [head])
+
+    def test_damaged_head_gets_a_standalone_checkpoint(self):
+        self.native()
+        head = self.native().status['commit']
+        self.damage(head)
+        latest = self.native(change=False).status['commit']  # the vault did not change
+        self.assertNotEqual(latest, head)
+        self.assertEqual(self.full(), [True, False, True])
+        self.assertIn('COMPACT_HEAD_DAMAGED', self.codes())
+        self.assertIn('COMPACT_FULL_CHECKPOINT', self.codes())
+        destination = self.root / 'after damage'
+        result = backup.restore_revision(self.compact_cfg(), latest, destination)
+        self.assertEqual(result['damaged_before_point'], 2)
+        self.assertEqual((destination / 'extra dir' / 'large file.bin').read_bytes(), bytes(self.blob))
+
+    def test_checkpoints_follow_the_point_and_byte_cadence(self):
+        for _ in range(5):
+            self.native(self.compact_cfg(compact_checkpoint_points=2))
+        self.assertEqual(self.full(), [True, False, True, False, True])
+        for _ in range(3):
+            self.native(self.compact_cfg(compact_checkpoint_bytes=1))
+        self.assertEqual(self.full()[5:], [False, True, False])
+
+    def test_scrub_finds_old_damage_and_asks_for_a_checkpoint(self):
+        cfg = self.compact_cfg(compact_scrub_interval_seconds=0.001)
+        first = self.native(cfg).status['commit']
+        self.native(cfg)
+        self.damage(first)
+        self.assertEqual(self.native(cfg).status['scrub_error'], 'COMPACT_SCRUB_FAILED')
+        self.native(cfg, change=False)
+        self.assertTrue(self.points()[-1].full)
+
+    def test_sizes_are_recorded_for_each_point(self):
+        self.native()
+        self.assertGreater(self.points()[0].bytes, len(self.blob))
+
+    def test_capture_refuses_unmigrated_and_newer_full_history(self):
+        self.legacy(2)
+        self.assertEqual(self.failed(), 'COMPACT_MIGRATION_REQUIRED')
+        self.migrate()
+        self.legacy(1, first=2)
+        self.assertEqual(self.failed(), 'COMPACT_MIGRATION_STALE')
+        self.assertEqual(len(self.points()), 2)
+        self.migrate()
+        self.native()
+        self.assertEqual(len(self.points()), 4)
+
+    def test_mirror_receives_only_what_the_writer_published(self):
+        remote = self.root / 'review mirror.git'
+        subprocess.run(['git', 'init', '--bare', '--initial-branch=main', str(remote)],
+                       check=True, capture_output=True)
+        cfg = self.compact_cfg(compact_remote=str(remote))
+        instance = self.native(cfg)
+        published = instance.status['commit']
+        tree = self.git('rev-parse', published + '^{tree}').decode().strip()
+        foreign = self.git('commit-tree', tree, '-p', published, '-m', 'foreign').decode().strip()
+        self.git('update-ref', 'refs/heads/main', foreign)
+        instance.replicate()
+        self.assertEqual(instance.status['mirror_error'], 'COMPACT_ARCHIVE_DIVERGED')
+        self.assertEqual(self.git('rev-parse', 'main', repo=remote).decode().strip(), published)
+        self.assertEqual(instance.status['commit'], published)
+
+    def test_default_restore_falls_back_to_the_original_history(self):
+        commits = self.legacy(2)
+        self.migrate()
+        expected = self.restore(commits[-1])
+        shutil.rmtree(self.archive / 'repo.git' / 'objects' / 'pack')  # migrated points are packed
+        destination = self.root / 'fallback'
+        result = backup.restore_revision(self.compact_cfg(), commits[-1], destination)
+        self.assertEqual(result['source'], 'original_history')
+        self.assertIn('compact_error', result)
+        self.assertEqual(self.tree(destination), expected)
+
+    def test_missing_backlog_segment_is_named(self):
+        remote = self.root / 'review mirror.git'
+        subprocess.run(['git', 'init', '--bare', '--initial-branch=main', str(remote)],
+                       check=True, capture_output=True)
+        first = self.native().status['commit']
+        self.native()
+        self.native()
+        self.damage(first)
+        blob = self.git('rev-parse', first + ':segment.age').decode().strip()
+        (self.archive / 'repo.git' / 'objects' / blob[:2] / blob[2:]).unlink()
+        instance = backup.Backup(self.compact_cfg(compact_remote=str(remote)))
+        instance.init_repo()
+        instance.replicate()
+        self.assertEqual(instance.status['mirror_error'], 'COMPACT_SEGMENT_MISSING')
+
+    def test_failed_publication_is_not_retried_and_leaves_nothing(self):
+        head = self.native().status['commit']
+        before = sorted((self.archive / 'repo.git' / 'objects').rglob('*'))
+        self.event()
+        with patch.object(backup.CompactArchive, 'publish',
+                          side_effect=backup.BackupError('command failed: git (exit 128)')) as publish:
+            self.assertEqual(self.failed(), 'COMPACT_PUBLISH_FAILED')
+        self.assertEqual(publish.call_count, 1)
+        after = sorted((self.archive / 'repo.git' / 'objects').rglob('*'))
+        self.assertEqual([p for p in after if p.is_file()], [p for p in before if p.is_file()])
+        self.assertEqual(self.points()[-1].commit, head)
+        self.native()
+
+    def test_running_out_of_memory_is_recorded(self):
+        with patch.object(backup, 'image_members', side_effect=MemoryError):
+            self.assertEqual(self.failed(), 'OUT_OF_MEMORY')
+        self.assertIn('OUT_OF_MEMORY', self.codes())
+
+    def test_staging_of_killed_runs_is_removed_and_live_staging_kept(self):
+        parent = self.root / 'restore parent'
+        parent.mkdir(mode=0o700)
+        cfg = self.compact_cfg()
+        self.native(cfg)
+        state = self.root / 'backup state'
+        abandoned = parent / '.restore-abandoned'
+        abandoned.mkdir(mode=0o700)
+        (abandoned / 'plaintext').write_bytes(SECRET)
+        (state / 'staging').mkdir(mode=0o700, exist_ok=True)
+        (state / 'staging' / abandoned.name).write_text(str(abandoned))
+        (state / '.capture-abandoned').mkdir(mode=0o700)
+        with backup.private_staging(cfg, parent, '.verify-') as live:
+            self.native(cfg)
+            self.assertTrue(live.is_dir())
+        self.assertFalse(abandoned.exists())
+        self.assertFalse((state / '.capture-abandoned').exists())
+        self.assertIn('STAGING_REMOVED', self.codes())
+        self.assertEqual(list((state / 'staging').iterdir()), [])
+
+    def test_replaceable_ancestor_receives_no_plaintext(self):
+        commit = self.native().status['commit']
+        open_directory = self.root / 'open'
+        (open_directory / 'inner').mkdir(parents=True, mode=0o700)
+        open_directory.chmod(0o777)
+        with self.assertRaisesRegex(backup.BackupError, 'PARENT_NOT_PROTECTED'):
+            backup.restore_revision(self.compact_cfg(), commit, open_directory / 'inner' / 'out')
+        self.assertEqual(list((open_directory / 'inner').iterdir()), [])
 
 if __name__ == '__main__':
     unittest.main()

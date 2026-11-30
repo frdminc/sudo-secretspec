@@ -139,6 +139,27 @@ let
     && builtins.match "[A-Za-z][A-Za-z0-9+.-]*://[^/@]*:[^/]*@.*" url == null
     && builtins.match "[Hh][Tt][Tt][Pp][Ss]?://[^/]*@.*" url == null;
 
+  # Where a compact archive may not be: volatile, read-only for the sandboxed
+  # service, or inside what the full format and the keys already use.
+  archiveForbidden = [
+    "${stateDir}/history"
+    "${stateDir}/observer"
+    keyDir
+    "/tmp"
+    "/var/tmp"
+    "/run"
+    "/var/run"
+    "/dev"
+    "/proc"
+    "/sys"
+    "/home"
+    "/root"
+    "/etc"
+    "/usr"
+    "/boot"
+    "/efi"
+  ];
+
   # A directory of its own: durable, writable by the sandboxed service, and
   # apart from the vault, the keys and the full-format history.
   dedicatedArchive =
@@ -157,22 +178,7 @@ let
       keyDir
       healthDir
     ])
-    && !(lib.any inside [
-      "${stateDir}/history"
-      "${stateDir}/observer"
-      keyDir
-      "/tmp"
-      "/var/tmp"
-      "/run"
-      "/dev"
-      "/proc"
-      "/sys"
-      "/home"
-      "/root"
-      "/etc"
-      "/usr"
-      "/boot"
-    ]);
+    && !(lib.any inside archiveForbidden);
 in
 {
   options.services.sudo-secretspec.backup = {
@@ -502,6 +508,21 @@ in
 
             # A rebuild never changes the format of existing history by itself.
             archive=${lib.escapeShellArg compact.archive}
+            # The same places again, after following links on this host.
+            resolved=$(realpath -m -- "$archive")
+            for root in ${lib.escapeShellArgs archiveForbidden} ${lib.escapeShellArg cfg.vault}; do
+              [[ $resolved != "$root" && $resolved != "$root"/* ]] \
+                || fail "compact archive $archive resolves into $root"
+            done
+            for item in ${lib.escapeShellArgs [ stateDir cfg.vault keyDir healthDir ]}; do
+              [[ $(realpath -m -- "$item")/ != "''${resolved%/}"/* ]] \
+                || fail "compact archive $archive resolves to a directory holding $item"
+            done
+            existing=$resolved
+            while [[ ! -e $existing ]]; do existing=''${existing%/*}; existing=''${existing:-/}; done
+            case $(stat -f -c %T -- "$existing") in
+              tmpfs | ramfs) fail "compact archive $archive is on a memory filesystem" ;;
+            esac
             if [[ -e ${stateDir}/history ]]; then
               jq -e '.complete == true' "$archive/migration.json" >/dev/null 2>&1 \
                 || fail "full-format history exists and $archive holds no completed migration of it; remove backup.compact, run compact-migrate (see BACKUPS.md), then enable it"

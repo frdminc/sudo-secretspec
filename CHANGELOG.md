@@ -23,6 +23,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   on the mirror, and refuses a different destination before changing anything.
   On NixOS a host with full-format history must complete `compact-migrate` before
   the compact options take effect.
+- Compact backups (0.21.1-sudo.11+) check the newest segment before appending or
+  mirroring, write periodic and recovery full points, check stored objects daily,
+  refuse to start over unmigrated or newer full-format history, and remove
+  plaintext staging left by interrupted runs. A default restore falls back to the
+  original history and says so. Archive paths the service cannot write, volatile
+  ones and ones below a directory others can replace are refused. Restore,
+  verification and migration decrypt and read archives a block at a time, which
+  sharply lowers their peak memory use.
 - Vault backups have an optional compact archive (downstream 0.21.1-sudo.11+).
   Each recovery point stores only the changed pages, compressed and encrypted to
   the recovery recipient. New commands migrate the existing history into a new
