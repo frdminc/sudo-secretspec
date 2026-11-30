@@ -137,12 +137,20 @@ impl SqliteProvider {
     fn restrict_file(path: &Path) -> Result<()> {
         use std::os::unix::fs::PermissionsExt;
 
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).map_err(|error| {
-            operation_error(format!(
-                "failed to restrict permissions for sqlite database '{}': {error}",
-                path.display()
-            ))
-        })
+        std::fs::metadata(path)
+            .and_then(|info| {
+                if info.permissions().mode() & 0o7777 == 0o600 {
+                    Ok(())
+                } else {
+                    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+                }
+            })
+            .map_err(|error| {
+                operation_error(format!(
+                    "failed to restrict permissions for sqlite database '{}': {error}",
+                    path.display()
+                ))
+            })
     }
 
     #[cfg(not(unix))]
@@ -151,7 +159,7 @@ impl SqliteProvider {
     }
 
     /// Opens the database, creating its parent directory and schema on first
-    /// use. Every open re-asserts `0600` permissions on the file, in case it
+    /// use. Every open checks for `0600` permissions and fixes the mode if it
     /// pre-existed with looser ones.
     fn connection(&self) -> Result<Connection> {
         if let Some(parent) = self.config.path.parent()
@@ -1329,6 +1337,28 @@ mod tests {
 
         let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reopening_a_private_database_preserves_ctime_and_repairs_loose_mode() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join("secrets.db");
+        let provider = provider(path.clone());
+        drop(provider.connection().unwrap());
+        let before = std::fs::metadata(&path).unwrap();
+        drop(provider.connection().unwrap());
+        let after = std::fs::metadata(&path).unwrap();
+        assert_eq!(
+            (before.ctime(), before.ctime_nsec()),
+            (after.ctime(), after.ctime_nsec())
+        );
+
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+        drop(provider.connection().unwrap());
+        assert_eq!(std::fs::metadata(path).unwrap().mode() & 0o7777, 0o600);
     }
 
     #[test]

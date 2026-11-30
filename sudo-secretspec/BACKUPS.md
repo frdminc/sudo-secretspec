@@ -211,6 +211,12 @@ backups stay stopped until the options are removed or the migration is finished.
 | `min_change_interval_seconds` | Minimum spacing between change-triggered captures, grouping frequent small writes into one point. Hourly capture is unaffected. | 0 |
 | `audit_batch_seconds` (0.21.1-sudo.11+) | Maximum seconds from the first pending audit-only change to a capture attempt (0–300). Other changes inside the backed-up vault, including secrets and `secretspec.toml`, trigger a prompt capture. The next point includes all committed audit rows since the previous point. Set `min_change_interval_seconds` to 0 when enabling this option. | 0 |
 
+Managed reads may append to both the SQLite audit ledger and
+`.state/secretspec/audit.log`. These writes share one audit window. Some engines
+also reset permissions on `secrets.db` during a read. When only its change time
+moves, the watcher checks up to 1 MiB against the last capture. A larger file,
+a failed check, or different content triggers a prompt capture.
+
 The directory's parent must be owned by the executing user and not writable by
 others, and no other user may be able to replace any directory above it. A
 directory holding anything else is refused. The installer and the NixOS module

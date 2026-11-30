@@ -135,6 +135,54 @@ class WatchSchedulerTests(unittest.TestCase):
             self.assertFalse(backup.only_audit_changed(old, {**recent, **changed}))
         self.assertFalse(backup.only_audit_changed(old, {'.': root}))
 
+    def test_managed_read_defers_only_when_secret_bytes_still_match(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(backup.os, 'geteuid', return_value=1000):
+            vault = Path(tmp)
+            secret = vault / 'secrets.db'
+            secret.write_bytes(b'synthetic-before')
+            log = vault / '.state/secretspec/audit.log'
+            log.parent.mkdir(parents=True)
+            log.write_text('test')
+            audit = vault / 'broker-audit.sqlite3'
+            audit.touch()
+            def inventory():
+                return {str(path.relative_to(vault)): backup.metadata(path.lstat())
+                        for path in (vault, secret, log, audit) if path.exists()}
+            cfg = {'vault': tmp}
+            original = inventory()
+            fingerprint = backup.small_secret_db_digest(cfg, original['secrets.db'])
+            def can_wait():
+                return backup.only_audit_changed(original, inventory(), cfg=cfg,
+                                                 secret_digest=fingerprint)
+            self.assertIsNotNone(fingerprint)
+            secret.chmod(secret.stat().st_mode)
+            with log.open('a') as handle:
+                handle.write(' synthetic read')
+            self.assertTrue(can_wait())
+
+            # A same-size write followed by restoring the original mtime is urgent.
+            secret.write_bytes(b'synthetic-edited')
+            os.utime(secret, ns=(secret.stat().st_atime_ns, original['secrets.db']['mtime_ns']))
+            self.assertFalse(can_wait())
+
+            original = inventory()
+            fingerprint = backup.small_secret_db_digest(cfg, original['secrets.db'])
+            log.write_text('')
+            self.assertFalse(can_wait())
+            log.unlink()
+            self.assertFalse(can_wait())
+
+    def test_large_or_unstable_secret_database_has_no_compatibility_digest(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(backup.os, 'geteuid', return_value=1000):
+            path = Path(tmp) / 'secrets.db'
+            path.touch()
+            old = backup.metadata(path.lstat())
+            with path.open('wb') as handle:
+                handle.truncate(1024 * 1024 + 1)
+            cfg = {'vault': tmp}
+            self.assertIsNone(backup.small_secret_db_digest(cfg, old))
+            self.assertIsNone(backup.small_secret_db_digest(cfg, backup.metadata(path.lstat())))
+
     def test_startup_captures_without_an_event(self):
         worker = self.run_scheduler()
         self.assertEqual(worker.captures, [0])

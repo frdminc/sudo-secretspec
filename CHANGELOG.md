@@ -11,6 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Vault backups can group audit-only activity for up to five minutes while
   capturing secret and configuration changes promptly (0.21.1-sudo.11+).
+  SQLite reads now preserve the change time of an already-private secrets database.
 
 - Vault backup captures use much less CPU when the audit history was already
   verified (0.21.1-sudo.11+). Unchanged audit rows are compared exactly instead

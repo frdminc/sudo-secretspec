@@ -1138,14 +1138,36 @@ def change_watcher(vault):
     raise BackupError('VNODE_WATCH_UNAVAILABLE')
 
 
-def only_audit_changed(previous, current):
-    """Recognize ordinary audit database writes and its transient SQLite sidecars."""
+def small_secret_db_digest(cfg, info):
+    """Prove a legacy provider's chmod-only event without hashing unbounded files."""
+    if not info or info['kind'] != 'file' or info['size'] > 1024 * 1024:
+        return None
+    credentials = None
+    if os.geteuid() == 0:
+        credentials = cfg['vault_uid'], cfg['vault_gid']
+        if not credentials[0] or info['uid'] != credentials[0]:
+            return None
+    try:
+        with source_access(credentials):
+            fd = os.open(Path(cfg['vault']) / 'secrets.db',
+                         os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+            with os.fdopen(fd, 'rb') as stream:
+                if metadata(os.fstat(fd)) != info:
+                    return None
+                data = stream.read(info['size'] + 1)
+                if len(data) == info['size'] and metadata(os.fstat(fd)) == info:
+                    return hashlib.sha256(data).digest()
+    except OSError:
+        pass
+    return None
+
+
+def only_audit_changed(previous, current, *, cfg=None, secret_digest=None):
+    """Recognize broker audit activity against the last successful capture."""
     if not previous:
         return False
     audit = 'broker-audit.sqlite3'
     sidecars = {audit + suffix for suffix in ('-wal', '-shm', '-journal')}
-    # Creating a journal also touches the vault directory. An ownership,
-    # permission or identity change on the directory or DB needs prompt capture.
     stable = ('kind', 'device', 'inode', 'uid', 'gid', 'mode')
     for name in ('.', audit):
         if name not in previous or name not in current:
@@ -1155,7 +1177,22 @@ def only_audit_changed(previous, current):
     changed = {name for name in previous.keys() | current.keys()
                if previous.get(name) != current.get(name)}
     audit_files = sidecars | {audit}
-    return bool(changed & audit_files) and changed <= audit_files | {'.'}
+    log = '.state/secretspec/audit.log'
+    if log in changed and log in previous and log in current:
+        old, new = previous[log], current[log]
+        if (new['kind'] == 'file' and new['size'] > old['size']
+                and all(old[k] == new[k] for k in stable)):
+            audit_files.add(log)
+    if not changed & audit_files or changed - audit_files - {'.', 'secrets.db'}:
+        return False
+    if 'secrets.db' not in changed:
+        return True
+    # Older engines chmod even an already-private database on each read.
+    # A restored mtime can hide an actual edit. Check bytes before deferring.
+    old, new = previous.get('secrets.db'), current.get('secrets.db')
+    return (secret_digest is not None and old is not None and new is not None
+            and all(old[k] == new[k] for k in (*stable, 'size', 'mtime_ns'))
+            and small_secret_db_digest(cfg, new) == secret_digest)
 
 
 def watch(backup):
@@ -1180,7 +1217,7 @@ def watch(backup):
     first_event = last_event = None
     urgent_since = None
     next_classification = 0.0
-    baseline = None
+    baseline = secret_digest = None
     classify_pending = False
     try:
         while running:
@@ -1191,7 +1228,8 @@ def watch(backup):
             if first_event is not None and audit_window:
                 if classify_pending and urgent_since is None and now >= next_classification:
                     try:
-                        audit_only = only_audit_changed(baseline, inventory(backup.cfg['vault']))
+                        audit_only = only_audit_changed(baseline, inventory(backup.cfg['vault']),
+                                                       cfg=backup.cfg, secret_digest=secret_digest)
                     except (BackupError, OSError):
                         audit_only = False
                     if not audit_only:
@@ -1203,6 +1241,8 @@ def watch(backup):
             if now >= next_hour or due:
                 success = backup.once()
                 baseline = backup.capture_inventory if success and audit_window else None
+                secret_digest = (small_secret_db_digest(backup.cfg, baseline.get('secrets.db'))
+                                 if baseline else None)
                 urgent_since = None
                 next_classification = 0.0
                 dirty = watcher.poll(0)
