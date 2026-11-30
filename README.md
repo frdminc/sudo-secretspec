@@ -87,7 +87,6 @@ again from the newly staged copy. See
 ```bash
 sudo-secretspec check --reason "smoke"
 sudo-secretspec run --reason "start gateway" -- your-command
-sudo-secretspec doctor
 ```
 
 Every mediated operation takes a short `--reason`; the audit ledger stores only
@@ -110,8 +109,9 @@ caller choose which store answers or copy secrets out of the boundary.
 - Ownership, mode and the resolved vault path are enforced before every
   operation, not only by `doctor`.
 - `doctor` is metadata-only and never repairs.
-- NOPASSWD sudo covers only the mediated broker verbs and `doctor`. `install`,
-  `uninstall` and `rollback` always require interactive authentication.
+- The passwordless sudo policy covers mediated broker commands. On macOS it
+  also covers `doctor`. Debian and Ubuntu reserve `doctor` for administrators.
+  NixOS manages the boundary through its module.
 - Rollback snapshots restore installed artifacts, not secret values.
 
 Policy for agents and automation: [`sudo-secretspec/AI-GUIDANCE.md`](sudo-secretspec/AI-GUIDANCE.md)

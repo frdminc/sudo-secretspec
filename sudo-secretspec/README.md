@@ -33,7 +33,6 @@ sudo-secretspec install --adopt-existing
 # Day-to-day use
 sudo-secretspec check --reason "smoke"
 sudo-secretspec run --reason "start gateway" -- your-command
-sudo-secretspec doctor
 ```
 
 On 0.21.1-sudo.8+, use `run --scope NAME` to give a consumer a subset of
@@ -251,9 +250,9 @@ Use the single-pool lifecycle procedure above if you have named pools.
   operation, not only by `doctor`
 - Doctor/drift is metadata-only and never repairs; advisory findings are
   reported without failing the check
-- The NOPASSWD policy covers only mediated broker operations and `doctor`;
-  `install`, `rollback`, and `uninstall` always require interactive
-  authentication
+- The passwordless sudo policy covers mediated broker operations. macOS also
+  grants `doctor`. On Debian and Ubuntu an administrator runs `doctor`. NixOS
+  manages the boundary through its module.
 - Rollback snapshots restore installed artifacts, not vault secret values, and
   are verified against the snapshot manifest before anything is written
 
