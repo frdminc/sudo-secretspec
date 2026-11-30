@@ -45,6 +45,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - The deletion observer compresses closed incident logs in the background on macOS and Linux. Each XZ archive is checked against the original before reclaiming its space. Operators can also process a backlog with `observer.py compress-incidents`.
 
+- The secret collection helper (0.21.1-sudo.11+) can take a fresh copy on a
+  Linux desktop, using `wl-paste` and `wl-copy` on Wayland or `xclip` on X11
+  (`xsel` is not supported). It asks for the copied content once, reports the
+  clipboard cleared only when the clipboard offers the helper's own marker type,
+  without reading the content again, and prints the overwrite command for that
+  desktop. Headless hosts are refused before anything is read; type the value
+  instead. `pbpaste` and `pbcopy` are now used on macOS only. Preflight now
+  describes the age recipients in SOPS rules as candidates.
+
 - The secret collection helper (0.21.1-sudo.11+) accepts an explicit
   destination: the managed broker, a project provider or a SOPS/age share, with
   a value-free `--preflight` of the destination and names. `--receipt` writes a

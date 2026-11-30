@@ -4,11 +4,13 @@ Synthetic values only; no real vault, provider or clipboard. Typed input runs on
 pseudo-terminal that is the child's controlling terminal, so the transcript is what a person
 would see. Every subprocess has a hard timeout.
 """
+import contextlib
 import fcntl
 import importlib.util
 import json
 import os
 import pty
+import re
 import select
 import shutil
 import signal
@@ -17,6 +19,7 @@ import subprocess
 import sys
 import termios
 import time
+import types
 from pathlib import Path
 
 import pytest
@@ -82,14 +85,19 @@ elif verb == "add":
 '''
 
 
-# Runs the real script, but never lets it read this computer's broker settings.
+# Runs the real script, but never lets it read this computer's broker settings. It also picks the
+# platform (macOS unless a test says otherwise), so the stub clipboards work on any host; only this
+# wrapper reads TEST_PLATFORM.
 HERMETIC = """
-import importlib.util, sys
+import importlib.util, os, sys
 sys.argv = sys.argv[1:]
 spec = importlib.util.spec_from_file_location("collector", sys.argv[0])
 collector = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(collector)
 collector.BROKER_CONFIGS = ()
+collector.PLATFORM = os.environ.get("TEST_PLATFORM", "darwin")
+collector.CLIPBOARD_TIMEOUT = float(os.environ.get("TEST_CLIPBOARD_TIMEOUT",
+                                                   collector.CLIPBOARD_TIMEOUT))
 sys.exit(collector.main())
 """
 COLLECTOR = [sys.executable, "-I", "-c", HERMETIC, str(SCRIPT)]
@@ -999,3 +1007,345 @@ def test_error_text_holding_part_of_a_value_is_withheld(module, text):
 def test_error_text_without_a_value_passes_through(module):
     assert module.safe_detail("database is locked", [VALUE]) == "database is locked"
     assert module.safe_detail("code q7", ["q7"]).startswith("(error text withheld")
+
+
+# --- Linux desktop clipboard tools (stubs only; PATH holds nothing but the stub directory) ------
+
+# One stub plays wl-paste, wl-copy, xclip and xsel. It keeps the content and the offered types
+# apart, as a real selection does, and logs each call as a JSON line: "list" (types, before any
+# write), "verify" (types, after a write), "read" (content), "write", "serving".
+DESKTOP_STUB = r'''
+import json, os, signal, sys, time
+name, argv, cfg = os.path.basename(sys.argv[0]), sys.argv[1:], os.environ.get
+clip, log_path = cfg("STUB_CLIP"), cfg("STUB_CLIPLOG")
+types, written = clip + ".types", log_path + ".written"
+def note(op, **more):
+    with open(log_path, "a") as log:
+        log.write(json.dumps({"tool": name, "argv": argv, "op": op, **more}) + "\n")
+def cancel(stage):  # a harness cancel that arrives while this step runs
+    wanted, _, number = cfg("STUB_SIGNAL", "").partition(":")
+    if wanted == stage:
+        os.kill(os.getppid(), int(number))
+        time.sleep(0.2)
+def put(data, offered):
+    with open(clip, "wb") as f:
+        f.write(data)
+    with open(types, "w") as f:
+        f.write(offered)
+if name == "xsel":
+    note("xsel")
+elif name == "wl-copy" or "-in" in argv:
+    kind, data, mode = argv[-1], sys.stdin.buffer.read(), cfg("STUB_WRITE", "")
+    if name == "wl-copy":
+        assert argv == ["--type", kind]
+        offered = kind + "\ntext/plain\nUTF8_STRING\n"
+    else:
+        assert argv == ["-selection", "clipboard", "-in", "-target", kind]
+        offered = "TARGETS\n" + kind + "\n"
+    note("write", kind=kind, own_session=os.getsid(0) == os.getpid(),
+         blocked=sorted(int(s) for s in signal.pthread_sigmask(signal.SIG_BLOCK, [])))
+    open(written, "w").close()
+    cancel("write")
+    if mode == "hang":
+        time.sleep(30)
+    if mode == "fail":
+        sys.exit(1)
+    if mode == "ignore":
+        sys.exit(0)
+    if mode != "late":
+        put(data, offered)
+    child = os.fork()  # the process the real tools leave behind, holding its standard streams
+    if child:
+        note("serving", pid=child)
+        sys.exit(0)
+    if mode == "late":  # xclip can exit before the process it leaves owns the selection
+        time.sleep(0.4)
+        put(data, offered)
+    time.sleep(30)
+else:
+    listing = "--list-types" in argv or argv[-1] == "TARGETS"
+    stage = ("verify" if os.path.exists(written) else "list") if listing else "read"
+    with open(clip, "rb") as f:
+        out = f.read()
+    if listing and cfg("STUB_LIST") != "content":  # "content": an owner that ignores the target
+        if os.path.exists(types):
+            with open(types, "rb") as f:
+                out = f.read()
+        elif out:  # what a copy made by a person offers
+            out = b"text/plain\nUTF8_STRING\n"
+    note(stage, got=out.decode())
+    cancel(stage)
+    if cfg("STUB_HANG") == stage:
+        time.sleep(30)
+    if cfg("STUB_FAIL") == stage:
+        sys.exit("synthetic failure")
+    if not out:
+        sys.exit("nothing is copied")
+    sys.stdout.buffer.write(out)
+'''
+
+SESSIONS = {"wayland": ({"WAYLAND_DISPLAY": "stub-0"}, ("wl-paste", "wl-copy")),
+            "xclip": ({"DISPLAY": ":stub"}, ("xclip",))}
+EVERY_TOOL = ("wl-paste", "wl-copy", "xclip", "xsel")
+COMMANDS = {"wayland": "printf cleared | wl-copy >/dev/null 2>&1",
+            "xclip": "printf cleared | xclip -selection clipboard >/dev/null 2>&1"}
+MARK = "secrets-collect: clipboard cleared by the run for A at "
+MARK_TYPE = re.compile(r"text/x-secrets-collect-marker;name=A;"
+                       r"at=\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d[+-]\d{4}")
+CANCELS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+
+
+class Desktop:
+    def __init__(self, fx, session, tools, pasteboard=False):
+        self.fx = fx
+        if not pasteboard:
+            for name in ("pbpaste", "pbcopy"):
+                (fx.bin / name).unlink()
+        for name in tools:
+            fx.script(name, f"#!{sys.executable}\n{DESKTOP_STUB}")
+        self.log = fx.tmp / "clipboard.jsonl"
+        self.types = Path(f"{fx.clip}.types")
+        fx.env.update(session, PATH=str(fx.bin), STUB_CLIP=str(fx.clip),
+                      STUB_CLIPLOG=str(self.log), TEST_PLATFORM="linux")
+
+    def copy(self, text):
+        """A person copies `text`."""
+        self.fx.clip.write_text(text)
+        self.types.unlink(missing_ok=True)
+
+    def ops(self, *wanted):
+        if not self.log.exists():
+            return []
+        found = [json.loads(line) for line in self.log.read_text().splitlines()]
+        return [o for o in found if not wanted or o["op"] in wanted]
+
+    def steps(self):
+        """The operations in order, with a run of repeated type checks counted once."""
+        steps = []
+        for o in self.ops("list", "read", "write", "verify"):
+            if not (o["op"] == "verify" and steps[-1:] == ["verify"]):
+                steps.append(o["op"])
+        return steps
+
+    def collect(self, label, length=LEN, name="A", **extra):
+        """One run; the operation log then holds this run only."""
+        self.stop()
+        for path in (self.log, Path(f"{self.log}.written")):
+            path.unlink(missing_ok=True)
+        self.fx.receipt = self.fx.private / f"{label}.json"
+        return self.fx.run(self.fx.sops(*clip_args(name, length)), **extra)
+
+    def stop(self):
+        for served in self.ops("serving"):
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(served["pid"], signal.SIGKILL)
+
+
+@pytest.fixture
+def desktop(fx):
+    made = []
+
+    def make(kind=None, session=None, tools=None, pasteboard=False):
+        if kind:
+            session, tools = SESSIONS[kind]
+        made.append(Desktop(fx, session, tools, pasteboard))
+        return made[-1]
+
+    yield make
+    for d in made:
+        d.stop()
+
+
+@pytest.mark.parametrize("mode", ["", "late"])
+@pytest.mark.parametrize("kind", SESSIONS)
+def test_linux_desktop_reads_once_and_confirms_from_the_type_list(fx, desktop, kind, mode):
+    d = desktop(kind)
+    r = d.collect("stored", STUB_WRITE=mode)
+    assert r.returncode == 0, r.stderr
+    receipt = fx.read_receipt()
+    assert (receipt["outcome"], receipt["clipboard"]) == ("stored", "cleared")
+    assert fx.calls("set")[0]["stdin"] == VALUE
+    assert fx.clip.read_text().startswith(MARK)  # what a person's paste now gives
+    assert d.steps() == ["list", "read", "write", "verify"]
+    assert [o["got"] for o in d.ops("read")] == [VALUE]
+    written = d.ops("write")[0]
+    assert MARK_TYPE.fullmatch(written["kind"])
+    for o in d.ops("list", "verify"):
+        assert VALUE not in o["got"]
+        assert o["argv"] == (["--list-types"] if kind == "wayland" else
+                             ["-selection", "clipboard", "-out", "-target", "TARGETS"])
+    for o in d.ops("read", "write"):
+        if kind == "xclip":
+            assert o["argv"][:2] == ["-selection", "clipboard"]
+        assert not {"-p", "--primary", "primary"} & set(o["argv"])
+    # outside this run's process group, and still killable
+    assert written["own_session"]
+    assert not set(CANCELS) & set(written["blocked"])
+    assert_no_value(r.stdout + r.stderr + fx.receipt.read_text())
+
+
+@pytest.mark.parametrize("kind", SESSIONS)
+def test_linux_next_run_knows_the_sentinel_from_its_type_alone(fx, desktop, kind):
+    d = desktop(kind)
+    assert d.collect("first").returncode == 0
+    for name, words in (("A", "an earlier run for A consumed the copy at"),
+                        ("B", "the run for A consumed a copy at")):
+        r = d.collect(f"stale-{name}", name=name)
+        assert r.returncode == 1 and words in r.stdout, r.stdout + r.stderr
+        assert d.steps() == ["list"]  # no content asked for, nothing overwritten
+        assert fx.read_receipt()["clipboard"] == "unchanged"
+    # A clipboard manager may keep the text and drop the type: one read, of the sentinel
+    d.types.unlink()
+    r = d.collect("kept")
+    assert r.returncode == 1 and "an earlier run for A consumed the copy at" in r.stdout
+    assert d.steps() == ["list", "read"]
+    assert d.ops("read")[0]["got"].startswith(MARK)
+    assert len(fx.calls("set")) == 1  # the log of calls is shared: only the first run stored
+
+
+@pytest.mark.parametrize("kind", SESSIONS)
+@pytest.mark.parametrize("failure, why, cleared_anyway", [
+    ({"STUB_WRITE": "fail"}, "CalledProcessError", False),
+    ({"STUB_WRITE": "ignore"}, "ClearUnverified", False),
+    ({"STUB_WRITE": "ignore", "STUB_LIST": "content"}, "ClearUnverified", False),
+    ({"STUB_WRITE": "hang", "TEST_CLIPBOARD_TIMEOUT": "1"}, "TimeoutExpired", False),
+    ({"STUB_FAIL": "verify"}, "ClearUnverified", True),
+    ({"STUB_HANG": "verify", "TEST_CLIPBOARD_TIMEOUT": "1"}, "TimeoutExpired", True),
+], ids=["write-fails", "silent-failure", "owner-answers-with-content", "write-hangs",
+        "type-check-fails", "type-check-hangs"])
+def test_linux_overwrite_that_is_not_confirmed_exits_3_after_one_read(fx, desktop, kind, failure,
+                                                                      why, cleared_anyway):
+    d = desktop(kind)
+    r = d.collect("unconfirmed", **failure)
+    assert r.returncode == 3, r.stderr
+    receipt = fx.read_receipt()
+    assert (receipt["outcome"], receipt["clipboard"]) == ("stored", "not_cleared")
+    assert f"NOT cleared ({why}); overwrite it yourself: `{COMMANDS[kind]}`" in r.stderr
+    assert "pbcopy" not in r.stdout + r.stderr
+    steps = d.steps()
+    assert steps.count("read") == 1 and steps[:3] == ["list", "read", "write"]
+    assert fx.clip.read_text().startswith(MARK) if cleared_anyway else (
+        fx.clip.read_text() == VALUE)
+    assert_no_value(r.stdout + r.stderr + fx.receipt.read_text())
+
+
+@pytest.mark.parametrize("kind", SESSIONS)
+@pytest.mark.parametrize("failure, why, reads", [
+    ({"STUB_FAIL": "list"}, "CalledProcessError", 0),
+    ({"STUB_FAIL": "read"}, "CalledProcessError", 1),
+    ({"STUB_HANG": "list"}, "TimeoutExpired", 0),
+    ({"STUB_HANG": "read"}, "TimeoutExpired", 1),
+], ids=["list-fails", "read-fails", "list-hangs", "read-hangs"])
+def test_linux_read_failure_or_timeout_leaves_the_clipboard(fx, desktop, kind, failure, why,
+                                                            reads):
+    d = desktop(kind)
+    r = d.collect("unread", TEST_CLIPBOARD_TIMEOUT="1", **failure)
+    assert r.returncode == 1 and f"could not read the clipboard: {why}" in r.stderr, r.stderr
+    assert len(d.ops("read")) == reads and not d.ops("write", "verify")
+    assert not fx.calls("set") and fx.clip.read_text() == VALUE
+    assert fx.read_receipt()["clipboard"] == "not_cleared"
+    assert_no_value(r.stdout + r.stderr + fx.receipt.read_text())
+
+
+@pytest.mark.parametrize("kind", SESSIONS)
+@pytest.mark.parametrize("stage", ["list", "read", "write", "verify"])
+@pytest.mark.parametrize("sig", CANCELS, ids=lambda s: s.name)
+def test_linux_cancel_at_each_step_clears_and_never_reads_twice(fx, desktop, kind, stage, sig):
+    d = desktop(kind)
+    r = d.collect("cancelled", STUB_SIGNAL=f"{stage}:{int(sig)}")
+    assert r.returncode == 130, r.stdout + r.stderr
+    assert len(d.ops("read")) == (0 if stage == "list" else 1)
+    assert len(d.ops("write")) == 1 and "NOT cleared" not in r.stderr
+    assert fx.clip.read_text().startswith(MARK)
+    receipt = fx.read_receipt()
+    assert (receipt["outcome"], receipt["reason"], receipt["clipboard"]) == (
+        "nothing_stored", "cancelled", "cleared")
+    assert not fx.calls("set")
+    assert_no_value(r.stdout + r.stderr + fx.receipt.read_text())
+
+
+@pytest.mark.parametrize("kind", SESSIONS)
+@pytest.mark.parametrize("sig", CANCELS, ids=lambda s: s.name)
+def test_linux_cancel_during_a_silently_failed_overwrite_still_warns(fx, desktop, kind, sig):
+    d = desktop(kind)
+    r = d.collect("both", STUB_WRITE="ignore", STUB_SIGNAL=f"write:{int(sig)}")
+    assert r.returncode == 130, r.stdout + r.stderr
+    assert "NOT cleared (ClearUnverified)" in r.stderr
+    assert len(d.ops("read")) == 1 and fx.clip.read_text() == VALUE and not fx.calls("set")
+    assert fx.read_receipt()["clipboard"] == "not_cleared"
+    assert_no_value(r.stdout + r.stderr + fx.receipt.read_text())
+
+
+@pytest.mark.parametrize("kind", SESSIONS)
+def test_linux_wrong_length_empty_and_retry(fx, desktop, kind):
+    d = desktop(kind)
+    r = d.collect("length", length=LEN + 1)
+    assert r.returncode == 1 and not fx.calls("set")
+    assert (fx.read_receipt()["reason"], fx.read_receipt()["clipboard"]) == (
+        "validation_failed", "cleared")
+    assert len(d.ops("read")) == 1
+    d.copy("")
+    r = d.collect("empty")
+    assert r.returncode == 1 and not fx.calls("set")
+    assert "could not read the clipboard: CalledProcessError" in r.stderr
+    receipt = fx.read_receipt()
+    assert (receipt["outcome"], receipt["reason"], receipt["clipboard"]) == (
+        "nothing_stored", "input_failed", "not_cleared")
+    assert d.steps() == ["list"]
+    d.copy(VALUE)
+    r = d.collect("retry")
+    assert r.returncode == 0, r.stderr
+    assert fx.read_receipt()["clipboard"] == "cleared" and len(fx.calls("set")) == 1
+    assert len(d.ops("read")) == 1
+
+
+@pytest.mark.parametrize("session, tools", [
+    ({}, EVERY_TOOL),
+    ({"WAYLAND_DISPLAY": "", "DISPLAY": ""}, EVERY_TOOL),
+    ({"DISPLAY": ":stub"}, ("wl-paste", "wl-copy")),
+    ({"DISPLAY": ":stub"}, ("xsel",)),
+    ({"DISPLAY": ":stub"}, ()),
+    ({"WAYLAND_DISPLAY": "stub-0", "DISPLAY": ":stub"}, ("xclip", "xsel", "wl-paste")),
+], ids=["headless", "empty-variables", "x11-wayland-tools-only", "xsel-only", "no-tool",
+        "wayland-incomplete"])
+@pytest.mark.parametrize("preflight", [[], ["--preflight"]], ids=["collect", "preflight"])
+def test_linux_without_a_usable_clipboard_refuses_before_reading(fx, desktop, session, tools,
+                                                                 preflight):
+    # commands named pbpaste and pbcopy are on PATH, and are not a clipboard outside macOS
+    d = desktop(session=session, tools=tools, pasteboard=True)
+    r = fx.run([*fx.sops(*clip_args()), *preflight])
+    assert r.returncode == 2, r.stderr
+    assert "nothing was read" in r.stderr and "in your own terminal" in r.stderr
+    assert "copy something harmless over it" in r.stderr and "pbcopy)" not in r.stderr
+    assert not d.ops() and not fx.calls() and not fx.receipt.exists()
+    assert fx.clip.read_text() == VALUE
+
+
+@pytest.mark.parametrize("platform, session, tools, expected", [
+    ("linux", {"WAYLAND_DISPLAY": "w", "DISPLAY": ":0"}, EVERY_TOOL, "wl-paste"),
+    ("linux", {"DISPLAY": ":0"}, EVERY_TOOL, "xclip"),
+    ("linux", {"DISPLAY": ":0"}, (*EVERY_TOOL, "pbpaste", "pbcopy"), "xclip"),
+    ("linux", {}, (*EVERY_TOOL, "pbpaste", "pbcopy"), None),
+    ("linux", {"DISPLAY": ":0"}, ("wl-paste", "wl-copy", "xsel"), None),
+    ("darwin", {"WAYLAND_DISPLAY": "w", "DISPLAY": ":0"}, (*EVERY_TOOL, "pbpaste", "pbcopy"),
+     "pbpaste"),
+    ("darwin", {}, ("pbpaste", "pbcopy"), "pbpaste"),
+    ("darwin", {"DISPLAY": ":0"}, ("pbpaste", "xclip"), None),
+])
+def test_clipboard_tool_choice_and_lock_directory(module, tmp_path, monkeypatch, platform,
+                                                  session, tools, expected):
+    for name in tools:
+        (tmp_path / name).write_text("#!/bin/sh\n")
+        (tmp_path / name).chmod(0o700)
+    for name in ("WAYLAND_DISPLAY", "DISPLAY", "SECRETS_COLLECT_LOCK_DIR"):
+        monkeypatch.delenv(name, raising=False)
+    for name, value in session.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setenv("PATH", str(tmp_path))
+    monkeypatch.setattr(module, "PLATFORM", platform)
+    monkeypatch.setattr(module, "pwd", types.SimpleNamespace(
+        getpwuid=lambda uid: types.SimpleNamespace(pw_dir=str(tmp_path))))
+    tool = module.clipboard_tool()
+    assert (tool and tool.read[0]) == expected
+    cache = ("Library", "Caches") if platform == "darwin" else (".cache",)
+    assert module.lock_path() == str(tmp_path.joinpath(*cache, "secrets-collect.lock"))

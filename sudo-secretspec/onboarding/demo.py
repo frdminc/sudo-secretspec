@@ -146,11 +146,20 @@ def demo(root: Path, collector: Path) -> None:
 
     # A stand-in clipboard: the real one is never read or written.
     board = root / "stand-in-clipboard"
-    for tool, body in (("pbpaste", f'cat "{board}"'), ("pbcopy", f'cat > "{board}"')):
+    clip_env = dict(env, PATH=f"{shim}{os.pathsep}{env['PATH']}")
+    if sys.platform == "darwin":
+        stand_ins = {"pbpaste": f'cat "{board}"', "pbcopy": f'cat > "{board}"'}
+    else:  # stands in for wl-clipboard, where the helper also lists the types on offer
+        clip_env["WAYLAND_DISPLAY"] = "stand-in"
+        kinds = root / "stand-in-types"
+        kinds.write_text("text/plain\n")
+        stand_ins = {
+            "wl-paste": f'if [ "$1" = --list-types ]; then cat "{kinds}"; else cat "{board}"; fi',
+            "wl-copy": f'printf "%s\\n" "$2" > "{kinds}"\ncat > "{board}"'}
+    for tool, body in stand_ins.items():
         (shim / tool).write_text(f"#!/bin/sh\n{body}\n")
         (shim / tool).chmod(0o700)
     board.write_text(values[CLIPBOARD])
-    clip_env = dict(env, PATH=f"{shim}{os.pathsep}{env['PATH']}")
     path, load = receipt("clipboard")
     r = run([*base, *spec(CLIPBOARD, True), "--clipboard", "--yes", "--receipt", str(path)],
             clip_env)

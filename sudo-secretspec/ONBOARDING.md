@@ -43,6 +43,7 @@ yourself.
 | Python 3.9 or newer, macOS or Linux | The helper and the demo |
 | `secretspec` with the `sops` provider, [`sops`](https://github.com/getsops/sops), [`age`](https://github.com/FiloSottile/age) | A share, and the demo |
 | `sudo-secretspec`, installed by an operator | The managed broker only |
+| `pbpaste` and `pbcopy` (macOS), or a Linux desktop session with [wl-clipboard](https://github.com/bugaevc/wl-clipboard) (Wayland) or `xclip` (X11) | Entering values by fresh copy only, not by typing |
 
 0.21.1-sudo.11 is not yet released; this page describes it in advance. The
 version requirement applies to the skill and its helper; the helper was tested
@@ -159,10 +160,11 @@ python3 -I "$S" --destination sops \
 
 **Either: type them in your own terminal** (macOS or Linux). Run the same command
 without `--preflight`, with a new receipt name. Input is hidden, and nothing is
-stored until you confirm.
+stored until you confirm. On a headless Linux host this is the only way.
 
-**Or: one fresh copy at a time** (macOS). After a successful preflight, the
-assistant names one credential; you copy it from the issuer and say so; it runs:
+**Or: one fresh copy at a time** (macOS, or a Linux desktop with 0.21.1-sudo.11+).
+After a successful preflight, the assistant names one credential; you copy it from
+the issuer and say so; it runs:
 
 ```sh
 python3 -I "$S" --destination sops \
@@ -175,8 +177,14 @@ python3 -I "$S" --destination sops \
 `LEN` is the length the issuer documents. If none is documented or it varies, use
 typed entry instead; never measure or inspect a value to find it. It is how a stale copy is caught: on a
 mismatch nothing is stored. The helper then overwrites the clipboard; exit 3
-means it could not, so overwrite it yourself. **A clipboard manager or synced
-clipboard may keep a copy**; remove it there, or type the value instead. Add
+means it could not, or on Linux could not confirm that it had, so overwrite it
+yourself with the command it prints. **A
+clipboard manager or synced clipboard may keep a copy**; remove it there, or type
+the value instead. On Linux, run it in your desktop session and use Copy: text
+highlighted with the mouse is a separate selection that is not cleared. On X11
+a paste after the clear may give nothing in many applications. Which tool is used,
+and which desktops were tested, is under
+[clipboard tools](../skills/secretspec/references/collect.md#clipboard-tools). Add
 `--literal` only for URLs and for keys whose documented alphabet includes `/`,
 `+` or `=`. If validation fails, stop and check the issuer's documentation.
 
@@ -199,8 +207,12 @@ Each enrolled name must be `resolved`, with `source_provider` naming the store
 you chose and neither `default_applied` nor `generated` true; a default, composed
 value or generator can resolve a name that was never stored, so treat anything
 else as inconclusive. `missing_optional` means it is absent, even though the
-command exits 0. For a share, commit only encrypted files and follow its maintainers' review
-process.
+command exits 0.
+
+Recipients listed in SOPS rules, including those preflight shows from the rules
+file, are only candidates. Only the resulting encrypted file identifies the
+recipients actually used: check the recipient entries in its `sops` metadata. For
+a share, commit only encrypted files and follow its maintainers' review process.
 
 ## When something fails
 
@@ -213,9 +225,10 @@ process.
 | `declares a provider cache` | A cache would copy values to a second store. Use a configuration without one. |
 | `destination or its configuration changed` | Nothing was stored. Run again and confirm the new destination. |
 | `clipboard was NOT cleared` | Overwrite it now, including any clipboard history. |
+| `could not read the clipboard` | Nothing was stored. It is empty or not text, or this session cannot reach it. Overwrite it, then copy again or type the value. |
 | `is not a sops:// store` | Wrong alias. Do not switch destination to get past it. |
 | `reaches the managed broker's storage` | The manifest, user configuration or alias points at broker files. Fix the path; broker secrets go only through `--destination managed`. |
-| `--clipboard needs pbpaste and pbcopy` | Use typed entry in your terminal. |
+| `--clipboard needs pbpaste and pbcopy` | Nothing was read. Use typed entry in your terminal, or on a Linux desktop install a listed clipboard tool and run it in that session. |
 | The helper does not list `--destination` | The installed skill predates 0.21.1-sudo.11. |
 
 The helper protects values from chat, command arguments and its own output. It

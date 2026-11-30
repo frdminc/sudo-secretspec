@@ -13,7 +13,7 @@ Any agent, any provider. The operator runs it; the agent reads the result from t
     secrets-collect.py --secret 'SERVICE_URL=API endpoint' --literal
 
     secrets-collect.py ... --dry-run      # validate only; store nothing, notify nobody
-    secrets-collect.py ... --clipboard    # read each value from pbpaste instead of typing (macOS)
+    secrets-collect.py ... --clipboard    # read each value from the clipboard instead of typing
     secrets-collect.py ... --declare      # declare names not yet declared (--optional) first
     secrets-collect.py ... --notify-to ROLE   # needs SECRETS_COLLECT_NOTIFIER (an executable)
 
@@ -35,6 +35,12 @@ another destination.
     # operator says the value is copied, and never two at once (a lock makes a second one fail)
     # (keys with `/+=` in the alphabet: add --literal, :LEN still required)
     secrets-collect.py --secret 'NAME=desc:LEN' --clipboard --yes
+
+Clipboard tools: pbpaste and pbcopy, on macOS only. Elsewhere (0.21.1-sudo.11+) a Linux desktop:
+wl-paste and wl-copy when WAYLAND_DISPLAY is set, else xclip when DISPLAY is set (the CLIPBOARD
+selection; PRIMARY is never read or cleared). xsel is not used: it can neither list what the
+clipboard offers nor set a private type, so only reading the content again could check a clear.
+With no desktop session or tool, --clipboard is refused before anything is read: type the value.
 
 Why this exists: an agent that needs values from a human must never ask the human to paste them
 into a chat. That puts the value in a transcript.
@@ -60,21 +66,27 @@ Properties, each deliberate:
      a mismatch without prompting, (b) refuses the sentinels `cleared` and anything starting
      CLEARED_PREFIX, (c) overwrites the clipboard with a sentinel naming this run's NAME, in a
      `finally` right after the read (stored, rejected, or an exception or SIGINT/SIGTERM/SIGHUP
-     during the read or later; those three signals are blocked while pbcopy runs, so one that
+     during the read or later; those three signals are blocked during the overwrite, so one that
      arrives then is delivered after the clear), and (d) holds an exclusive per-user lock
-     (~/Library/Caches/secrets-collect.lock, not under TMPDIR) from before pbpaste until after
-     that overwrite. A second run waits about 10 s, then exits 1; one that gets in after the
-     clear reads the sentinel (it carries the date, time and zone; the error adds the age) and
-     fails, naming the run that consumed the copy. The age never proves that run is unrelated:
-     a copy made after the stamp would have replaced it, so if the operator copied the value for
-     this name at all, that run may have taken it and BOTH names must be re-collected, one at a
-     time; only if the operator had not copied yet: copy the value again; unsure: both. A same-name sentinel only needs a new copy. A SIGKILL or power
-     loss between the read and the clear leaves the value on the
-     pasteboard. A failing pbcopy prints a WARNING and the run (still storing and notifying, also
-     under --dry-run) exits 3 instead of 0, its last line saying the clipboard was NOT cleared;
-     a run that fails otherwise keeps its own code (1, 2, 130). A clipboard that was stale
-     before the FIRST run and happens to have the same shape and length is not detectable;
-     --dry-run reads and clears too, so it consumes the operator's copy.
+     (~/Library/Caches/secrets-collect.lock on macOS, ~/.cache/secrets-collect.lock on Linux;
+     not under TMPDIR) from before the read until after that overwrite. A second run waits
+     about 10 s, then exits 1; one that gets in after the clear reads the sentinel (it carries
+     the date, time and zone; the error adds the age) and fails, naming the run that consumed the
+     copy. The age never proves that run is unrelated: a copy made after the stamp would have
+     replaced it, so if the operator copied the value for this name at all, that run may have
+     taken it and BOTH names must be re-collected, one at a time; only if the operator had not
+     copied yet: copy the value again; unsure: both. A same-name sentinel only needs a new copy.
+     A SIGKILL or power loss between the read and the clear leaves the value on the clipboard.
+     A failing overwrite prints a WARNING and the run (still storing and notifying, also under
+     --dry-run) exits 3 instead of 0, its last line saying the clipboard was NOT cleared; a run
+     that fails otherwise keeps its own code (1, 2, 130). With a Linux tool the sentinel is
+     written under a private type naming the run (MARKER_TYPE), and the overwrite counts only
+     once the clipboard's type list shows that exact type; otherwise it is reported the same way
+     (exit 3). The check never asks for the content, and a later run knows the sentinel from
+     that list without reading it. The tool leaves a process serving it until something else is
+     copied. A clipboard that was stale before the FIRST run and happens to have the same shape
+     and length is not detectable; --dry-run reads and clears too, so it consumes the operator's
+     copy.
      --clipboard with a non-tty stdin and no --yes is refused: piped answers are not the operator.
   8. A clipboard value identical to one already collected in the same run is refused (the
      clipboard did not change between secrets), so a pty cannot read one value into N names.
@@ -107,12 +119,18 @@ _CANCEL_SIGNALS = {signal.SIGINT, signal.SIGTERM, signal.SIGHUP}
 
 CLEARED_PREFIX = "secrets-collect: clipboard cleared"  # every sentinel this script ever wrote
 CLEARED_WORD = "cleared"
+MARKER_TYPE = "text/x-secrets-collect-marker"  # Linux: no copy a person makes offers this type
+_MARKER = re.compile(re.escape(MARKER_TYPE) + r";name=([A-Z][A-Z0-9_]*);"
+                     r"at=(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d[+-]\d{4})")
+PLATFORM = sys.platform  # the tests' own wrapper replaces this; no setting or variable does
 LOCK_WAIT = 10.0  # seconds a second run waits for the clipboard lock before giving up
+CLIPBOARD_TIMEOUT = 15  # seconds for an overwrite, and for each Linux tool call
+CONFIRM_WAIT = 3.0  # seconds for a Linux overwrite to show in the clipboard's type list
 AGE_IN_MINUTES_FROM = 60  # seconds: the age is shown as "N s ago" below this, "N min ago" from it
 _CONSUMER = re.compile(r"cleared by the run for (\S+) at "
                        r"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d[+-]\d{4}|\d\d:\d\d:\d\d)")  # 2nd: old form
-_clear_failed = False  # set by clear_clipboard when pbcopy failed; main() resets it and exits 3
-_clear_done = False  # set by clear_clipboard when pbcopy succeeded; reported in the receipt
+_clear_failed = False  # set by clear_clipboard on a failed overwrite; main() resets it, exits 3
+_clear_done = False  # set by clear_clipboard on a successful overwrite; reported in the receipt
 
 RECEIPT_SCHEMA = "secrets-collect-receipt/1"
 PREFLIGHT_TIMEOUT = 120
@@ -128,6 +146,10 @@ _PLAIN_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")  # a profile or provider
 
 def is_sentinel(value: str) -> bool:
     return value == CLEARED_WORD or value.startswith(CLEARED_PREFIX)
+
+
+def sentinel_text(name: str, at: str) -> str:
+    return f"{CLEARED_PREFIX} by the run for {name} at {at}, copy the value again"
 
 
 def _sentinel_age(at: str) -> float | None:
@@ -407,7 +429,7 @@ class Route(NamedTuple):
     uri: str
     fingerprint: str
     rules: str = ""  # the SOPS configuration file the engine would use
-    recipients: tuple[str, ...] = ()  # age recipients written in it
+    recipients: tuple[str, ...] = ()  # candidates: age recipients written in it
     existing: tuple[str, ...] = ()  # age recipients written in an existing encrypted file
     target: str = ""  # the encrypted file
     exists: bool = False
@@ -424,7 +446,7 @@ class Route(NamedTuple):
             else:
                 shown.append(f"New encrypted file: {self.target}")
         if self.rules:
-            shown.append(f"Encryption rules: {self.rules}; age recipients written in it "
+            shown.append(f"Encryption rules: {self.rules}; candidate age recipients written in it "
                          f"(comments included): {', '.join(self.recipients) or 'none'}")
         if self.overrides:
             shown.append("Key settings from the provider URI or environment, which SOPS can use "
@@ -697,6 +719,97 @@ def _pb_env() -> dict[str, str]:
     return dict(os.environ, LC_CTYPE="UTF-8")
 
 
+class Clipboard(NamedTuple):
+    """The commands of one desktop's clipboard."""
+    read: "tuple[str, ...]"
+    write: "tuple[str, ...]"
+    overwrite: str  # what a person runs to overwrite it; redirected so a captured shell returns
+    # Linux: lists the types on offer, never the content. `write` then ends with the option that
+    # takes the marker's type.
+    types: "tuple[str, ...]" = ()
+
+
+PASTEBOARD = Clipboard(("pbpaste",), ("pbcopy",), "printf cleared | pbcopy")
+WAYLAND = Clipboard(("wl-paste", "--no-newline", "--type", "text"), ("wl-copy", "--type"),
+                    "printf cleared | wl-copy >/dev/null 2>&1", ("wl-paste", "--list-types"))
+XCLIP = Clipboard(("xclip", "-selection", "clipboard", "-out"),
+                  ("xclip", "-selection", "clipboard", "-in", "-target"),
+                  "printf cleared | xclip -selection clipboard >/dev/null 2>&1",
+                  ("xclip", "-selection", "clipboard", "-out", "-target", "TARGETS"))
+
+
+def clipboard_tool() -> "Clipboard | None":
+    """pbpaste and pbcopy on macOS, and only there. Elsewhere the desktop session's own tool:
+    wl-clipboard when WAYLAND_DISPLAY is set, else xclip when DISPLAY is set."""
+    if PLATFORM == "darwin":
+        tool = PASTEBOARD
+    elif os.environ.get("WAYLAND_DISPLAY"):
+        tool = WAYLAND
+    elif os.environ.get("DISPLAY"):
+        tool = XCLIP
+    else:
+        return None
+    return tool if shutil.which(tool.read[0]) and shutil.which(tool.write[0]) else None
+
+
+def overwrite_hint() -> str:
+    tool = clipboard_tool()
+    return f"`{tool.overwrite}`" if tool else "copy something harmless over it"
+
+
+def _offered_types(tool: Clipboard) -> "list[str]":
+    """Linux: the types the clipboard offers. This asks its owner for no content."""
+    listing = subprocess.run(list(tool.types), stdin=subprocess.DEVNULL, capture_output=True,
+                             check=True, timeout=CLIPBOARD_TIMEOUT, start_new_session=True)
+    return listing.stdout.decode("utf-8", "replace").splitlines()
+
+
+def read_clipboard(tool: Clipboard) -> bytes:
+    """The clipboard's text, asked for at most once. On Linux the types are listed first: a
+    sentinel this script left is known from its type name, so its content is not asked for."""
+    mac = tool == PASTEBOARD
+    if tool.types:
+        for kind in _offered_types(tool):
+            left = _MARKER.fullmatch(kind)
+            if left:
+                return sentinel_text(*left.groups()).encode("utf-8")
+    return subprocess.run(list(tool.read), capture_output=True, check=True,
+                          env=_pb_env() if mac else None,
+                          timeout=None if mac else CLIPBOARD_TIMEOUT).stdout
+
+
+class ClearUnverified(Exception):
+    """The overwrite reported success, but the clipboard does not offer the sentinel's type."""
+
+
+def _killable() -> None:
+    """In the child only: the process a Linux tool leaves behind must not inherit blocked signals."""
+    signal.pthread_sigmask(signal.SIG_UNBLOCK, _CANCEL_SIGNALS)
+
+
+def _overwrite_selection(tool: Clipboard, name: str, at: str) -> None:
+    """Linux. wl-copy and xclip leave a process behind that serves the selection. It can keep the
+    caller's standard streams, so a pipe would never close: it gets none. It runs in its own
+    session, so ending this run's process group leaves it. An exit status of 0 does not prove the
+    selection changed owner (xclip can exit first), so the clipboard must offer the private type
+    written here. Only the type list is read: if the overwrite did not happen, the value is still
+    there, and it is not asked for again."""
+    kind = f"{MARKER_TYPE};name={name};at={at}"
+    subprocess.run([*tool.write, kind], input=sentinel_text(name, at).encode("utf-8"),
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True,
+                   timeout=CLIPBOARD_TIMEOUT, start_new_session=True, preexec_fn=_killable)
+    deadline = time.monotonic() + CONFIRM_WAIT
+    while True:
+        time.sleep(0.05)
+        try:
+            if kind in _offered_types(tool):
+                return
+        except subprocess.CalledProcessError:
+            pass  # nothing is on offer, perhaps not yet
+        if time.monotonic() >= deadline:
+            raise ClearUnverified
+
+
 def _ignore_cancel_signals() -> None:
     """SIG_IGN for SIGINT/SIGTERM/SIGHUP. A signal that already arrived is still tripped and
     would raise inside this very loop, so retry: once all three are ignored it is dropped."""
@@ -713,21 +826,23 @@ def _not_cleared(e: BaseException) -> None:
     global _clear_failed
     _clear_failed = True
     print(f"  WARNING: the clipboard was NOT cleared ({type(e).__name__}); "
-          "overwrite it yourself", file=sys.stderr)
+          f"overwrite it yourself: {overwrite_hint()}", file=sys.stderr)
 
 
-def clear_clipboard(name: str) -> None:
-    """Overwrite the pasteboard with a sentinel naming the run that consumed the copy, so a later
+def clear_clipboard(name: str, tool: Clipboard) -> None:
+    """Overwrite the clipboard with a sentinel naming the run that consumed the copy, so a later
     run cannot read this secret again and a loser of a lock race can say whom to re-collect."""
     global _clear_done
-    mark = (f"{CLEARED_PREFIX} by the run for {name} at "
-            f"{time.strftime('%Y-%m-%dT%H:%M:%S%z')}, copy the value again")
+    at = time.strftime("%Y-%m-%dT%H:%M:%S%z")
     try:
         # A clipboard command implemented through a shell can reset its signal
         # mask. Keep the bounded overwrite outside the caller's process group.
-        subprocess.run(["pbcopy"], input=mark, text=True, check=True,
-                       capture_output=True, env=_pb_env(), timeout=15,
-                       start_new_session=True)
+        if tool == PASTEBOARD:
+            subprocess.run(list(tool.write), input=sentinel_text(name, at), text=True,
+                           check=True, capture_output=True, env=_pb_env(),
+                           timeout=CLIPBOARD_TIMEOUT, start_new_session=True)
+        else:
+            _overwrite_selection(tool, name, at)
         _clear_done = True
     except Exception as e:  # noqa: BLE001
         _not_cleared(e)
@@ -737,18 +852,19 @@ def clear_clipboard(name: str) -> None:
 
 
 def lock_path() -> str:
-    """Per user, not per TMPDIR: the pasteboard is shared by every process of the login session,
+    """Per user, not per TMPDIR: the clipboard is shared by every process of the login session,
     so two harnesses with different TMPDIRs must still meet at one lock. SECRETS_COLLECT_LOCK_DIR
     exists for the tests; nothing else sets it."""
+    cache = ("Library", "Caches") if PLATFORM == "darwin" else (".cache",)
     d = os.environ.get("SECRETS_COLLECT_LOCK_DIR") or os.path.join(
-        pwd.getpwuid(os.getuid()).pw_dir, "Library", "Caches")
+        pwd.getpwuid(os.getuid()).pw_dir, *cache)
     os.makedirs(d, mode=0o700, exist_ok=True)
     return os.path.join(d, "secrets-collect.lock")
 
 
 @contextlib.contextmanager
 def clipboard_lock():
-    """Per-user exclusive lock held from before pbpaste until after the clear, so two parallel
+    """Per-user exclusive lock held from before the read until after the clear, so two parallel
     no-terminal runs cannot both read the same copy. Taken with LOCK_NB and retried for LOCK_WAIT
     seconds; a second run that cannot get it exits 1 rather than block without a word."""
     path = "(unknown)"
@@ -775,26 +891,25 @@ def clipboard_lock():
         os.close(fd)  # closing releases the flock
 
 
-def read_and_clear(name: str) -> bytes:
-    """pbpaste, then overwrite the clipboard in a finally, so an interrupt right after the read
-    still clears. A pbpaste that failed read nothing, and a sentinel holds nothing secret (and
-    names the run that really consumed the copy), so both leave the clipboard alone. SIGINT,
-    SIGTERM and SIGHUP are blocked (pbcopy inherits the mask, so a group signal cannot kill it
-    either) while the overwrite runs; a signal that arrived meanwhile is delivered right after."""
+def read_and_clear(name: str, tool: Clipboard) -> bytes:
+    """Read once, then overwrite the clipboard in a finally, so an interrupt right after the read
+    still clears. A read that failed or timed out returned nothing, and a sentinel holds nothing
+    secret (and names the run that really consumed the copy), so both leave the clipboard alone.
+    SIGINT, SIGTERM and SIGHUP are blocked while the overwrite runs (and it has its own session,
+    so a group signal cannot reach it); a signal that arrived meanwhile is delivered right after."""
     leave = False
     try:
-        data = subprocess.run(["pbpaste"], capture_output=True, check=True,
-                              env=_pb_env()).stdout
+        data = read_clipboard(tool)
         leave = is_sentinel(data.decode("utf-8", "replace").strip())
         return data
-    except (subprocess.CalledProcessError, OSError):
+    except (subprocess.SubprocessError, OSError):
         leave = True
         raise
     finally:
         if not leave:
             old = signal.pthread_sigmask(signal.SIG_BLOCK, _CANCEL_SIGNALS)
             try:
-                clear_clipboard(name)
+                clear_clipboard(name, tool)
             finally:
                 signal.pthread_sigmask(signal.SIG_SETMASK, old)
 
@@ -802,21 +917,21 @@ def read_and_clear(name: str) -> bytes:
 def read_value(label: str, from_clipboard: bool, no_wait: bool = False, name: str = "?") -> str:
     """One value, hidden if from the terminal. Retries on an empty read.
 
-    no_wait (clipboard, no terminal): read pbpaste once, no Enter wait, no retry -- the
+    no_wait (clipboard, no terminal): read the clipboard once, no Enter wait, no retry -- the
     clipboard cannot change, so an empty read or a retry would only loop forever -- and
     overwrite the clipboard at once. Error text never carries clipboard bytes."""
     while True:
         if from_clipboard:
             try:
+                tool = clipboard_tool()
                 if no_wait:
                     print(f"  Reading {label} from the clipboard (no terminal, no wait).")
                     with clipboard_lock():
-                        data = read_and_clear(name)
+                        data = read_and_clear(name, tool)
                 else:
                     print(f"  Copy {label} to the clipboard, then press Enter.")
                     input("  [Enter when copied] ")
-                    data = subprocess.run(["pbpaste"], capture_output=True, check=True,
-                                          env=_pb_env()).stdout
+                    data = read_clipboard(tool)
                 try:
                     raw = data.decode("utf-8")
                 except UnicodeDecodeError:
@@ -1116,7 +1231,8 @@ def main() -> int:
                          "(sudo-secretspec add --optional) before storing; a name "
                          "already declared is left as-is")
     ap.add_argument("--clipboard", action="store_true",
-                    help="read each value from pbpaste instead of typing it (macOS)")
+                    help="read each value from the clipboard instead of typing it (macOS, or a "
+                         "Linux desktop with wl-clipboard or xclip)")
     ap.add_argument("--yes", action="store_true",
                     help="skip the final 'Store these?' prompt. With --clipboard it also skips the "
                          "Enter wait (tty or not): ONE secret per run, LEN required, the clipboard is "
@@ -1164,7 +1280,7 @@ def main() -> int:
             if state:
                 state[0].clipboard = "not_cleared"
             print("The clipboard was NOT cleared and may still hold the copied value. If one was "
-                  "copied, overwrite it now (`printf cleared | pbcopy`).", file=sys.stderr)
+                  f"copied, overwrite it now ({overwrite_hint()}).", file=sys.stderr)
         if state:
             progress = state[0]
             old = signal.pthread_sigmask(signal.SIG_BLOCK, _CANCEL_SIGNALS)
@@ -1222,9 +1338,10 @@ def _run(a: argparse.Namespace, state: list[Progress]) -> int:
     if a.destination and len(set(names)) != len(names):
         print("refusing: each name may appear once", file=sys.stderr)
         return 2
-    if a.clipboard and not (shutil.which("pbpaste") and shutil.which("pbcopy")):
-        print("refusing: --clipboard needs pbpaste and pbcopy (macOS); type the value at the "
-              "hidden prompt instead", file=sys.stderr)
+    if a.clipboard and not clipboard_tool():
+        print("refusing: --clipboard needs pbpaste and pbcopy (macOS), or a Linux desktop session "
+              "with wl-clipboard (WAYLAND_DISPLAY) or xclip (DISPLAY); nothing was read. "
+              "Type the value at the hidden prompt in your own terminal instead", file=sys.stderr)
         return 2
 
     def _cancel(signum, frame):  # a harness cancel (SIGTERM/SIGHUP) gets the same report as Ctrl-C

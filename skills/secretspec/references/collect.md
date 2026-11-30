@@ -7,8 +7,11 @@ managed broker, or (0.21.1-sudo.11+) a project or SOPS/age target the user chose
 
 Requires Python 3.9 or newer (standard library only), on macOS or Linux, and the
 destination's client on `PATH`: `sudo-secretspec`, or `secretspec` (plus `sops`
-and `age` for a share). Clipboard mode also needs `pbpaste` and `pbcopy`
-(macOS); elsewhere, use typed input in the person's terminal.
+and `age` for a share). Clipboard mode also needs a
+[clipboard tool](#clipboard-tools): `pbpaste` and `pbcopy` (macOS), or
+(0.21.1-sudo.11+) a Linux desktop session with wl-clipboard or `xclip`.
+Without one, including on a headless host, use typed input in the person's
+terminal.
 
 The person chooses every value: they type it, or copy it for the one name you
 asked for and then say so. Never watch or poll the clipboard, never read it for
@@ -50,12 +53,16 @@ values into the cache store, even under `--provider`.
 
 Preflight prints the store the engine resolved. For a share it also prints the
 encrypted file, the age recipients written in an existing file, the SOPS rules
-file and the age recipients written in it (comments included, whichever rule
-applies), and any key setting from the provider address or environment that can
-override the rules. Other key types are not listed. A new file with no rules file
-and no key setting is refused. Confirm what is shown with the person. The helper repeats the check just before writing
-and stores nothing if the store or its configuration changed
-(`destination_changed`).
+file and the candidate age recipients written in it (comments included,
+whichever rule applies), and any key setting from the provider address or
+environment that can override the rules. Other key types are not listed. A new
+file with no rules file and no key setting is refused. Confirm what is shown with
+the person. The helper repeats the check just before writing and stores nothing
+if the store or its configuration changed (`destination_changed`).
+
+Recipients listed in SOPS rules are only candidates. Only the resulting
+encrypted file identifies the recipients actually used: after the store, read the
+recipient entries in its `sops` metadata.
 
 The preflight reads the destination but cannot prove a write will succeed, and
 for a share whose profile file does not exist yet it cannot test the identity.
@@ -83,7 +90,7 @@ Verify presence afterwards with the same profile and alias.
 Give them the whole command, without `--preflight` and `--clipboard`. It asks for
 each name in order at a hidden prompt and stores only after a final confirmation.
 
-### Fresh-copy handshake (macOS), run by you
+### Fresh-copy handshake (macOS or Linux desktop), run by you
 
 Run a successful `--preflight` first, so the person is not asked to copy a value
 for a run that will be refused. Then one name at a time: name the credential; the
@@ -175,6 +182,57 @@ Take it from the issuer's documentation, not from a value.
 7. A store command's error text is withheld when it repeats part of a value, and
    always for a project or share, where it can quote stored data.
 
+## Clipboard tools
+
+| System | The helper uses | Overwrite it yourself with |
+| --- | --- | --- |
+| macOS | `pbpaste` and `pbcopy` | `printf cleared \| pbcopy` |
+| Linux (0.21.1-sudo.11+) with `WAYLAND_DISPLAY` set | `wl-paste` and `wl-copy` ([wl-clipboard](https://github.com/bugaevc/wl-clipboard)) | `printf cleared \| wl-copy >/dev/null 2>&1` |
+| Linux (0.21.1-sudo.11+), else with `DISPLAY` set | [`xclip`](https://github.com/astrand/xclip) | `printf cleared \| xclip -selection clipboard >/dev/null 2>&1` |
+
+From 0.21.1-sudo.11, `pbpaste` and `pbcopy` are used on macOS only; commands
+with those names elsewhere are ignored.
+
+On Linux (0.21.1-sudo.11+):
+
+- Anything else is refused before anything is read: a headless host, a service or
+  SSH shell with neither variable, or a missing tool. With `WAYLAND_DISPLAY` set,
+  wl-clipboard is required; `xclip` is not used instead.
+- `xsel` is not supported. It cannot list what the clipboard offers or label what
+  it writes, so checking a clear would mean reading the content again. Install
+  `xclip`, or type the value.
+- Run it in the desktop session where the person copies. Over SSH with X
+  forwarding, `DISPLAY` reaches the clipboard of the computer they connected from.
+- Only the clipboard that Copy fills is read and overwritten. The primary
+  selection (text highlighted with the mouse, pasted with a middle click) is never
+  read or cleared and may still hold a value they highlighted: have them highlight
+  something else afterwards.
+- A `--clipboard --yes` run asks for the content at most once. It first lists the types on
+  offer. The helper writes its marker under a type of its own
+  (`text/x-secrets-collect-marker;...`, naming the run and time), so a later run
+  recognises a marker from that list without reading it.
+- `cleared` is reported only after that exact type appears in the list; the
+  content is not read to check. Otherwise the run prints `NOT cleared` and exits
+  3. That includes a clear that happened but could not be confirmed, for example
+  because the check timed out or another program replaced the marker at once.
+- After `cleared`, a paste does not give the value. On Wayland it gives the marker
+  text. On X11 many applications (a GTK one and `xsel` were tried) paste nothing,
+  because the marker is offered only under its own type; `xclip -o` shows it.
+- A `wl-copy` or `xclip` process stays running after the helper exits to serve the
+  marker until something else is copied. If it is ended, the clipboard is empty or
+  the desktop keeps the marker text, which the next run reads once and refuses.
+- A clipboard that cannot be listed or read is left as it is: nothing is stored
+  and the `NOT cleared` warning is printed. An empty clipboard counts as this, and
+  with `wl-paste` so does a non-text one.
+- On X11 the list comes from the application that owns the clipboard. One that
+  broke the protocol by answering that request with its content would hand the
+  content to the helper, which does not print or keep it. On Wayland the list
+  comes from the desktop.
+- Tested only in virtual sessions on Ubuntu 24.04 arm64: X11 on Xvfb under
+  Openbox and under Mutter 46, and Wayland on headless Sway 1.9 and headless
+  Mutter 46 (with a virtual keyboard; without a keyboard the clipboard could not
+  be read). No physical desktop, KDE or clipboard manager was tested.
+
 ## Without a terminal: `--clipboard --yes`
 
 1. Run it only after the person says the value is copied. It reads and then
@@ -195,14 +253,15 @@ Take it from the issuer's documentation, not from a value.
 | 0 | Stored (or preflight or dry run passed), clipboard cleared if it was read. |
 | 1 | Refused or failed; read the message and the receipt. |
 | 2 | Invalid call; the clipboard was not read. Fix the call. |
-| 3 | Done, but the clipboard was **not** cleared. Overwrite it now. |
+| 3 | Done, but the clipboard was **not** cleared, or on Linux (0.21.1-sudo.11+) the clear could not be confirmed. Overwrite it now. |
 | 4 | Done, but the receipt could not be finalised; rely on the terminal output. |
 | 130 | Interrupted; read what was stored. |
 
-Overwrite the clipboard yourself (`printf cleared | pbcopy`) only after exit 3,
-a `NOT cleared` warning (also printed when a `--clipboard` run is refused,
-interrupted or fails preflight), or a run that was killed before reporting. Doing it
-after a normal run erases the marker.
+Overwrite the clipboard yourself, with the command the message prints (see
+[clipboard tools](#clipboard-tools)), only after exit 3, a `NOT cleared` warning
+(also printed when a `--clipboard` run is refused, interrupted or fails
+preflight), or a run that was killed before reporting. Doing it after a normal run
+erases the marker.
 
 A broker client older than 0.21.1-sudo.11 exits 1 when its broker is killed, so
 verify presence after any failed managed store.
