@@ -22,6 +22,15 @@ anchor is retained inside encrypted snapshots; the historical count is public
 health metadata. Without such offline evidence, an unresolved attempt still
 blocks capture.
 
+Capture remembers its last audit verification (0.21.1-sudo.11+) in
+`audit-verified.json` in the state directory, readable by root only. A captured
+audit database identical to that one is not verified again. In a changed one,
+every earlier row is read and compared exactly with what was verified, and only
+the new rows have their hashes derived again. Any other difference, a missing or
+damaged file, or a different helper, Python or SQLite verifies every row. Pending
+attempts and the historical anchor are checked on every capture. Restore,
+migration and verification never use the file. Deleting it is safe.
+
 Every accepted changed snapshot is encrypted with `age` before being committed
 to a dedicated local Git repository. The repository is separate from the vault
 and from source control. A second machine holds an append-only bare Git copy.
@@ -222,7 +231,9 @@ snapshot at a time in memory, checks every file against that snapshot's manifest
 writes the segment, then decrypts it again and compares before publishing. After
 an interruption, run the same command: it re-verifies what exists and continues.
 Run it again to pick up points captured since the last run. Capture into an
-archive is refused while its migration is incomplete.
+archive is refused while its migration is incomplete. A source commit older than
+one already migrated, or than the one an unfinished run asked for, is refused with
+`MIGRATION_SOURCE_OLDER` and nothing changes.
 
 `compact-verify` replays every point. `--source-repo` decrypts each original and
 compares all file hashes. If the original history has advanced, either migrate

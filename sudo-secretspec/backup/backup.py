@@ -15,6 +15,7 @@ import hashlib
 import io
 import json
 import lzma
+import marshal
 import os
 from pathlib import Path, PurePosixPath
 import resource
@@ -35,6 +36,9 @@ import zlib
 
 DATABASES = ('secrets.db', 'broker-audit.sqlite3', 'broker-history.sqlite3')
 REQUIRED = ('secretspec.toml', 'secrets.db', 'broker-audit.sqlite3')
+AUDIT_CACHE = 'audit-verified.json'
+AUDIT_CACHE_LIMIT = 16 * 1024 * 1024
+AUDIT_BLOCK_ROWS = 4096
 LINUX = sys.platform.startswith('linux')
 DEFAULT_CONFIG = ('/etc/sudo-secretspec-backup.json' if LINUX
                   else '/usr/local/etc/sudo-secretspec-backup.json')
@@ -128,6 +132,9 @@ def digest(path):
         for chunk in iter(lambda: src.read(1024 * 1024), b''):
             h.update(chunk)
     return h.hexdigest()
+
+
+SOURCE_DIGEST = digest(__file__)  # of the code as loaded, not as later replaced
 
 
 def secure_dir(path):
@@ -323,26 +330,116 @@ def load_audit_anchor(path):
     return anchor
 
 
-def verify_audit(path):
-    previous, sequence = '0' * 64, 0
+def rows_digest(blocks, remainder):
+    result = blocks.copy()
+    if remainder:
+        result.update(marshal.dumps(remainder, 2))
+    return result.hexdigest()
+
+
+def walk_audit(path, verified=None):
+    """One pass over the chain. None means the rows in verified did not match."""
+    previous, count, remainder = '0' * 64, 0, []
     with contextlib.closing(open_db(path)) as db:
-        db.row_factory = sqlite3.Row
-        for row in db.execute('SELECT * FROM events ORDER BY sequence'):
-            r = dict(row)
-            if r['previous_hash'] != previous or r['sequence'] != sequence + 1:
+        db.execute('BEGIN')
+        cursor = db.execute('SELECT * FROM events ORDER BY sequence')
+        columns = [column[0] for column in cursor.description]
+        # marshal version 2 encodes only types and values, never object identity.
+        blocks = hashlib.sha256(marshal.dumps(columns, 2))
+        if verified is not None:
+            while count < verified['rows']:
+                rows = cursor.fetchmany(min(AUDIT_BLOCK_ROWS, verified['rows'] - count))
+                if not rows:
+                    return None
+                count += len(rows)
+                last = rows[-1]
+                if len(rows) == AUDIT_BLOCK_ROWS:
+                    blocks.update(marshal.dumps(rows, 2))
+                else:
+                    remainder = rows
+            if rows_digest(blocks, remainder) != verified['digest']:
+                return None
+            if count:
+                previous = dict(zip(columns, last))['event_hash']
+        for row in cursor:
+            r = dict(zip(columns, row))
+            if r['previous_hash'] != previous or r['sequence'] != count + 1:
                 raise BackupError('AUDIT_CHAIN_INVALID')
-            event = {k: r[k] for k in ('actor', 'client', 'command_basename', 'operation',
-                     'phase', 'previous_hash', 'reason_sha256', 'result_code', 'sequence', 'timestamp_ns')}
-            event['names'] = json.loads(r['names_json'])
-            event['transaction'] = str(uuid.UUID(r['transaction_id']))
-            canonical = json.dumps(event, sort_keys=True, separators=(',', ':'), ensure_ascii=False)
+            try:
+                event = {k: r[k] for k in ('actor', 'client', 'command_basename', 'operation',
+                         'phase', 'previous_hash', 'reason_sha256', 'result_code', 'sequence',
+                         'timestamp_ns')}
+                event['names'] = json.loads(r['names_json'])
+                event['transaction'] = str(uuid.UUID(r['transaction_id']))
+                canonical = json.dumps(event, sort_keys=True, separators=(',', ':'), ensure_ascii=False)
+            except TypeError:  # a value of a type the broker never writes
+                raise BackupError('AUDIT_CHAIN_INVALID') from None
             expected = hashlib.sha256((previous + '\n' + canonical).encode()).hexdigest()
             if expected != r['event_hash']:
                 raise BackupError('AUDIT_CHAIN_INVALID')
-            previous, sequence = expected, r['sequence']
-    head = audit_state(path)['head']
-    if head != ([sequence, previous] if sequence else None):
+            previous, count = expected, count + 1
+            remainder.append(row)
+            if len(remainder) == AUDIT_BLOCK_ROWS:
+                blocks.update(marshal.dumps(remainder, 2))
+                remainder = []
+        heads = db.execute('SELECT sequence, event_hash FROM head').fetchall()
+    head = list(heads[0]) if heads else None
+    if len(heads) > 1 or head != ([count, previous] if count else None):
         raise BackupError('AUDIT_HEAD_INVALID')
+    return {'rows': count, 'digest': rows_digest(blocks, remainder)}
+
+
+def verify_audit(path, verified=None):
+    """Verify the audit chain and head; return a record of the rows verified.
+
+    verified is the record of an earlier successful call. Re-deriving the hashes
+    of its rows is skipped only when the same query returns exactly those rows,
+    with the same types and bytes, before any new ones. A matching head alone
+    proves nothing about them. Otherwise every row is verified again.
+    """
+    if verified is not None:
+        record = walk_audit(path, verified)
+        if record is not None:
+            return record
+    return walk_audit(path)
+
+
+def verification_key():
+    # A different verifier, interpreter or SQLite starts over.
+    return [SOURCE_DIGEST, sys.version, sqlite3.sqlite_version]
+
+
+def record_checksum(record):
+    return hashlib.sha256(json.dumps(record, sort_keys=True).encode()).hexdigest()
+
+
+def load_verification(path):
+    """The last successful capture verification, or None for anything doubtful."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        try:
+            info = os.fstat(fd)
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+                    or info.st_mode & 0o077 or info.st_size > AUDIT_CACHE_LIMIT):
+                return None
+            with os.fdopen(fd, 'rb', closefd=False) as source:
+                record = json.loads(source.read(AUDIT_CACHE_LIMIT))
+        finally:
+            os.close(fd)
+        if (record.pop('check') != record_checksum(record) or record['key'] != verification_key()
+                or type(record['rows']) is not int or record['rows'] < 0
+                or not {'file', 'state', 'digest'} <= record.keys()):
+            return None
+        return record
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
+        return None
+
+
+def save_verification(path, record):
+    record = dict(record, key=verification_key())
+    # Failing to remember a result only costs the next capture its time.
+    with contextlib.suppress(OSError):
+        atomic_json(path, dict(record, check=record_checksum(record)))
 
 
 def sqlite_copy(source, destination, deadline, credentials=None, memory_limit=512 * 1024 * 1024):
@@ -383,8 +480,13 @@ def sqlite_copy(source, destination, deadline, credentials=None, memory_limit=51
             raise BackupError('DATABASE_INTEGRITY_FAILED')
 
 
-def capture(vault, destination, credentials=None, memory_limit=512 * 1024 * 1024, historical_anchor=None):
-    """Stable capture across all DBs and files; interrupted operations fail closed."""
+def capture(vault, destination, credentials=None, memory_limit=512 * 1024 * 1024, historical_anchor=None,
+            verification=None):
+    """Stable capture across all DBs and files; interrupted operations fail closed.
+
+    verification names the private file remembering the last verified audit
+    database. Without it every capture verifies every audit row.
+    """
     vault, destination = Path(vault), Path(destination)
     before = inventory(vault)
     audit_before = audit_state(vault / 'broker-audit.sqlite3', credentials)
@@ -394,6 +496,8 @@ def capture(vault, destination, credentials=None, memory_limit=512 * 1024 * 1024
     for name, info in before.items():
         if name == '.':
             continue
+        if info['mode'] > 0o777:  # restore refuses special permission bits
+            raise BackupError('VAULT_METADATA_INVALID')
         path = destination / name
         if info['kind'] == 'dir':
             path.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -422,9 +526,15 @@ def capture(vault, destination, credentials=None, memory_limit=512 * 1024 * 1024
     if before != after or audit_before != audit_after:
         raise BackupError('VAULT_CHANGED_DURING_CAPTURE')
     # SQLite backup image must carry the same audit tip as the live stable view.
-    if audit_state(destination / 'broker-audit.sqlite3') != audit_before:
-        raise BackupError('AUDIT_SNAPSHOT_MISMATCH')
-    verify_audit(destination / 'broker-audit.sqlite3')
+    staged = records['broker-audit.sqlite3']['sha256']
+    known = load_verification(verification) if verification else None
+    verified = None
+    # Identical bytes verify identically, including their audit state.
+    if not known or known['file'] != staged or known['state'] != audit_before:
+        if audit_state(destination / 'broker-audit.sqlite3') != audit_before:
+            raise BackupError('AUDIT_SNAPSHOT_MISMATCH')
+        verified = dict(verify_audit(destination / 'broker-audit.sqlite3', known),
+                        file=staged, state=audit_before)
     check_historical_pending(destination / 'broker-audit.sqlite3', audit_before, historical_anchor)
     stable = {name: {k: v for k, v in info.items()
                      if k in ('uid', 'gid', 'mode', 'kind', 'sha256')}
@@ -438,6 +548,8 @@ def capture(vault, destination, credentials=None, memory_limit=512 * 1024 * 1024
     if historical_anchor is not None:
         manifest['historical_anchor'] = historical_anchor
     atomic_json(destination / 'backup-manifest.json', manifest)
+    if verification and verified:
+        save_verification(verification, verified)
     manifest['_source_inventory'] = before
     return manifest
 
@@ -459,7 +571,8 @@ def restricted_capture(cfg, image):
         credentials = (uid, gid)
     anchor = load_audit_anchor(cfg['audit_anchor']) if cfg.get('audit_anchor') else None
     return capture(cfg['vault'], image, credentials,
-                   cfg.get('snapshot_memory_limit_bytes', 512 * 1024 * 1024), historical_anchor=anchor)
+                   cfg.get('snapshot_memory_limit_bytes', 512 * 1024 * 1024), historical_anchor=anchor,
+                   verification=Path(cfg['state']) / AUDIT_CACHE)
 
 
 def git_environment(cfg):
@@ -513,7 +626,8 @@ class Backup:
         if status.get('archive_format') != active:
             # Commit ids and freshness belong to the archive which produced them.
             for key in ('commit', 'fingerprint', 'mirrored_commit', 'last_mirror_at',
-                        'last_snapshot_at', 'last_check_at', 'mirror_error', 'archive_format'):
+                        'last_snapshot_at', 'last_check_at', 'mirror_error', 'archive_format',
+                        'last_scrub_at', 'last_scrub_epoch', 'scrub_error', 'checkpoint_needed'):
                 status.pop(key, None)
             if active:
                 status['archive_format'] = active
@@ -607,7 +721,12 @@ class Backup:
         if not self.status.get('commit') or not self.remote:
             return
         try:
-            current = self.git_run('rev-parse', 'HEAD').decode().strip()
+            if self.compact:
+                # Only what the writer published, intact, may reach the mirror.
+                with self.compact.locked():
+                    current = self.compact.verified_head(self.status['commit'])
+            else:
+                current = self.git_run('rev-parse', 'HEAD').decode().strip()
             if current != self.status['commit']:
                 self.save_status(commit=current, fingerprint=None)
             remote = self.mirror_head()
@@ -621,18 +740,22 @@ class Backup:
                     self.git_run('merge-base', '--is-ancestor', remote, current)
                     revision_range = remote + '..' + current
                 target = self.push_target(current, revision_range)
-                self.git_run('push', 'mirror', target + ':refs/heads/main', timeout=60)
+                timeout = 60
+                if self.compact:  # a full checkpoint is pushed alone and is large
+                    timeout += int(self.git_run('cat-file', '-s', target + ':' + COMPACT_BLOB)) // (256 * 1024)
+                self.git_run('push', 'mirror', target + ':refs/heads/main', timeout=timeout)
                 if self.mirror_head() != target:
                     raise BackupError('MIRROR_HEAD_MISMATCH')
             self.mirror_retry_at = 0.0
             self.mirror_interval = 5 if target != current else 300
             self.save_status(last_mirror_at=utc(), mirrored_commit=target, mirror_error=None)
-        except (BackupError, OSError):
+        except (BackupError, OSError, ValueError) as exc:
+            code = str(exc) if str(exc).startswith('COMPACT_') else 'MIRROR_FAILED'
             self.mirror_interval = 300
             self.mirror_retry_at = time.monotonic() + self.mirror_interval
-            if not self.status.get('mirror_error'):
-                self.event('MIRROR_FAILED')
-            self.save_status(mirror_error='MIRROR_FAILED')
+            if self.status.get('mirror_error') != code:
+                self.event(code)
+            self.save_status(mirror_error=code)
 
     def append_snapshot(self, stage, image):
         archive = stage / 'vault.tar'
@@ -646,10 +769,43 @@ class Backup:
         return self.git_run('rev-parse', 'HEAD').decode().strip()
 
     def append_compact(self, image):
-        commit, unexpected_checkpoint = self.compact.capture(image)
-        if unexpected_checkpoint:
-            self.event('COMPACT_FULL_CHECKPOINT')
+        commit, incidents = self.compact.capture(
+            image, self.status.get('commit'), bool(self.status.get('checkpoint_needed')))
+        for code in incidents:
+            self.event(code)
+        self.status.pop('checkpoint_needed', None)
         return commit
+
+    def needs_point(self):
+        """An unchanged vault still needs a point if the stored one is damaged."""
+        if not self.compact:
+            return False
+        if self.status.get('checkpoint_needed'):
+            return True
+        try:
+            with self.compact.locked():
+                self.compact.verified_head(self.status.get('commit'))
+        except BackupError as exc:
+            if str(exc) != 'COMPACT_HEAD_DAMAGED':
+                raise
+            return True
+        return False
+
+    def scrub_if_due(self):
+        interval = self.cfg.get('compact_scrub_interval_seconds', COMPACT_SCRUB_SECONDS)
+        if (not self.compact or not interval
+                or 0 <= time.time() - self.status.get('last_scrub_epoch', 0) < interval):
+            return
+        try:
+            self.compact.scrub()
+            error = None
+        except BackupError:
+            error = 'COMPACT_SCRUB_FAILED'
+        if error and not self.status.get('scrub_error'):
+            self.event(error)
+            # One new self-contained point; the next capture writes it.
+            self.status['checkpoint_needed'] = True
+        self.save_status(last_scrub_at=utc(), last_scrub_epoch=time.time(), scrub_error=error)
 
     def push_target(self, current, revision_range):
         """One original snapshot, or a size-bounded group of compact segments."""
@@ -662,7 +818,9 @@ class Backup:
         commits = self.git_run('rev-list', '--first-parent', '--skip=' + str(first),
                                revision_range).decode().split()[::-1]
         sizes = self.git_run('cat-file', '--batch-check=%(objectsize)', input=''.join(
-            commit + ':' + COMPACT_BLOB + '\n' for commit in commits).encode()).split()
+            commit + ':' + COMPACT_BLOB + '\n' for commit in commits).encode()).splitlines()
+        if len(sizes) != len(commits) or not all(size.isdigit() for size in sizes):
+            raise BackupError('COMPACT_SEGMENT_MISSING')
         total, target = 0, commits[0]
         for commit, size in zip(commits, sizes):
             total += int(size)
@@ -680,13 +838,16 @@ class Backup:
             return False
         try:
             self.load_status()
-            self.init_repo()
             # Only this lock holder can capture; stale private staging from a
             # killed predecessor must not accumulate plaintext indefinitely.
+            # Clean before the archive is touched, so its errors cannot postpone it.
             for abandoned in self.state.glob('.capture-*'):
                 info = abandoned.lstat()
                 if stat.S_ISDIR(info.st_mode) and info.st_uid == os.geteuid():
                     shutil.rmtree(abandoned)
+            for path in sweep_staging(self.cfg):
+                self.event('STAGING_REMOVED')
+            self.init_repo()
             volumes = [self.state] + ([self.compact.path] if self.compact else [])
             if any(shutil.disk_usage(path).free < self.cfg.get('min_free_bytes', 1024 ** 3)
                    for path in volumes):
@@ -706,7 +867,8 @@ class Backup:
                         present = set(manifest['files']).intersection(DATABASES)
                         if not expected.issubset(present):
                             raise BackupError('ESTABLISHED_DATABASE_MISSING')
-                        if manifest['fingerprint'] != self.status.get('fingerprint'):
+                        if (manifest['fingerprint'] != self.status.get('fingerprint')
+                                or self.needs_point()):
                             commit = (self.append_compact(image) if self.compact
                                       else self.append_snapshot(stage, image))
                             self.save_status(commit=commit, fingerprint=manifest['fingerprint'],
@@ -718,14 +880,18 @@ class Backup:
                         break
                 except (BackupError, sqlite3.Error, OSError) as exc:
                     last_error = exc
-                    if isinstance(exc, BackupError) and str(exc) in ('VAULT_MISSING', 'VAULT_INCOMPLETE'):
+                    if isinstance(exc, BackupError) and str(exc) in (
+                            'VAULT_MISSING', 'VAULT_INCOMPLETE', 'COMPACT_PUBLISH_FAILED',
+                            'COMPACT_MIGRATION_STALE', 'COMPACT_MIGRATION_REQUIRED'):
                         break
             if last_error:
                 raise last_error
             self._replicate_locked()
+            self.scrub_if_due()
             return True
-        except (BackupError, sqlite3.Error, OSError, ValueError) as exc:
-            code = str(exc) if isinstance(exc, BackupError) else type(exc).__name__
+        except (BackupError, sqlite3.Error, OSError, ValueError, MemoryError) as exc:
+            code = ('OUT_OF_MEMORY' if isinstance(exc, MemoryError)
+                    else str(exc) if isinstance(exc, BackupError) else type(exc).__name__)
             if self.status.get('capture_error') != code:
                 self.event(code)
             self.save_status(last_check_at=utc(), capture_error=code)
@@ -923,6 +1089,7 @@ def watch(backup):
         request_stop(signum, frame)
     signal.signal(signal.SIGTERM, stop)
     signal.signal(signal.SIGINT, stop)
+    signal.signal(signal.SIGHUP, stop)
     next_hour = 0.0
     next_mirror = 0.0
     next_change = 0.0
@@ -978,10 +1145,84 @@ def restore_destination(cfg, destination, extra=()):
     return resolved
 
 
+def protected_ancestors(path):
+    """No other user may replace any directory on the way to path."""
+    for directory in Path(path).resolve().parents:
+        info = directory.stat()
+        # A root-owned sticky directory does not let others rename our entries.
+        if (info.st_uid not in (0, os.geteuid())
+                or (info.st_mode & 0o022 and not (info.st_uid == 0 and info.st_mode & stat.S_ISVTX))):
+            return False
+    return True
+
+
 def require_protected_parent(parent):
     info = parent.stat()
-    if info.st_uid != os.geteuid() or info.st_mode & 0o022:
+    if info.st_uid != os.geteuid() or info.st_mode & 0o022 or not protected_ancestors(parent):
         raise BackupError('RESTORE_PARENT_NOT_PROTECTED')
+
+
+STAGING_PREFIXES = ('.restore-', '.verify-')
+
+
+@contextlib.contextmanager
+def staging_registry(cfg):
+    state = Path(cfg['state'])
+    secure_dir(state)
+    registry = state / 'staging'
+    secure_dir(registry)
+    with open(state / 'staging.lock', 'a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield registry
+
+
+@contextlib.contextmanager
+def private_staging(cfg, parent, prefix):
+    """A plaintext directory which a later run removes if this one is killed."""
+    require_protected_parent(parent)
+    path = parent / (prefix + uuid.uuid4().hex)
+    with staging_registry(cfg) as registry:
+        marker = open(registry / path.name, 'x')
+        fcntl.flock(marker, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        marker.write(str(path))
+        marker.flush()
+        os.fsync(marker.fileno())
+        sync_directory(registry)
+    with marker:
+        try:
+            path.mkdir(mode=0o700)
+            yield path
+        finally:
+            if path.exists():
+                shutil.rmtree(path)
+            os.unlink(marker.name)
+
+
+def sweep_staging(cfg):
+    """Remove staging left by killed restores and verifications."""
+    removed = []
+    if not (Path(cfg['state']) / 'staging').is_dir():
+        return removed
+    with staging_registry(cfg) as registry:
+        for entry in registry.iterdir():
+            with open(entry) as marker:
+                try:
+                    fcntl.flock(marker, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    continue  # in use
+                path = Path(marker.read())
+            if path.name == entry.name and path.name.startswith(STAGING_PREFIXES):
+                try:
+                    info = path.lstat()
+                except FileNotFoundError:
+                    info = None
+                if info:
+                    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid():
+                        continue  # keep the record for an operator
+                    shutil.rmtree(path)
+                    removed.append(path)
+            entry.unlink()
+    return removed
 
 
 def validate_image(image):
@@ -1053,7 +1294,7 @@ def restore(cfg, revision, destination, *, repo=None):
         raise BackupError('RESTORE_REQUIRES_FULL_COMMIT_SHA')
     state = Path(cfg['state'])
     secure_dir(state)
-    with tempfile.TemporaryDirectory(prefix='.restore-', dir=state) as tmp:
+    with private_staging(cfg, state, '.restore-') as tmp:
         tmp = Path(tmp)
         encrypted = tmp / 'vault.tar.age'
         # Binary ciphertext goes to a file, never console output.
@@ -1107,10 +1348,13 @@ COMPACT_MAX_ENTRIES = 65535
 COMPACT_PUSH_BYTES = 4 * 1024 * 1024
 COMPACT_PUSH_COMMITS = 64
 COMPACT_REPACK_EVERY = 256
+COMPACT_CHECKPOINT_POINTS = 1024
+COMPACT_CHECKPOINT_BYTES = 256 * 1024 * 1024
+COMPACT_SCRUB_SECONDS = 86400
 
 # data is None for a directory. Names are the original tar member names.
 Member = collections.namedtuple('Member', 'name data mode uid gid mtime')
-Point = collections.namedtuple('Point', 'number commit full origin archive')
+Point = collections.namedtuple('Point', 'number commit full origin archive bytes', defaults=(None,))
 
 
 def is_hex(value, *lengths):
@@ -1177,7 +1421,36 @@ def page_digests(data, key, old=None, old_data=None):
     return bytes(digests), changed
 
 
-def compact_encode(members, fields, previous, key, previous_data=None):
+def decoded_bound(limit):
+    return limit + limit // 128 + 32 * 1024 * 1024
+
+
+def check_entries(entries, limit):
+    """Every structural bound on a segment's file list, for writer and reader.
+
+    Returns each file's (length, SHA-256) and the total length.
+    """
+    if not 0 < len(entries) <= COMPACT_MAX_ENTRIES or list(entries[0][:2]) != ['vault', -1]:
+        raise BackupError('COMPACT_SEGMENT_INVALID')
+    directories, wanted, total = set(), {}, 0
+    for name, length, sha, mode, uid, gid, mtime in entries:
+        check_member_name(name, directories)
+        if name in wanted or name in directories or any(
+                type(v) is not int or v < 0 for v in (mode, uid, gid)):
+            raise BackupError('COMPACT_SEGMENT_INVALID')
+        if length == -1 and sha is None:
+            directories.add(name)
+        elif type(length) is int and length >= 0 and is_hex(sha, 64):
+            wanted[name] = (length, sha)
+            total += length
+        else:
+            raise BackupError('COMPACT_SEGMENT_INVALID')
+    if total > limit:
+        raise BackupError('COMPACT_MEMORY_LIMIT')
+    return wanted, total
+
+
+def compact_encode(members, fields, previous, key, previous_data=None, limit=COMPACT_MEMORY_LIMIT):
     """Build one compressed segment and the page index which follows it."""
     entries, pages, changes, directories = [], {}, [], set()
     for number, member in enumerate(members):
@@ -1197,8 +1470,14 @@ def compact_encode(members, fields, previous, key, previous_data=None):
             member.data, key, old, (previous_data or {}).get(member.name))
         pages[member.name] = (len(member.data), sha, digests)
         changes.extend((number, offset) for offset in changed)
+    # Never publish a point which a restore with this limit would refuse.
+    check_entries(entries, limit)
     header = json.dumps(dict(fields, format=COMPACT_FORMAT, version=1, entries=entries),
                         sort_keys=True, separators=(',', ':')).encode()
+    raw = len(COMPACT_MAGIC) + COMPACT_LENGTH.size + len(header) + sum(
+        COMPACT_FRAME.size + min(COMPACT_PAGE, len(members[n].data) - at) for n, at in changes)
+    if raw > decoded_bound(limit):
+        raise BackupError('COMPACT_MEMORY_LIMIT')
     compressor = lzma.LZMACompressor(format=lzma.FORMAT_XZ, check=lzma.CHECK_CRC64,
                                      preset=COMPACT_PRESET)
     output = [compressor.compress(COMPACT_MAGIC + COMPACT_LENGTH.pack(len(header)) + header)]
@@ -1213,7 +1492,7 @@ def compact_encode(members, fields, previous, key, previous_data=None):
 def compact_decode(data, limit):
     # Bound both the decoder dictionary and the output of an untrusted stream.
     decoder = lzma.LZMADecompressor(format=lzma.FORMAT_XZ, memlimit=COMPACT_DECODER_MEMORY)
-    bound = limit + limit // 128 + 32 * 1024 * 1024
+    bound = decoded_bound(limit)
     try:
         raw = decoder.decompress(data, max_length=bound + 1)
     except (lzma.LZMAError, EOFError):
@@ -1241,6 +1520,8 @@ class CompactReplay:
     """Apply consecutive segments in memory, refusing gaps and substitutions."""
     def __init__(self, cfg, start=0, parent=None):
         self.cfg = cfg
+        self.start = start
+        self.predecessor_verified = True
         self.next = start
         self.parent = parent
         self.files = {}
@@ -1269,8 +1550,13 @@ class CompactReplay:
         offset += size
         if header['format'] != COMPACT_FORMAT or header['version'] != 1:
             raise BackupError('COMPACT_FORMAT_UNKNOWN')
+        if header['parent'] != self.parent and self.next == self.start > 0 and point.full:
+            # A full checkpoint stands alone; its damaged predecessor is reported.
+            self.predecessor_verified = False
+        elif header['parent'] != self.parent:
+            raise BackupError('COMPACT_CHAIN_INVALID')
         if (header['point'] != self.next or point.number != self.next
-                or header['parent'] != self.parent or header['archive'] != point.archive
+                or header['archive'] != point.archive
                 or header['full'] is not point.full or (self.next == 0 and not point.full)):
             raise BackupError('COMPACT_CHAIN_INVALID')
         origin = header['origin']
@@ -1279,23 +1565,7 @@ class CompactReplay:
             raise BackupError('COMPACT_CHAIN_INVALID')
         self.origin = commit
         entries = header['entries']
-        if not 0 < len(entries) <= COMPACT_MAX_ENTRIES or entries[0][:2] != ['vault', -1]:
-            raise BackupError('COMPACT_SEGMENT_INVALID')
-        directories, wanted, total = set(), {}, 0
-        for name, length, sha, mode, uid, gid, mtime in entries:
-            check_member_name(name, directories)
-            if name in wanted or name in directories or any(
-                    type(v) is not int or v < 0 for v in (mode, uid, gid)):
-                raise BackupError('COMPACT_SEGMENT_INVALID')
-            if length == -1 and sha is None:
-                directories.add(name)
-            elif type(length) is int and length >= 0 and is_hex(sha, 64):
-                wanted[name] = (length, sha)
-                total += length
-            else:
-                raise BackupError('COMPACT_SEGMENT_INVALID')
-        if total > memory_limit(self.cfg):
-            raise BackupError('COMPACT_MEMORY_LIMIT')
+        wanted = check_entries(entries, memory_limit(self.cfg))[0]
         if point.full:
             self.files, self.digests = {}, {}
         for name in set(self.files) - set(wanted):
@@ -1365,7 +1635,7 @@ class CompactArchive:
         if not self.path.is_absolute() or not parent.is_dir():
             raise BackupError('COMPACT_DESTINATION_INVALID')
         info = parent.stat()
-        if info.st_uid != os.geteuid() or info.st_mode & 0o022:
+        if info.st_uid != os.geteuid() or info.st_mode & 0o022 or not protected_ancestors(parent):
             raise BackupError('COMPACT_PARENT_NOT_PROTECTED')
         if not self.path.exists():
             self.path.mkdir(mode=0o700)
@@ -1422,7 +1692,9 @@ class CompactArchive:
                     or 'archive' not in fields):
                 raise BackupError('COMPACT_CHAIN_INVALID')
             origin = None if fields['origin'] == '-' else fields['origin']
-            points.append(Point(number, commit, fields['base'] == 'full', origin, fields['archive']))
+            size = fields.get('bytes', '')
+            points.append(Point(number, commit, fields['base'] == 'full', origin, fields['archive'],
+                                int(size) if size.isdigit() else None))
             previous = commit
         if (len({p.archive for p in points}) > 1
                 or len({p.origin for p in points if p.origin}) != sum(bool(p.origin) for p in points)):
@@ -1439,6 +1711,8 @@ class CompactArchive:
         message = ('Compact recovery point %d\n\npoint: %d\nbase: %s\norigin: %s\narchive: %s\n' %
                    (point.number, point.number, 'full' if point.full else 'delta',
                     point.origin or '-', point.archive))
+        if point.bytes is not None:
+            message += 'bytes: %d\n' % point.bytes
         parent = ['-p', previous] if previous else []
         return self.git('commit-tree', tree, *parent, '-m', message).decode().strip()
 
@@ -1449,7 +1723,8 @@ class CompactArchive:
     def seal(self, members, point, parent, previous, key, origin=None, previous_data=None):
         fields = dict(archive=point.archive, point=point.number, parent=parent,
                       full=point.full, origin=origin)
-        compressed, pages = compact_encode(members, fields, previous, key, previous_data)
+        compressed, pages = compact_encode(members, fields, previous, key, previous_data,
+                                           memory_limit(self.cfg))
         ciphertext = run([self.cfg.get('age', DEFAULT_AGE), '-r', self.cfg['recipient']],
                          input=compressed, timeout=600)
         return ciphertext, pages
@@ -1482,43 +1757,125 @@ class CompactArchive:
                 self.pending_path.unlink()
         return load(self.index_path)
 
-    def capture(self, image):
+    def check(self, head, index):
+        """The head must be exactly, and intact, what the writer last published."""
+        if index['commit'] != head:
+            raise BackupError('COMPACT_ARCHIVE_DIVERGED')
+        try:
+            intact = (int(self.git('rev-list', '--count', head)) == index['point'] + 1
+                      and hashlib.sha256(self.blob(head)).hexdigest() == index['segment'])
+        except (BackupError, ValueError):
+            intact = False
+        if not intact:
+            raise BackupError('COMPACT_HEAD_DAMAGED')
+
+    def verified_head(self, expected):
+        """Head matching the writer index, else the last recorded commit. Lock held."""
+        head = self.head()
+        index = self.load_index(head)
+        if index:
+            self.check(head, index)
+        elif head != expected:
+            raise BackupError('COMPACT_ARCHIVE_DIVERGED')
+        return head
+
+    def check_handoff(self, head):
+        """Before the first point of its own, an archive must hold all full history."""
+        history = Path(self.cfg['state']) / 'history'
+        if not (history / '.git').exists():
+            return
+        origin = None
+        if head:
+            body = self.git('cat-file', 'commit', head).decode()
+            origin = next((line[8:] for line in body.splitlines() if line.startswith('origin: ')), None)
+            if origin == '-':
+                return
+        source = LegacyHistory(self.cfg, history)
+        newest = source.git('for-each-ref', '--format=%(objectname)', '--count=1',
+                            '--sort=-committerdate', 'refs/heads').strip()
+        if not newest:
+            return
+        if not head:
+            raise BackupError('COMPACT_MIGRATION_REQUIRED')
+        if source.git('rev-parse', '--verify', 'HEAD^{commit}').decode().strip() != origin:
+            raise BackupError('COMPACT_MIGRATION_STALE')
+
+    def tidy(self):
+        """Remove what failed or killed writes left behind. Lock held."""
+        for pattern in ('objects/pack/tmp_*', 'objects/pack/.tmp-*', 'objects/??/tmp_obj_*'):
+            for path in self.repo.glob(pattern):
+                with contextlib.suppress(OSError):
+                    path.unlink()
+        with contextlib.suppress(BackupError):
+            self.git('prune', '--expire=now', timeout=600)
+
+    def scrub(self):
+        """Check every stored object against its id. Needs no identity."""
+        with self.locked():
+            self.tidy()
+            self.git('fsck', '--full', '--no-dangling', '--no-progress', timeout=1800)
+
+    def capture(self, image, expected=None, full=False):
         """Append one already validated capture image. Needs no identity.
 
-        Returns (commit, unexpected_full_checkpoint).
+        expected is the last commit recorded in status; full asks for a
+        checkpoint. Returns (commit, incident codes).
         """
         with self.locked():
             if self.migration_path.exists() and not json.loads(
                     self.migration_path.read_text()).get('complete'):
                 raise BackupError('COMPACT_MIGRATION_INCOMPLETE')
             head = self.head()
+            self.check_handoff(head)
+            incidents = []
+            try:
+                self.verified_head(expected)
+            except BackupError as exc:
+                if str(exc) != 'COMPACT_HEAD_DAMAGED':
+                    raise
+                incidents.append(str(exc))
             index = self.load_index(head)
-            if index and index['commit'] != head:
-                raise BackupError('COMPACT_ARCHIVE_DIVERGED')
             members = image_members(image, memory_limit(self.cfg))
-            lost_index = head is not None and index is None
             if index:
                 number, parent = index['point'] + 1, index['segment']
-                previous, key = index['pages'], index['key']
             else:
-                # Without a trustworthy index, start a self-contained segment.
                 number = int(self.git('rev-list', '--count', head)) if head else 0
                 parent = hashlib.sha256(self.blob(head)).hexdigest() if head else None
-                previous, key = {}, os.urandom(32)
-            point = Point(number, None, index is None, None, self.archive_id())
+            if head and (index is None or incidents):
+                incidents.append('COMPACT_FULL_CHECKPOINT')
+            if index and not incidents:
+                points = self.cfg.get('compact_checkpoint_points', COMPACT_CHECKPOINT_POINTS)
+                size = self.cfg.get('compact_checkpoint_bytes', COMPACT_CHECKPOINT_BYTES)
+                full = full or bool(
+                    (points and number - index.get('full_point', 0) >= points)
+                    or (size and index.get('delta_bytes', 0) >= size))
+            full = full or index is None or bool(incidents)
+            previous, key = (({}, os.urandom(32)) if full
+                             else (index['pages'], index['key']))
+            total = sum(len(m.data) for m in members if m.data is not None)
+            point = Point(number, None, full, None, self.archive_id(), total)
             ciphertext, pages = self.seal(members, point, parent, previous, key)
-            commit = self.create_commit(ciphertext, point, head)
-            check_stop()
-            atomic_json(self.pending_path, self.index_value(
-                commit, hashlib.sha256(ciphertext).hexdigest(), number, pages, key))
-            sync_directory(self.path)
-            self.publish(commit, head)
+            try:
+                commit = self.create_commit(ciphertext, point, head)
+                check_stop()
+                counters = {'full_point': number if full else index.get('full_point', 0),
+                            'delta_bytes': 0 if full else index.get('delta_bytes', 0) + len(ciphertext)}
+                atomic_json(self.pending_path, dict(self.index_value(
+                    commit, hashlib.sha256(ciphertext).hexdigest(), number, pages, key), **counters))
+                sync_directory(self.path)
+                self.publish(commit, head)
+            except (BackupError, OSError):
+                self.tidy()
+                raise BackupError('COMPACT_PUBLISH_FAILED') from None
             os.replace(self.pending_path, self.index_path)
             if number % COMPACT_REPACK_EVERY == COMPACT_REPACK_EVERY - 1:
                 # Packing only saves space; the point is already published.
-                with contextlib.suppress(BackupError):
+                try:
                     self.repack('-d')
-            return commit, lost_index
+                except BackupError:
+                    self.tidy()
+                    incidents.append('COMPACT_REPACK_FAILED')
+            return commit, incidents
 
     def repack(self, *args):
         self.git('-c', 'pack.window=0', '-c', 'pack.threads=1', '-c', 'pack.compression=0',
@@ -1646,6 +2003,13 @@ def compact_migrate(cfg, destination, *, repo=None, tip=None, emit=emit_line):
         points = archive.points(head)
         if any(p.origin != revision for p, revision in zip(points, revisions)):
             raise BackupError('MIGRATION_SOURCE_MISMATCH')
+        # A tip older than what was migrated, or than an unfinished request,
+        # must not replace the record of it. Later captures have no origin.
+        recorded = (json.loads(archive.migration_path.read_text())['source_tip']
+                    if archive.migration_path.exists() else None)
+        if (any(p.origin is not None for p in points[len(revisions):])
+                or (recorded is not None and recorded not in revisions)):
+            raise BackupError('MIGRATION_SOURCE_OLDER')
         archive_id = archive.archive_id()
         # Resuming re-verifies everything already written before extending it.
         replay = CompactReplay(cfg)
@@ -1674,6 +2038,7 @@ def compact_migrate(cfg, destination, *, repo=None, tip=None, emit=emit_line):
             point = Point(number, None, number == 0, revision, archive_id)
             ciphertext, previous = archive.seal(members, point, replay.parent, previous, key,
                                                 origin, replay.files)
+            del members  # never hold two points' originals at once
             # Read back before publishing: decrypt, replay and compare originals.
             replay.apply(ciphertext, point)
             if replay.digests != {n: d for n, d in digests.items() if d is not None}:
@@ -1733,13 +2098,13 @@ def compact_verify(cfg, path, *, tip=None, source_repo=None, source_tip=None,
         replay.check_manifest()
         hashes += len(replay.digests)
         if point.number < len(revisions):
-            _, original = source.snapshot(point.origin)
+            original = source.snapshot(point.origin)[1]  # digests only; members are freed
             if replay.digests != {n: d for n, d in original.items() if d is not None}:
                 raise BackupError('COMPACT_FILE_HASH_MISMATCH')
             compared += len(replay.digests)
         if workdir and (point is points[-1] or (check_every and point.number % check_every == 0)):
-            with tempfile.TemporaryDirectory(prefix='.verify-', dir=private) as tmp:
-                validate_image(replay.write_image(Path(tmp)))
+            with private_staging(cfg, private, '.verify-') as tmp:
+                validate_image(replay.write_image(tmp))
             restored += 1
         if (point.number + 1) % 100 == 0:
             emit({'event': 'verified', 'completed': point.number + 1, 'points': len(points)})
@@ -1763,7 +2128,10 @@ def compact_restore(cfg, revision, destination, *, archive, tip=None):
     if not full:
         raise BackupError('COMPACT_CHAIN_INVALID')
     start = full[-1]
-    parent = hashlib.sha256(archive.blob(points[start - 1].commit)).hexdigest() if start else None
+    parent = None
+    if start:
+        with contextlib.suppress(BackupError):
+            parent = hashlib.sha256(archive.blob(points[start - 1].commit)).hexdigest()
     replay = CompactReplay(cfg, start, parent)
     # Plaintext is only ever written inside the authorized destination's parent.
     require_protected_parent(resolved.parent)
@@ -1771,10 +2139,13 @@ def compact_restore(cfg, revision, destination, *, archive, tip=None):
         check_stop()
         replay.apply(archive.blob(point.commit), point,
                      'all' if point.number == target.number else None)
-    with tempfile.TemporaryDirectory(prefix='.restore-', dir=resolved.parent) as tmp:
-        publish_restore(replay.write_image(Path(tmp)), resolved)
-    return {'restored': True, 'commit': revision, 'destination': str(resolved),
-            'point': target.number}
+    with private_staging(cfg, resolved.parent, '.restore-') as tmp:
+        publish_restore(replay.write_image(tmp), resolved)
+    result = {'restored': True, 'commit': revision, 'destination': str(resolved),
+              'point': target.number}
+    if not replay.predecessor_verified:
+        result['damaged_before_point'] = start
+    return result
 
 
 def is_compact_repository(cfg, path):
@@ -1804,10 +2175,14 @@ def restore_revision(cfg, revision, destination, *, repo=None, archive=None, tip
                 return compact_restore(cfg, revision, destination,
                                        archive=cfg['compact_archive'], tip=tip)
             except BackupError as exc:
-                # An original point which was never migrated is still restorable.
-                if (str(exc) != 'RESTORE_REVISION_NOT_FOUND' or tip is not None
-                        or not history.is_dir()):
+                # The original history is an independent copy of its own points.
+                if tip is not None or not history.is_dir():
                     raise
+                try:
+                    result = restore(cfg, revision, destination)
+                except BackupError:
+                    raise exc from None
+                return dict(result, source='original_history', compact_error=str(exc))
     if tip is not None:
         raise BackupError('COMPACT_TIP_REQUIRES_COMPACT_ARCHIVE')
     return restore(cfg, revision, destination, repo=repo)
@@ -1844,7 +2219,7 @@ def main():
     p.add_argument('--archive')
     p.add_argument('--tip')
     args = parser.parse_args()
-    for sig in (signal.SIGTERM, signal.SIGINT):
+    for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
         signal.signal(sig, request_stop)
     try:
         cfg = json.loads(Path(args.config).read_text())
@@ -1862,7 +2237,7 @@ def main():
             if args.command == 'compact-list':
                 for point in CompactArchive(cfg, archive).points(args.tip):
                     emit_line({'point': point.number, 'commit': point.commit,
-                               'origin': point.origin, 'full': point.full})
+                               'origin': point.origin, 'full': point.full, 'bytes': point.bytes})
                 return 0
             emit_line(compact_verify(
                 cfg, archive, tip=args.tip, source_repo=args.source_repo,
@@ -1875,7 +2250,7 @@ def main():
             watch(backup)
         else:
             return 0 if backup.once() else 1
-    except (BackupError, sqlite3.Error, OSError, ValueError) as exc:
+    except (BackupError, sqlite3.Error, OSError, ValueError, MemoryError) as exc:
         print(str(exc) if isinstance(exc, BackupError) else type(exc).__name__, file=sys.stderr)
         return 1
     return 0

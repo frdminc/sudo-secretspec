@@ -13,6 +13,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 import uuid
+import weakref
 
 import backup
 from test_backup import append_event, audit_fixture
@@ -306,12 +307,18 @@ class CaptureTests(CompactCase):
     def test_switching_format_leaves_original_history_and_resets_freshness(self):
         old = self.legacy(1)[0]
         history = self.root / 'backup state' / 'history'
+        unmigrated = backup.Backup(self.compact_cfg())
+        with patch.object(backup.time, 'sleep'):
+            self.assertFalse(unmigrated.once())
+        self.assertEqual(unmigrated.status['capture_error'], 'COMPACT_MIGRATION_REQUIRED')
+        self.migrate()
+        self.mutate(1)
         new = self.capture(self.compact_cfg())
         self.assertNotEqual(old, new)
         self.assertEqual(subprocess.check_output(
             ['git', '-C', str(history), 'rev-parse', 'HEAD']).decode().strip(), old)
         # Reverting records a fresh original snapshot rather than trusting compact status.
-        self.mutate(1)
+        self.mutate(2)
         self.capture(self.compact_cfg())
         reverted = self.capture()
         self.assertNotIn(reverted, (old, new))
@@ -676,6 +683,272 @@ class CommandLineTests(CompactCase):
         failed = cli('restore', commits[0], self.root / 'no', '--archive', self.archive)
         self.assertEqual(failed.returncode, 1)
         self.assertNotIn(b'Traceback', failed.stderr)
+
+
+class VerificationReuseTests(CompactCase):
+    """Reusing an earlier verification must never accept what a full one refuses."""
+
+    def setUp(self):
+        super().setUp()
+        for _ in range(5):
+            self.event()
+        self.ledger = self.vault / 'broker-audit.sqlite3'
+        self.cache = self.root / 'backup state' / 'audit-verified.json'
+
+    def sql(self, *statements):
+        with contextlib.closing(sqlite3.connect(self.ledger)) as db, db:
+            for statement in statements:
+                db.execute(statement)
+
+    def total(self):
+        with contextlib.closing(sqlite3.connect(self.ledger)) as db:
+            return db.execute('SELECT count(*) FROM events').fetchone()[0]
+
+    def once(self, cfg=None):
+        """One capture; returns success, error and the audit rows re-derived."""
+        real, derived = uuid.UUID, []
+
+        def count(*args, **kwargs):
+            derived.append(1)
+            return real(*args, **kwargs)
+
+        instance = backup.Backup(cfg or self.cfg)
+        with patch.object(backup.uuid, 'UUID', count), patch.object(backup.time, 'sleep'):
+            success = instance.once()
+        return success, instance.status.get('capture_error'), len(derived)
+
+    def staged_states(self):
+        real, seen = backup.audit_state, []
+
+        def spy(path, credentials=None):
+            if '.capture-' in str(path):
+                seen.append(path)
+            return real(path, credentials)
+
+        return patch.object(backup, 'audit_state', spy), seen
+
+    def test_cold_start_then_only_new_rows_are_derived(self):
+        self.assertEqual(self.once(), (True, None, self.total()))
+        self.assertEqual(self.cache.stat().st_mode & 0o777, 0o600)
+        remembered = self.cache.read_bytes()
+        spy, staged = self.staged_states()
+        with spy:
+            self.assertEqual(self.once(), (True, None, 0))  # unchanged
+            (self.vault / 'extra dir' / 'empty').write_bytes(b'unrelated')
+            self.assertEqual(self.once(), (True, None, 0))
+        self.assertEqual(staged, [])
+        self.assertEqual(self.cache.read_bytes(), remembered)
+        self.event()
+        spy, staged = self.staged_states()
+        with spy:
+            self.assertEqual(self.once(), (True, None, 2))
+        self.assertEqual(len(staged), 1)
+        self.assertEqual(json.loads(self.cache.read_text())['rows'], self.total())
+        self.assertEqual(self.once(), (True, None, 0))
+
+    def test_every_remembered_prefix_extends_like_a_full_verification(self):
+        with patch.object(backup, 'AUDIT_BLOCK_ROWS', 4):
+            records = [backup.verify_audit(self.ledger)]
+            for _ in range(5):
+                self.event()
+                records.append(backup.verify_audit(self.ledger))
+            full = records[-1]
+            self.assertEqual(full['rows'], self.total())
+            for record in records:
+                with patch.object(backup.uuid, 'UUID', wraps=uuid.UUID) as derived:
+                    self.assertEqual(backup.walk_audit(self.ledger, record), full)
+                self.assertEqual(derived.call_count, full['rows'] - record['rows'])
+
+    def test_old_row_changes_are_refused_despite_a_matching_head(self):
+        self.assertTrue(self.once()[0])
+        original, remembered = self.ledger.read_bytes(), self.cache.read_bytes()
+        changes = {
+            'text': ["UPDATE events SET operation='get' WHERE sequence=1"],
+            'text after a NUL': ["UPDATE events SET client=client||char(0)||'x' WHERE sequence=1"],
+            'value type': ['UPDATE events SET reason_sha256=CAST(reason_sha256 AS BLOB) WHERE sequence=2'],
+            'null': ["UPDATE events SET command_basename='' WHERE sequence=2"],
+            'number': ['UPDATE events SET timestamp_ns=timestamp_ns+1 WHERE sequence=3'],
+            'stored hash': ["UPDATE events SET event_hash=replace(hex(zeroblob(32)),'0','a') WHERE sequence=3"],
+            'removed row': ['DELETE FROM events WHERE sequence=3'],
+            'duplicate row': ['CREATE TABLE copy AS SELECT * FROM events WHERE sequence=2',
+                              'UPDATE copy SET sequence=0', 'INSERT INTO events SELECT * FROM copy'],
+            'reordered rows': ['UPDATE events SET sequence=-1 WHERE sequence=3',
+                               'UPDATE events SET sequence=3 WHERE sequence=4',
+                               'UPDATE events SET sequence=4 WHERE sequence=-1'],
+            'truncated, head kept': ['DELETE FROM events WHERE sequence > '
+                                     '(SELECT max(sequence) FROM events) - 2'],
+            'head only': ['UPDATE head SET sequence=sequence+1'],
+            'second head': ['INSERT INTO head SELECT * FROM head'],
+        }
+        for appended in (False, True):
+            for name, statements in changes.items():
+                with self.subTest(name, appended=appended):
+                    self.ledger.write_bytes(original)
+                    self.cache.write_bytes(remembered)
+                    if appended:
+                        self.event()
+                    self.sql(*statements)
+                    success, error, _ = self.once()
+                    self.assertFalse(success)
+                    self.assertIn(error, ('AUDIT_CHAIN_INVALID', 'AUDIT_HEAD_INVALID', 'ValueError',
+                                          'TypeError'))
+                    self.assertEqual(self.cache.read_bytes(), remembered)
+                    # The same answer as with nothing remembered.
+                    self.cache.unlink()
+                    self.assertEqual(self.once()[:2], (False, error))
+                    self.assertFalse(self.cache.exists())
+        self.ledger.write_bytes(original)
+        self.assertEqual(self.once()[:2], (True, None))
+
+    def test_changed_rows_or_columns_which_stay_valid_are_verified_in_full(self):
+        self.assertTrue(self.once()[0])
+        for name, statement in (
+                ('equivalent bytes', 'UPDATE events SET names_json=\'[ "SYNTHETIC" ]\' WHERE sequence=1'),
+                ('added column', "ALTER TABLE events ADD COLUMN extra TEXT DEFAULT 'x'"),
+                ('renamed column', 'ALTER TABLE events RENAME COLUMN extra TO other')):
+            with self.subTest(name):
+                self.sql(statement)
+                self.assertEqual(self.once(), (True, None, self.total()))
+        # A rewound but consistent chain is internally valid, as before.
+        self.sql('DELETE FROM events WHERE sequence > (SELECT max(sequence) FROM events) - 2',
+                 'UPDATE head SET (sequence, event_hash) = (SELECT sequence, event_hash FROM events '
+                 'ORDER BY sequence DESC LIMIT 1)')
+        self.assertEqual(self.once(), (True, None, self.total()))
+
+    def test_unusable_memory_means_full_verification(self):
+        self.assertTrue(self.once()[0])
+        good = self.cache.read_bytes()
+        edited = json.loads(good)
+        edited['rows'] -= 1
+        elsewhere = self.root / 'planted'
+        elsewhere.write_bytes(good)
+        elsewhere.chmod(0o600)
+
+        def symlink():
+            self.cache.unlink()
+            self.cache.symlink_to(elsewhere)
+
+        spoilers = {
+            'missing': self.cache.unlink,
+            'not json': lambda: self.cache.write_bytes(b'\xff garbage'),
+            'cut short': lambda: self.cache.write_bytes(good[:-40]),
+            'wrong shape': lambda: self.cache.write_bytes(b'[1]'),
+            'nested': lambda: self.cache.write_bytes(b'[' * 100000),
+            'edited': lambda: self.cache.write_text(json.dumps(edited)),
+            'readable by others': lambda: self.cache.chmod(0o644),
+            'symlink': symlink,
+            'fifo': lambda: (self.cache.unlink(), os.mkfifo(self.cache, 0o600)),
+            'directory': lambda: (self.cache.unlink(), self.cache.mkdir()),
+        }
+        for name, spoil in spoilers.items():
+            with self.subTest(name):
+                spoil()
+                self.assertEqual(self.once(), (True, None, self.total()))
+                if name != 'directory':  # which also cannot be replaced
+                    self.assertEqual(self.cache.read_bytes(), good)
+        self.assertEqual(elsewhere.read_bytes(), good)
+        self.cache.rmdir()
+        self.assertTrue(self.once()[0])
+        with patch.object(backup, 'SOURCE_DIGEST', 'another release'):
+            self.assertEqual(self.once(), (True, None, self.total()))
+        self.assertEqual(self.once(), (True, None, self.total()))
+
+    def test_retry_after_publication_failure_reuses_the_verification(self):
+        with patch.object(backup.Backup, 'append_snapshot', side_effect=OSError('synthetic')):
+            success, error, derived = self.once()
+        self.assertEqual((success, error), (False, 'OSError'))
+        self.assertEqual(derived, self.total())  # three attempts, one verification
+        self.assertEqual(self.once(), (True, None, 0))
+
+    def test_unfinished_operations_are_checked_when_rows_are_reused(self):
+        append_event(self.ledger, 'attempt', str(uuid.uuid4()))
+        anchor = backup.build_offline_anchor(self.vault)
+        for number in range(2):
+            image = self.root / ('image %d' % number)
+            image.mkdir(mode=0o700)
+            result = backup.capture(self.vault, image, historical_anchor=anchor,
+                                    verification=self.root / 'remembered')
+            self.assertEqual(result['audit']['pending'], 1)
+        image = self.root / 'unanchored image'
+        image.mkdir(mode=0o700)
+        with self.assertRaisesRegex(backup.BackupError, 'AUDIT_UNFINISHED_OPERATION'):
+            backup.capture(self.vault, image, verification=self.root / 'remembered')
+
+    def test_restore_migration_and_verification_never_read_it(self):
+        commit = self.capture()
+        forbidden = patch.object(backup, 'load_verification', side_effect=AssertionError('read'))
+        with forbidden:
+            with patch.object(backup.uuid, 'UUID', wraps=uuid.UUID) as derived:
+                self.restore(commit)
+            # Positional calls come from the verifier; uuid4 passes keywords.
+            self.assertEqual(len([c for c in derived.call_args_list if c[0]]), self.total())
+            self.migrate()
+            work = self.root / 'verification work'
+            work.mkdir(mode=0o700)
+            backup.compact_verify(self.cfg, self.archive, workdir=work, emit=lambda _: None)
+            self.restore(commit, archive=self.archive)
+
+
+class MigrationResumeTests(CompactCase):
+    def metadata(self):
+        return ((self.archive / 'migration.json').read_bytes(),
+                self.git('rev-parse', 'HEAD'))
+
+    def refused(self, **options):
+        before = self.metadata()
+        with self.assertRaisesRegex(backup.BackupError, 'MIGRATION_SOURCE_OLDER'):
+            self.migrate(**options)
+        self.assertEqual(self.metadata(), before)
+
+    def test_older_tip_leaves_a_completed_migration_intact(self):
+        commits = self.legacy(4)
+        self.migrate()
+        self.refused(tip=commits[1])
+        self.capture(self.compact_cfg())  # unchanged vault, no new point
+        self.mutate(4)
+        native = self.capture(self.compact_cfg())
+        before = self.metadata()[0]
+        self.assertEqual(self.migrate()['added'], 0)
+        self.assertEqual(self.metadata(), (before, native.encode() + b'\n'))
+        self.refused(tip=commits[2])
+
+    def test_older_tip_cannot_complete_an_unfinished_migration(self):
+        commits = self.legacy(4)
+        real = backup.LegacyHistory.snapshot
+
+        def interrupted(source, revision):
+            if revision == commits[2]:
+                raise SystemExit(143)
+            return real(source, revision)
+
+        with patch.object(backup.LegacyHistory, 'snapshot', interrupted):
+            with self.assertRaises(SystemExit):
+                self.migrate()
+        self.refused(tip=commits[1])
+        self.refused(tip=commits[2])
+        self.assertEqual(self.migrate()['added'], 2)
+
+    def test_one_point_of_originals_is_held_at_a_time(self):
+        self.legacy(4)
+        real = backup.LegacyHistory.snapshot
+
+        class Members(list):
+            pass
+
+        earlier = []
+
+        def watched(source, revision):
+            self.assertEqual([r for r in earlier if r() is not None], [])
+            members, digests = real(source, revision)
+            members = Members(members)
+            earlier.append(weakref.ref(members))
+            return members, digests
+
+        with patch.object(backup.LegacyHistory, 'snapshot', watched):
+            self.migrate()
+            source = self.root / 'backup state' / 'history'
+            backup.compact_verify(self.cfg, self.archive, source_repo=source, emit=lambda _: None)
+        self.assertEqual(len(earlier), 8)
 
 
 if __name__ == '__main__':

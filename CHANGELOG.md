@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- Vault backup captures use much less CPU when the audit history was already
+  verified (0.21.1-sudo.11+). Unchanged audit rows are compared exactly instead
+  of having their hashes derived again; a changed older row is still refused.
+  `compact-migrate` now refuses a source commit older than what it already
+  migrated or was asked to migrate (`MIGRATION_SOURCE_OLDER`), and migration and
+  verification hold the files of one recovery point at a time.
+
 - Backup setup can start new installations in the compact format
   (0.21.1-sudo.11+): `install.py --compact-archive` on macOS, Debian and Ubuntu,
   and `services.sudo-secretspec.backup.compact` on NixOS. Running the installer
