@@ -23,7 +23,7 @@ Package installation never configures this privileged service automatically.
 
 ## Quick start (short forms)
 
-After the binary is available (`brew install` or local build):
+Starting with 0.21.1-sudo.11 on Apple Silicon, use the [single-version Homebrew installer](../packaging/README.md#keep-one-installed-fork-version) to install or upgrade the fork. Once its binaries are available:
 
 ```bash
 # Preferred short install forms

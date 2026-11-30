@@ -13,6 +13,35 @@ class SudoSecretspec < Formula
   license "Apache-2.0"
   head "https://github.com/frdminc/sudo-secretspec.git", branch: "sudo-main"
 
+  # Homebrew evaluates runtime requirements before a bottle pour as well as a
+  # source build. A deliberately staged upgrade has its own final cleanup.
+  class SingleVersionRequirement < Requirement
+    fatal true
+
+    satisfy(build_env: false) do
+      rack = HOMEBREW_CELLAR/"sudo-secretspec"
+      kegs = rack.directory? ? rack.children.select(&:directory?) : []
+      next true if kegs.empty?
+
+      exclusions = ENV.fetch("HOMEBREW_NO_CLEANUP_FORMULAE", "").split(",")
+      next false if exclusions.any? { |name| name.split("/").last == "sudo-secretspec" }
+      next false if kegs.any? { |keg| keg.basename.to_s.start_with?("HEAD-") || Keg.new(keg).keepme_refs.present? }
+
+      ENV["HOMEBREW_SUDO_SECRETSPEC_CHECKED_UPGRADE"] == "1" || !Homebrew::EnvConfig.no_install_cleanup?
+    end
+
+    def tap
+      nil
+    end
+
+    def message
+      "Homebrew cannot guarantee cleanup of the previous sudo-secretspec installation. " \
+        "Review retained HEAD builds, package references and cleanup settings, then run brew sudo-secretspec-install."
+    end
+  end
+
+  depends_on SingleVersionRequirement
+
   depends_on "pkg-config" => :build
   depends_on "rust" => :build
   depends_on "age"

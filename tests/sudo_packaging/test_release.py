@@ -3843,3 +3843,25 @@ def test_watch_jobs_can_recover_during_extra_wait(monkeypatch, release):
     )
     assert sum(sleeps) > 30
     assert len(seen) == 3
+
+
+def test_sync_tap_installs_matching_executable_command(
+    monkeypatch, release, cut, tmp_path
+):
+    (tmp_path / ".git").mkdir()
+    commands = []
+    monkeypatch.setattr(release, "output", lambda *args, **kwargs: "")
+    monkeypatch.setattr(release, "run", lambda argv, **kwargs: commands.append(argv))
+    release.sync_tap(cut, tmp_path, dry_run=False)
+    command = tmp_path / release.TAP_INSTALLER_REL
+    assert command.read_bytes() == release.PACKAGE_INSTALLER.read_bytes()
+    assert command.stat().st_mode & 0o111 == 0o111
+    assert (
+        tmp_path / release.TAP_FORMULA_REL
+    ).read_bytes() == release.FORMULA.read_bytes()
+    assert [
+        "git",
+        "add",
+        str(release.TAP_FORMULA_REL),
+        str(release.TAP_INSTALLER_REL),
+    ] in commands

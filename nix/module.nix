@@ -159,6 +159,12 @@ in
   config = mkIf cfg.enable {
     assertions = [
       {
+        assertion =
+          !cfg.cli.enable
+          || (cfg.package ? version && cfg.cli.package ? version && cfg.package.version == cfg.cli.package.version);
+        message = "The active sudo-secretspec broker and its SecretSpec CLI must declare the same package version. Select both from one fork release.";
+      }
+      {
         assertion = config.security.sudo.enable;
         message = "services.sudo-secretspec needs security.sudo.enable (the boundary is sudo).";
       }

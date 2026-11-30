@@ -50,6 +50,7 @@ ORIGIN_URL = f"https://github.com/{FORK_REPO}.git"
 UPSTREAM_URL = f"https://github.com/{UPSTREAM_REPO}.git"
 FORMULA_REL = Path("packaging/homebrew/sudo-secretspec.rb")
 FORMULA = ROOT / FORMULA_REL
+PACKAGE_INSTALLER = ROOT / "packaging/homebrew/install-or-upgrade.sh"
 DEFAULT_TAP = Path.home() / "src" / "homebrew-sudo-secretspec"
 # The Homebrew tap is named after the fork's owner and repo, so both derive from
 # FORK_REPO. Moving the fork to another org then means editing one constant --
@@ -192,6 +193,7 @@ LINUX_MEDIA_EXECUTABLES = frozenset({"libexec/sudo-secretspec", LINUX_OBSERVER})
 # so it can be compared with the archive hashed here for the formula.
 SOURCE_SHA_FILE = "source.sha256"
 TAP_FORMULA_REL = Path("Formula/sudo-secretspec.rb")
+TAP_INSTALLER_REL = Path("cmd/brew-sudo-secretspec-install")
 # What `brew bottle --json` writes for this tap's formula (the throwaway tap
 # `brew tap-new` makes in the bottle job has the same name as the real one).
 # `brew bottle --merge --write` opens that path under Homebrew's repository, so
@@ -227,6 +229,11 @@ BOTTLE_FILENAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+-]*")
 CI_GATE_WORKFLOW = "linux-ci.yml"
 # Install the tap formula, never Homebrew's API copy of a formula.
 BREW_ENV = {"HOMEBREW_NO_INSTALL_FROM_API": "1"}
+BREW_STAGED_ENV = {
+    **BREW_ENV,
+    "HOMEBREW_NO_INSTALL_CLEANUP": "1",
+    "HOMEBREW_SUDO_SECRETSPEC_CHECKED_UPGRADE": "1",
+}
 # The one place that names the escape hatch; every bottle failure repeats it.
 BOTTLE_FALLBACK_HINT = (
     "The tag and Release are already published, so re-running release.py is "
@@ -1238,7 +1245,11 @@ def sync_tap(release: Release, tap_path: Path, *, dry_run: bool) -> None:
     destination = tap_path / "Formula" / "sudo-secretspec.rb"
     if dry_run:
         log(f"[dry-run] copy {FORMULA_REL} -> {destination}")
-        run(["git", "add", "Formula/sudo-secretspec.rb"], cwd=tap_path, dry_run=True)
+        run(
+            ["git", "add", str(TAP_FORMULA_REL), str(TAP_INSTALLER_REL)],
+            cwd=tap_path,
+            dry_run=True,
+        )
         run(
             ["git", "commit", "-m", f"sudo-secretspec {release.version}"],
             cwd=tap_path,
@@ -1253,7 +1264,10 @@ def sync_tap(release: Release, tap_path: Path, *, dry_run: bool) -> None:
     )
     destination.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(FORMULA, destination)
-    run(["git", "add", "Formula/sudo-secretspec.rb"], cwd=tap_path)
+    installer = tap_path / TAP_INSTALLER_REL
+    installer.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(PACKAGE_INSTALLER, installer)
+    run(["git", "add", str(TAP_FORMULA_REL), str(TAP_INSTALLER_REL)], cwd=tap_path)
     if output(["git", "diff", "--cached", "--name-only"], cwd=tap_path):
         run(["git", "commit", "-m", f"sudo-secretspec {release.version}"], cwd=tap_path)
         run(["git", "push", "origin", "HEAD"], cwd=tap_path)
@@ -1862,7 +1876,7 @@ def install_from_source(*, dry_run: bool) -> None:
     run(
         argv,
         cwd=Path.home(),
-        env={**BREW_ENV, "HOMEBREW_MAKE_JOBS": "1"},
+        env={**BREW_STAGED_ENV, "HOMEBREW_MAKE_JOBS": "1"},
         capture=False,
         dry_run=dry_run,
     )
@@ -1912,7 +1926,7 @@ def brew_install_and_test(*, build_from_source: bool, dry_run: bool) -> str:
         # finds no bottle it can pour; the cause is named, not hidden.
         result = run(
             ["brew", "reinstall", "--force-bottle", FORMULA_NAME],
-            env=BREW_ENV,
+            env=BREW_STAGED_ENV,
             capture=False,
             check=False,
             dry_run=dry_run,
@@ -2145,6 +2159,12 @@ def _release_body(
                 )
             if not args.dry_run:
                 verify_readback(release, prefix)
+            run(
+                [str(PACKAGE_INSTALLER), release.version],
+                env=BREW_ENV,
+                dry_run=args.dry_run,
+                capture=False,
+            )
 
 
 def describe(error: subprocess.CalledProcessError) -> str:
