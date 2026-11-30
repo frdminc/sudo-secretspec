@@ -76,15 +76,19 @@ jobs:
         run: nix profile install nixpkgs#devenv
       - name: Build staticlib + CLI and run the Haskell SDK test-suite
         run: |
+          # Everything below is one single-quoted bash -c argument. A single
+          # quote anywhere in it, an apostrophe in a comment included, ends the
+          # argument early and runs the rest outside the devenv shell.
           devenv shell -- bash -c '
             set -euo pipefail
             cargo build -p libsecretspec -p secretspec
-            target_dir="$(cargo metadata --no-deps --format-version 1 | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')"
+            target_dir="$(cargo metadata --no-deps --format-version 1 \
+              | grep -o "\"target_directory\":\"[^\"]*\"" | head -1 | sed "s/.*:\"\(.*\)\"/\1/")"
             export SECRETSPEC_BIN="$target_dir/debug/secretspec"
-            # The codegen test runs the CLI, which links the system sqlite. devenv
-            # builds against nix's sqlite but does not export its lib dir, so on
-            # Linux the dynamic loader cannot find libsqlite3.so.0 at runtime.
-            # macOS finds Homebrew's sqlite via its install name, so it needs nothing.
+            # The codegen test runs the CLI, which links the system sqlite. The
+            # devenv shell builds against the nix sqlite but does not put it on
+            # the loader path, so on Linux libsqlite3.so.0 is not found at runtime.
+            # macOS resolves sqlite by its install name, so it needs nothing.
             if [ "$(uname)" = Linux ]; then
               sqlite_lib="$(pkg-config --variable=libdir sqlite3)"
               export LD_LIBRARY_PATH="$sqlite_lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
