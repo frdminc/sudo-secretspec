@@ -307,12 +307,18 @@ class CaptureTests(CompactCase):
     def test_switching_format_leaves_original_history_and_resets_freshness(self):
         old = self.legacy(1)[0]
         history = self.root / 'backup state' / 'history'
+        unmigrated = backup.Backup(self.compact_cfg())
+        with patch.object(backup.time, 'sleep'):
+            self.assertFalse(unmigrated.once())
+        self.assertEqual(unmigrated.status['capture_error'], 'COMPACT_MIGRATION_REQUIRED')
+        self.migrate()
+        self.mutate(1)
         new = self.capture(self.compact_cfg())
         self.assertNotEqual(old, new)
         self.assertEqual(subprocess.check_output(
             ['git', '-C', str(history), 'rev-parse', 'HEAD']).decode().strip(), old)
         # Reverting records a fresh original snapshot rather than trusting compact status.
-        self.mutate(1)
+        self.mutate(2)
         self.capture(self.compact_cfg())
         reverted = self.capture()
         self.assertNotIn(reverted, (old, new))
