@@ -57,7 +57,7 @@ keys are missing.
 `install` auto-detects common declaration paths and existing vaults, and
 prompts on a TTY when needed. Since `0.19.1-sudo.17` it adopts the vault the
 installed config names without `--adopt-existing`, announcing it on
-stderr, so the plain form above is also the upgrade form. `--adopt-existing`
+stderr. Use the package entry point from the table for each upgrade. `--adopt-existing`
 is still required for a vault found only by scanning well-known paths, which
 includes the retired wrapper's store that migration leaves in place. Use flags
 only to override defaults. For example, with Homebrew:

@@ -462,6 +462,7 @@ jobs:
             Pop-Location
           }
 
+      # SDK 8.0.428 includes NativeAOT 8.0.34 (GHSA-p3jp-9v83-76w9).
       - name: Restore, run, and NativeAOT-publish on Alpine
         if: matrix.musl
         shell: bash

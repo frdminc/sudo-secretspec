@@ -141,12 +141,14 @@ jobs:
       - name: Load the installed Windows wheel
         if: runner.os == 'Windows'
         shell: pwsh
+        env:
+          WHEEL_PYTHON: ${{ steps.python.outputs.python-path }}
         run: |
           $wheels = @(Get-ChildItem wheelhouse -Filter '*.whl')
           if ($wheels.Count -ne 1) { throw "Expected exactly one wheel" }
-          python -m pip install --no-index --no-deps $wheels[0].FullName
+          & $env:WHEEL_PYTHON -m pip install --no-index --no-deps $wheels[0].FullName
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python -I -c "from secretspec._native import abi_version; assert abi_version()"
+          & $env:WHEEL_PYTHON -I -c "from secretspec._native import abi_version; assert abi_version()"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: wheels-${{ matrix.target }}${{ matrix.freethreaded && '-freethreaded' || '' }}
