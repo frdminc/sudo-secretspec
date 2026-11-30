@@ -1,4 +1,4 @@
-# Set up SecretSpec secret sharing (0.21.1-sudo.11+)
+# Set up SecretSpec secret sharing (0.21.1-sudo.12+)
 
 This guide is for someone who has been given access to a team's SOPS/age share,
 or who wants to store credentials on their own computer, with an AI assistant
@@ -39,7 +39,7 @@ yourself.
 
 | Need | For |
 | --- | --- |
-| Release 0.21.1-sudo.11 or newer, from the [install instructions](../README.md#install) | The helper's `--destination`, `--preflight` and `--receipt` |
+| Release 0.21.1-sudo.12 or newer, from the [install instructions](../README.md#install) | The helper's `--destination`, `--preflight` and `--receipt` |
 | Python 3.9 or newer, macOS or Linux | The helper and the demo |
 | `secretspec` with the `sops` provider, [`sops`](https://github.com/getsops/sops), [`age`](https://github.com/FiloSottile/age) | A share, and the demo |
 | `sudo-secretspec`, installed by an operator | The managed broker only |
@@ -160,7 +160,7 @@ python3 -I "$S" --destination sops \
 without `--preflight`, with a new receipt name. Input is hidden, and nothing is
 stored until you confirm. On a headless Linux host this is the only way.
 
-**Or: one fresh copy at a time** (macOS, or a Linux desktop with 0.21.1-sudo.11+).
+**Or: one fresh copy at a time** (macOS, or a Linux desktop with 0.21.1-sudo.12+).
 After a successful preflight, the assistant names one credential; you copy it from
 the issuer and say so; it runs:
 
@@ -227,7 +227,7 @@ a share, commit only encrypted files and follow its maintainers' review process.
 | `is not a sops:// store` | Wrong alias. Do not switch destination to get past it. |
 | `reaches the managed broker's storage` | The manifest, user configuration or alias points at broker files. Fix the path; broker secrets go only through `--destination managed`. |
 | `--clipboard needs pbpaste and pbcopy` | Nothing was read. Use typed entry in your terminal, or on a Linux desktop install a listed clipboard tool and run it in that session. |
-| The helper does not list `--destination` | The installed skill predates 0.21.1-sudo.11. |
+| The helper does not list `--destination` | The installed skill predates 0.21.1-sudo.12. |
 
 The helper protects values from chat, command arguments and its own output. It
 cannot protect them from other software running as you, from your clipboard

@@ -17,7 +17,7 @@ Any agent, any provider. The operator runs it; the agent reads the result from t
     secrets-collect.py ... --declare      # declare names not yet declared (--optional) first
     secrets-collect.py ... --notify-to ROLE   # needs SECRETS_COLLECT_NOTIFIER (an executable)
 
-Destinations (0.21.1-sudo.11+). Without --destination the store is the managed broker, as before.
+Destinations (0.21.1-sudo.12+). Without --destination the store is the managed broker, as before.
 
     secrets-collect.py --destination managed ... --receipt /private/dir/r.json
     secrets-collect.py --destination project --manifest /abs/secretspec.toml --profile P \\
@@ -36,7 +36,7 @@ another destination.
     # (keys with `/+=` in the alphabet: add --literal, :LEN still required)
     secrets-collect.py --secret 'NAME=desc:LEN' --clipboard --yes
 
-Clipboard tools: pbpaste and pbcopy, on macOS only. Elsewhere (0.21.1-sudo.11+) a Linux desktop:
+Clipboard tools: pbpaste and pbcopy, on macOS only. Elsewhere (0.21.1-sudo.12+) a Linux desktop:
 wl-paste and wl-copy when WAYLAND_DISPLAY is set, else xclip when DISPLAY is set (the CLIPBOARD
 selection; PRIMARY is never read or cleared). xsel is not used: it can neither list what the
 clipboard offers nor set a private type, so only reading the content again could check a clear.

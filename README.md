@@ -107,7 +107,7 @@ and the distributable skills described below.
 ### Agent skills (0.21.1-sudo.10+)
 
 To set up with an AI assistant, start with the
-[onboarding guide](sudo-secretspec/ONBOARDING.md) (0.21.1-sudo.11+).
+[onboarding guide](sudo-secretspec/ONBOARDING.md) (0.21.1-sudo.12+).
 
 [`/secretspec`](skills/secretspec/SKILL.md) covers managed credentials, plain
 SecretSpec projects and team SOPS/age sharing. It treats managed or unclear tasks

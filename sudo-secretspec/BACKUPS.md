@@ -22,7 +22,7 @@ anchor is retained inside encrypted snapshots; the historical count is public
 health metadata. Without such offline evidence, an unresolved attempt still
 blocks capture.
 
-Capture remembers its last audit verification (0.21.1-sudo.11+) in
+Capture remembers its last audit verification (0.21.1-sudo.12+) in
 `audit-verified.json` in the state directory, readable by root only. A captured
 audit database identical to that one is not verified again. In a changed one,
 every earlier row is read and compared exactly with what was verified, and only
@@ -52,13 +52,13 @@ keys, enables services, or provisions a remote repository. Review the shipped
 installer and choose an SSH destination before running setup explicitly:
 
 **New installations should use the [compact archive](#compact-archive-0211-sudo11)
-(0.21.1-sudo.11+)**, which stores only the changed pages of each point instead of
+(0.21.1-sudo.12+)**, which stores only the changed pages of each point instead of
 a full copy of the vault. Name a new local directory with `--compact-archive` and
 a new, empty repository with `--remote-repo`:
 
 ```bash
 # macOS; replace the operator, host, and remote path with your own values.
-# --compact-archive requires 0.21.1-sudo.11+; setup needs administrator authentication.
+# --compact-archive requires 0.21.1-sudo.12+; setup needs administrator authentication.
 sudo /usr/bin/python3 "$(brew --prefix sudo-secretspec)/share/sudo-secretspec/backup/install.py" \
   --operator YOUR_LOCAL_USER \
   --remote-host YOUR_BACKUP_HOST \
@@ -69,7 +69,7 @@ sudo /usr/bin/python3 "$(brew --prefix sudo-secretspec)/share/sudo-secretspec/ba
 
 Without `--compact-archive` a first installation uses the full format.
 
-### Running the installer again (0.21.1-sudo.11+)
+### Running the installer again (0.21.1-sudo.12+)
 
 Run it again with the same `--operator`, `--remote-host` and `--remote-repo` to
 upgrade the helpers. A rerun keeps the format, archive, mirror, recipient, SSH
@@ -111,7 +111,7 @@ Installed macOS paths (0.21.1-sudo.6+):
 **Debian and Ubuntu with systemd.** Install the fork’s Debian package, provision the broker, and confirm that the backup operator can reach the mirror over SSH using a verified host key. Review the backup installer from the package. Run it explicitly to provision the encrypted history and start the backup service.
 
 ```sh
-# New installation, compact format (--compact-archive requires 0.21.1-sudo.11+).
+# New installation, compact format (--compact-archive requires 0.21.1-sudo.12+).
 sudo /usr/bin/python3 -I /usr/lib/sudo-secretspec/installer/share/sudo-secretspec/backup/install.py \
   --operator YOUR_LOCAL_USER --remote-host YOUR_BACKUP_HOST \
   --remote-repo /absolute/path/to/vault-compact.git \
@@ -122,7 +122,7 @@ sudo-secretspec backup status
 See [running the installer again](#running-the-installer-again-0211-sudo11)
 before an upgrade.
 
-**NixOS.** Use the fork’s flake module. Provision a protected recovery identity outside the Nix store and an append-only bare Git mirror. Set `services.sudo-secretspec.backup.enable`, and configure the runtime key and known-hosts paths for the chosen mirror. For a new installation (0.21.1-sudo.11+) set `backup.compact.archive` and `backup.compact.remote` (a new, empty mirror) and leave `backup.remote` unset; the full format uses `backup.remote` alone. The module builds the protected configuration at runtime. [Module options](../nix/backup.nix)
+**NixOS.** Use the fork’s flake module. Provision a protected recovery identity outside the Nix store and an append-only bare Git mirror. Set `services.sudo-secretspec.backup.enable`, and configure the runtime key and known-hosts paths for the chosen mirror. For a new installation (0.21.1-sudo.12+) set `backup.compact.archive` and `backup.compact.remote` (a new, empty mirror) and leave `backup.remote` unset; the full format uses `backup.remote` alone. The module builds the protected configuration at runtime. [Module options](../nix/backup.nix)
 
 **Mirror resource use (next downstream release after .10).** Each changed capture still appends an encrypted snapshot. The helper streams large ciphertexts, disables Git delta search and uses one pack thread. On a command timeout or service stop it kills the command’s local process group. After a failed push the running watcher continues local captures and waits five minutes before another mirror attempt. The watcher catches up one snapshot per push, verifies the remote ref, then schedules another attempt after five seconds while behind. Health continues to report the mirror as stale until it reaches the current local commit. A link too slow to deliver even one snapshot within the 60-second push timeout still needs attention. Check `mirror_error` and the last verified mirror time before relying on the remote copy.
 
@@ -171,23 +171,23 @@ A recent failed attempt is not successful protection. Inspect the private
 incident log and service health rather than rerunning setup over a missing
 vault. Normal backup use requires no plaintext export to the caller.
 
-## Compact archive (0.21.1-sudo.11+)
+## Compact archive (0.21.1-sudo.12+)
 
 The original format stores a complete encrypted copy of the vault for every
-changed point. The compact archive (0.21.1-sudo.11+) stores one immutable segment
+changed point. The compact archive (0.21.1-sudo.12+) stores one immutable segment
 per point: the file list and metadata, the original backup manifest and the
 changed 4 KiB pages of every file. A segment is one xz stream (Python's built-in
 `lzma`) encrypted with `age`. No other library or interpreter is needed.
 
 It is off until the protected configuration names it. Installing the package never
 sets these keys. A first setup does with `--compact-archive` or the NixOS
-`backup.compact` options (0.21.1-sudo.11+); an existing full-format host changes
+`backup.compact` options (0.21.1-sudo.12+); an existing full-format host changes
 only through the migration below.
 
-NixOS options (0.21.1-sudo.11+), under `services.sudo-secretspec.backup`:
+NixOS options (0.21.1-sudo.12+), under `services.sudo-secretspec.backup`:
 
 ```nix
-# 0.21.1-sudo.11+
+# 0.21.1-sudo.12+
 compact.archive = "/var/lib/sudo-secretspec-backup/compact";
 compact.remote = "backup@mirror.example.net:/srv/backup/vault-compact.git";
 # optional: compact.pushBatchBytes, compact.memoryLimitBytes, minChangeIntervalSeconds
@@ -199,7 +199,7 @@ helper and `--config` path to use), then add the `compact` options and rebuild.
 Without a completed migration in that directory the configuration unit fails and
 backups stay stopped until the options are removed or the migration is finished.
 
-| Key (0.21.1-sudo.11+) | Meaning | Default |
+| Key (0.21.1-sudo.12+) | Meaning | Default |
 |---|---|---|
 | `compact_archive` | New dedicated directory. Ongoing capture writes here and leaves the original history alone. | unset |
 | `compact_remote` | New bare mirror for the compact archive. It must differ from `remote`; without it there is no replication. | unset |
@@ -209,7 +209,7 @@ backups stay stopped until the options are removed or the migration is finished.
 | `compact_checkpoint_bytes` | Write one after this much delta ciphertext. `0` disables. | 256 MiB |
 | `compact_scrub_interval_seconds` | How often every stored object is checked against its id. `0` disables. | 86400 |
 | `min_change_interval_seconds` | Minimum spacing between change-triggered captures, grouping frequent small writes into one point. Hourly capture is unaffected. | 0 |
-| `audit_batch_seconds` (0.21.1-sudo.11+) | Maximum seconds from the first pending audit-only change to a capture attempt (0–300). Other changes inside the backed-up vault, including secrets and `secretspec.toml`, trigger a prompt capture. The next point includes all committed audit rows since the previous point. Set `min_change_interval_seconds` to 0 when enabling this option. | 0 |
+| `audit_batch_seconds` (0.21.1-sudo.12+) | Maximum seconds from the first pending audit-only change to a capture attempt (0–300). Other changes inside the backed-up vault, including secrets and `secretspec.toml`, trigger a prompt capture. The next point includes all committed audit rows since the previous point. Set `min_change_interval_seconds` to 0 when enabling this option. | 0 |
 
 Managed reads may append to both the SQLite audit ledger and
 `.state/secretspec/audit.log`. These writes share one audit window. Some engines
@@ -228,13 +228,13 @@ append-only settings as the original one (no deletes, no non-fast-forward
 updates, automatic maintenance off), and its SSH restriction must allow the new
 repository path.
 
-### Migrate, verify, switch (0.21.1-sudo.11+)
+### Migrate, verify, switch (0.21.1-sudo.12+)
 
 Run as root on the recovery host with the installed helper. Migration and
 verification need the recovery identity named in the configuration.
 
 ```sh
-# 0.21.1-sudo.11+. Use /usr/libexec/... and /etc/... on Linux.
+# 0.21.1-sudo.12+. Use /usr/libexec/... and /etc/... on Linux.
 helper=/usr/local/libexec/sudo-secretspec-backup/backup.py
 sudo /usr/bin/python3 -I "$helper" compact-migrate /var/db/sudo-secretspec-backup/compact
 sudo /usr/bin/python3 -I "$helper" compact-verify \
@@ -271,10 +271,10 @@ original format with a fresh snapshot. Once an archive has captured its own
 points, `compact-migrate` cannot add later original points to it. Those stay
 restorable from the original history. Migrate into a new directory to hold both.
 
-### Restore (0.21.1-sudo.11+)
+### Restore (0.21.1-sudo.12+)
 
 ```sh
-# 0.21.1-sudo.11+. COMMIT is an original or a compact full commit id.
+# 0.21.1-sudo.12+. COMMIT is an original or a compact full commit id.
 sudo /usr/bin/python3 -I "$helper" restore COMMIT /var/db/sudo-secretspec-recovery-check \
   --archive /var/db/sudo-secretspec-backup/compact
 ```
@@ -289,7 +289,7 @@ compact and original commit ids. A restored point has the same files, modes and
 owners as an original restore, passes the same manifest, database and audit
 checks, and keeps any historical audit anchor.
 
-### Integrity and limits (0.21.1-sudo.11+)
+### Integrity and limits (0.21.1-sudo.12+)
 
 - Restore refuses damaged, missing, reordered or repeated segments. Each segment
   names its position and the hash of the segment before it, and carries file
@@ -329,7 +329,7 @@ checks, and keeps any historical audit anchor.
   and restore use unnamed temporary files for ciphertext only. Staging left by a
   killed run is removed by the next capture (`STAGING_REMOVED`).
 
-### Memory use (0.21.1-sudo.11+)
+### Memory use (0.21.1-sudo.12+)
 
 Restore and verification hold the files of one recovery point in memory and read
 everything else a block at a time. Capture and migration hold the current and, at
@@ -482,7 +482,7 @@ backup JSON configuration after checking available RAM. Archives are compressed
 before encryption. No history is pruned to meet a resource limit.
 
 
-### Compress closed observer logs (0.21.1-sudo.11+)
+### Compress closed observer logs (0.21.1-sudo.12+)
 
 On macOS, run the following command as the host operator. On Debian or Ubuntu
 use the installed observer helper under `/usr/libexec/sudo-secretspec-backup`.

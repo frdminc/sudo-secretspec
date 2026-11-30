@@ -3,13 +3,13 @@
 [`scripts/secrets-collect.py`](../scripts/secrets-collect.py) takes values from
 a person and stores them on the store command's standard input. It prints names
 and statuses, never values or their lengths. It stores to one destination: the
-managed broker, or (0.21.1-sudo.11+) a project or SOPS/age target the user chose.
+managed broker, or (0.21.1-sudo.12+) a project or SOPS/age target the user chose.
 
 Requires Python 3.9 or newer (standard library only), on macOS or Linux, and the
 destination's client on `PATH`: `sudo-secretspec`, or `secretspec` (plus `sops`
 and `age` for a share). Clipboard mode also needs a
 [clipboard tool](#clipboard-tools): `pbpaste` and `pbcopy` (macOS), or
-(0.21.1-sudo.11+) a Linux desktop session with wl-clipboard or `xclip`.
+(0.21.1-sudo.12+) a Linux desktop session with wl-clipboard or `xclip`.
 Without one, including on a headless host, use typed input in the person's
 terminal.
 
@@ -17,7 +17,7 @@ The person chooses every value: they type it, or copy it for the one name you
 asked for and then say so. Never watch or poll the clipboard, never read it for
 any other purpose, and never run clipboard mode before they confirm.
 
-## Destinations (0.21.1-sudo.11+)
+## Destinations (0.21.1-sudo.12+)
 
 `python3 -I "$S" --help` lists `--destination` when the helper has it. An older
 helper stores to the managed broker only; do not use it for any other target.
@@ -68,7 +68,7 @@ The preflight reads the destination but cannot prove a write will succeed, and
 for a share whose profile file does not exist yet it cannot test the identity.
 Verify presence afterwards with the same profile and alias.
 
-## Request, collect, resume (0.21.1-sudo.11+)
+## Request, collect, resume (0.21.1-sudo.12+)
 
 1. Confirm with the person the destination, profile and names.
 2. Make a private directory for receipts: `mktemp -d`. Each run needs a new file
@@ -110,7 +110,7 @@ the value on the clipboard. Clearing replaces the current clipboard only; a
 clipboard manager or a synced clipboard may keep its own copy, so ask the person
 to remove it there.
 
-## Receipt (0.21.1-sudo.11+)
+## Receipt (0.21.1-sudo.12+)
 
 `--receipt FILE` writes a JSON file readable only by its owner, in a directory
 only they can write, and updates it as the run proceeds. It holds the
@@ -175,7 +175,7 @@ Take it from the issuer's documentation, not from a value.
    [broker.md](broker.md#declaration-lifecycle)).
 5. `--reason` sets the audit reason. Keep it free of values.
 6. `--notify-to ROLE` sends names to another party: the stored names, or
-   (0.21.1-sudo.11+) every name with its status when a store fails. It needs
+   (0.21.1-sudo.12+) every name with its status when a store fails. It needs
    `SECRETS_COLLECT_NOTIFIER` set to an executable that takes the role as its one
    argument and reads the message on standard input. Without a notifier, use a
    receipt.
@@ -187,13 +187,13 @@ Take it from the issuer's documentation, not from a value.
 | System | The helper uses | Overwrite it yourself with |
 | --- | --- | --- |
 | macOS | `pbpaste` and `pbcopy` | `printf cleared \| pbcopy` |
-| Linux (0.21.1-sudo.11+) with `WAYLAND_DISPLAY` set | `wl-paste` and `wl-copy` ([wl-clipboard](https://github.com/bugaevc/wl-clipboard)) | `printf cleared \| wl-copy >/dev/null 2>&1` |
-| Linux (0.21.1-sudo.11+), else with `DISPLAY` set | [`xclip`](https://github.com/astrand/xclip) | `printf cleared \| xclip -selection clipboard >/dev/null 2>&1` |
+| Linux (0.21.1-sudo.12+) with `WAYLAND_DISPLAY` set | `wl-paste` and `wl-copy` ([wl-clipboard](https://github.com/bugaevc/wl-clipboard)) | `printf cleared \| wl-copy >/dev/null 2>&1` |
+| Linux (0.21.1-sudo.12+), else with `DISPLAY` set | [`xclip`](https://github.com/astrand/xclip) | `printf cleared \| xclip -selection clipboard >/dev/null 2>&1` |
 
-From 0.21.1-sudo.11, `pbpaste` and `pbcopy` are used on macOS only; commands
+From 0.21.1-sudo.12, `pbpaste` and `pbcopy` are used on macOS only; commands
 with those names elsewhere are ignored.
 
-On Linux (0.21.1-sudo.11+):
+On Linux (0.21.1-sudo.12+):
 
 - Anything else is refused before anything is read: a headless host, a service or
   SSH shell with neither variable, or a missing tool. With `WAYLAND_DISPLAY` set,
@@ -253,7 +253,7 @@ On Linux (0.21.1-sudo.11+):
 | 0 | Stored (or preflight or dry run passed), clipboard cleared if it was read. |
 | 1 | Refused or failed; read the message and the receipt. |
 | 2 | Invalid call; the clipboard was not read. Fix the call. |
-| 3 | Done, but the clipboard was **not** cleared, or on Linux (0.21.1-sudo.11+) the clear could not be confirmed. Overwrite it now. |
+| 3 | Done, but the clipboard was **not** cleared, or on Linux (0.21.1-sudo.12+) the clear could not be confirmed. Overwrite it now. |
 | 4 | Done, but the receipt could not be finalised; rely on the terminal output. |
 | 130 | Interrupted; read what was stored. |
 
@@ -263,7 +263,7 @@ Overwrite the clipboard yourself, with the command the message prints (see
 preflight), or a run that was killed before reporting. Doing it after a normal run
 erases the marker.
 
-A broker client older than 0.21.1-sudo.11 exits 1 when its broker is killed, so
+A broker client older than 0.21.1-sudo.12 exits 1 when its broker is killed, so
 verify presence after any failed managed store.
 
 Then verify presence: for the broker as described in

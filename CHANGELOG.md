@@ -21,25 +21,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `sudo-secretspec backup status` exits nonzero when a compact archive fails its integrity check, even if its local and mirrored commits match.
 
 - Vault backups can group audit-only activity for up to five minutes while
-  capturing secret and configuration changes promptly (0.21.1-sudo.11+).
+  capturing secret and configuration changes promptly (0.21.1-sudo.12+).
   Under continuous writes, failed captures return to the ordinary 30-second retry deadline.
   SQLite reads now preserve the change time of an already-private secrets database.
 
 - Vault backup captures use much less CPU when the audit history was already
-  verified (0.21.1-sudo.11+). Unchanged audit rows are compared exactly instead
+  verified (0.21.1-sudo.12+). Unchanged audit rows are compared exactly instead
   of having their hashes derived again; a changed older row is still refused.
   `compact-migrate` now refuses a source commit older than what it already
   migrated or was asked to migrate (`MIGRATION_SOURCE_OLDER`), and migration and
   verification hold the files of one recovery point at a time.
 
 - Backup setup can start new installations in the compact format
-  (0.21.1-sudo.11+): `install.py --compact-archive` on macOS, Debian and Ubuntu,
+  (0.21.1-sudo.12+): `install.py --compact-archive` on macOS, Debian and Ubuntu,
   and `services.sudo-secretspec.backup.compact` on NixOS. Running the installer
   again now keeps the existing format, keys, mirror and settings, makes no change
   on the mirror, and refuses a different destination before changing anything.
   On NixOS a host with full-format history must complete `compact-migrate` before
   the compact options take effect.
-- Compact backups (0.21.1-sudo.11+) check the newest segment before appending or
+- Compact backups (0.21.1-sudo.12+) check the newest segment before appending or
   mirroring, write periodic and recovery full points, check stored objects daily,
   refuse to start over unmigrated or newer full-format history, and remove
   plaintext staging left by interrupted runs. A default restore falls back to the
@@ -48,9 +48,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   verification and migration decrypt and read archives a block at a time, which
   sharply lowers their peak memory use.
 - Compact capture and `compact-migrate` no longer grow by about one database of
-  memory for every recovery point on macOS (0.21.1-sudo.11+). Peak memory now
+  memory for every recovery point on macOS (0.21.1-sudo.12+). Peak memory now
   depends on the size of the vault, not on how many points one process handles.
-- Vault backups have an optional compact archive (downstream 0.21.1-sudo.11+).
+- Vault backups have an optional compact archive (downstream 0.21.1-sudo.12+).
   Each recovery point stores only the changed pages, compressed and encrypted to
   the recovery recipient. New commands migrate the existing history into a new
   directory, verify it against the originals, and list its points. `restore`
@@ -60,7 +60,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - The deletion observer compresses closed incident logs in the background on macOS and Linux. Each XZ archive is checked against the original before reclaiming its space. Operators can also process a backlog with `observer.py compress-incidents`.
 
-- The secret collection helper (0.21.1-sudo.11+) can take a fresh copy on a
+- The secret collection helper (0.21.1-sudo.12+) can take a fresh copy on a
   Linux desktop, using `wl-paste` and `wl-copy` on Wayland or `xclip` on X11
   (`xsel` is not supported). It asks for the copied content once, reports the
   clipboard cleared only when the clipboard offers the helper's own marker type,
@@ -69,7 +69,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   instead. `pbpaste` and `pbcopy` are now used on macOS only. Preflight now
   describes the age recipients in SOPS rules as candidates.
 
-- The secret collection helper (0.21.1-sudo.11+) accepts an explicit
+- The secret collection helper (0.21.1-sudo.12+) accepts an explicit
   destination: the managed broker, a project provider or a SOPS/age share, with
   a value-free `--preflight` of the destination and names. `--receipt` writes a
   private names-and-status record, so the requesting agent can resume a partial

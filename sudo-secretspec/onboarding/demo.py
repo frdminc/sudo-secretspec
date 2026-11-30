@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Disposable SOPS/age onboarding demo for the collection helper (0.21.1-sudo.11+).
+"""Disposable SOPS/age onboarding demo for the collection helper (0.21.1-sudo.12+).
 
     python3 -I demo.py [--skill-dir /path/to/skills/secretspec]
 
@@ -228,7 +228,7 @@ def main() -> int:
         print(f"FAIL  no complete secretspec skill at {skill}")
         return 1
     if "--destination" not in collector.read_text(encoding="utf-8"):
-        print("FAIL  this skill's helper predates 0.21.1-sudo.11 and has no --destination")
+        print("FAIL  this skill's helper predates 0.21.1-sudo.12 and has no --destination")
         return 1
     missing = [t for t in ("secretspec", "sops", "age-keygen") if not shutil.which(t)]
     if missing:

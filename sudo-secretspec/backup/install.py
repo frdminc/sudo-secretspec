@@ -174,7 +174,7 @@ def within(path, root):
 
 
 def compact_destination(path, layout):
-    """Validate a dedicated compact archive directory and resolve it (0.21.1-sudo.11+)."""
+    """Validate a dedicated compact archive directory and resolve it (0.21.1-sudo.12+)."""
     raw = Path(path) if isinstance(path, str) else None
     if raw is None or not raw.is_absolute() or '..' in raw.parts or any(c in path for c in '\0\r\n'):
         raise RuntimeError('compact archive must be an absolute single-line path without ".."')
@@ -633,7 +633,7 @@ def main(argv=None):
                         'operator\'s authorized_keys')
     p.add_argument('--remote-repo', required=True)
     p.add_argument('--compact-archive', metavar='DIRECTORY',
-                   help='(0.21.1-sudo.11+) recommended for a first install: keep compact backups in this '
+                   help='(0.21.1-sudo.12+) recommended for a first install: keep compact backups in this '
                         'new dedicated directory, with --remote-repo naming a new, empty compact mirror. '
                         'A rerun keeps the installed format with or without this option')
     p.add_argument('--age')

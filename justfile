@@ -59,7 +59,7 @@
 #      comes after the install, never before.
 # - Failed AFTER "git push origin <tag>" (tag/Release/formula/tap already
 #   public): do NOT re-run — release.py preflight will refuse the published
-#   serial. Finish from the matching release checkout. For 0.21.1-sudo.11+
+#   serial. Finish from the matching release checkout. For 0.21.1-sudo.12+
 #   run packaging/homebrew/install-or-upgrade.sh <version>, brew test on the
 #   fork formula, then verify_readback. Use the release's documented source
 #   build option only for an explicit source install. Earlier tags retain

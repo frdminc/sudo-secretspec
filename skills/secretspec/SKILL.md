@@ -136,7 +136,7 @@ terminal (the prompt hides input), or connect a source that displays nothing to
 
 <!-- downstream:start -->
 For several values from a person, or a names-and-status receipt to resume from,
-use the collection helper with `--destination project` (0.21.1-sudo.11+). Read
+use the collection helper with `--destination project` (0.21.1-sudo.12+). Read
 [references/collect.md](references/collect.md) first.
 <!-- downstream:end -->
 
@@ -208,7 +208,7 @@ public recipient. Do not try another identity, provider, store or broker.
 
 <!-- downstream:start -->
 To enroll values a person holds, use the collection helper with
-`--destination sops` (0.21.1-sudo.11+) after reading
+`--destination sops` (0.21.1-sudo.12+) after reading
 [references/collect.md](references/collect.md). Preflight first, collect one
 name at a time, and read the receipt. Never use the managed destination for a
 share.

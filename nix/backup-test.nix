@@ -70,7 +70,7 @@
       specialisation.backup-disabled.configuration = {
         services.sudo-secretspec.backup.enable = lib.mkForce false;
       };
-      # The compact format (0.21.1-sudo.11+) on a host with full-format history.
+      # The compact format (0.21.1-sudo.12+) on a host with full-format history.
       specialisation.backup-compact.configuration = {
         services.sudo-secretspec.backup.compact = {
           archive = "/var/lib/sudo-secretspec-backup/compact";

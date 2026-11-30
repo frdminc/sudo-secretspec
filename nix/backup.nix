@@ -38,7 +38,7 @@ let
   helper = "${cfg.package}/${cfg.package.passthru.backupHelper}";
   python = cfg.package.passthru.backupPython;
 
-  # The compact archive format (0.21.1-sudo.11+), selected by `compact.archive`.
+  # The compact archive format (0.21.1-sudo.12+), selected by `compact.archive`.
   compact = backup.compact;
   useCompact = compact.archive != null;
   mirrors = lib.filter (url: url != null) [
@@ -216,7 +216,7 @@ in
         default = null;
         example = "${stateDir}/compact";
         description = ''
-          New dedicated directory for the compact archive (0.21.1-sudo.11+),
+          New dedicated directory for the compact archive (0.21.1-sudo.12+),
           which stores only changed pages for each point. Recommended for a new
           installation; set `compact.remote` too and leave `remote` unset. A
           host with full-format history must first migrate it with
@@ -231,7 +231,7 @@ in
         default = null;
         example = "backup@mirror.example.net:/srv/backup/vault-compact.git";
         description = ''
-          New, empty bare mirror for the compact archive (0.21.1-sudo.11+),
+          New, empty bare mirror for the compact archive (0.21.1-sudo.12+),
           prepared like `remote` and never the same repository. Required with
           `compact.archive`.
         '';
@@ -240,27 +240,27 @@ in
       pushBatchBytes = mkOption {
         type = types.ints.positive;
         default = 4194304;
-        description = "Ciphertext grouped into one compact catch-up push (0.21.1-sudo.11+).";
+        description = "Ciphertext grouped into one compact catch-up push (0.21.1-sudo.12+).";
       };
 
       memoryLimitBytes = mkOption {
         type = types.ints.positive;
         default = 1073741824;
-        description = "Largest total file size of one compact point held in memory (0.21.1-sudo.11+).";
+        description = "Largest total file size of one compact point held in memory (0.21.1-sudo.12+).";
       };
     };
 
     auditBatchSeconds = mkOption {
       type = types.ints.between 0 300;
       default = 0;
-      description = "Maximum seconds for grouping audit-only writes (0.21.1-sudo.11+). Keep minChangeIntervalSeconds at zero when enabled.";
+      description = "Maximum seconds for grouping audit-only writes (0.21.1-sudo.12+). Keep minChangeIntervalSeconds at zero when enabled.";
     };
 
     minChangeIntervalSeconds = mkOption {
       type = types.ints.unsigned;
       default = 0;
       description = ''
-        Minimum spacing between change-triggered captures (0.21.1-sudo.11+).
+        Minimum spacing between change-triggered captures (0.21.1-sudo.12+).
         The hourly capture is unaffected.
       '';
     };
@@ -271,7 +271,7 @@ in
       example = "backup@mirror.example.net:/srv/backup/vault.git";
       description = ''
         Mirror of the full format, required unless `compact.archive` is set
-        (0.21.1-sudo.11+).
+        (0.21.1-sudo.12+).
         Git remote that receives every encrypted snapshot (0.21.1-sudo.10+):
         an SSH `user@host:/path` or `ssh://` URL, or an absolute local path.
         Create it as a bare repository beforehand, with
