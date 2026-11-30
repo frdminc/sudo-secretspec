@@ -250,6 +250,28 @@ class StorageTests(unittest.TestCase):
             self.assertEqual(observer.compress_incidents(state, 1)['rotations'], 1)
             self.assertFalse(raw.exists())
 
+    def test_one_bad_rotation_does_not_block_other_rotations_or_leave_partial_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp).resolve()
+            first = state / ('incidents.1.' + '0' * 32 + '.jsonl')
+            second = state / ('incidents.2.' + '0' * 32 + '.jsonl')
+            scratch = state / '.incident-xz.partial'
+            damaged = first.with_suffix('.jsonl.xz')
+            for path, data in [(first, b'first'), (second, b'second'),
+                               (damaged, b'incomplete'), (scratch, b'abandoned')]:
+                path.write_bytes(data)
+                path.chmod(0o600)
+            with self.assertRaises(lzma.LZMAError):
+                observer.compress_incidents(state, 1)
+            self.assertFalse(scratch.exists())
+            report = observer.compress_incidents(state, 1)
+            self.assertEqual(report['rotations'], 1)
+            self.assertEqual(report['failed_rotations'], 1)
+            self.assertEqual(first.read_bytes(), b'first')
+            self.assertEqual(lzma.decompress(second.with_suffix('.jsonl.xz').read_bytes()), b'second')
+            damaged.unlink()
+            self.assertEqual(observer.compress_incidents(state, 1)['failed_rotations'], 0)
+
     def test_archive_refuses_symlinks_and_ignores_unrelated_logs(self):
         with tempfile.TemporaryDirectory() as tmp:
             state = Path(tmp).resolve()

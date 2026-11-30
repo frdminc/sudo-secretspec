@@ -27,7 +27,6 @@ import signal
 import stat
 import subprocess
 import sys
-import tempfile
 import time
 import uuid
 
@@ -223,50 +222,80 @@ def verify_archive(source, archive):
                 return
 
 
+def archive_rotation(raw: Path, marker: Path, scratch: Path, dir_fd: int) -> tuple[int, int]:
+    dest = raw.with_suffix('.jsonl.xz')
+    with open_incident(raw) as src:
+        start = os.fstat(src.fileno())
+        if not os.path.lexists(dest):
+            fd = os.open(scratch, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+            try:
+                with os.fdopen(fd, 'w+b') as tmp:
+                    with lzma.open(tmp, mode='wb', format=lzma.FORMAT_XZ, preset=1) as compressed:
+                        shutil.copyfileobj(src, compressed, length=65536)
+                    tmp.flush()
+                    os.fsync(tmp.fileno())
+                    verify_archive(src, tmp)
+                    os.link(scratch, dest)
+            finally:
+                scratch.unlink(missing_ok=True)
+        else:
+            with open_incident(dest) as archive:
+                verify_archive(src, archive)
+        os.fsync(dir_fd)
+        end = raw.lstat()
+        if (start.st_dev, start.st_ino, start.st_size, start.st_ctime_ns) != (
+                end.st_dev, end.st_ino, end.st_size, end.st_ctime_ns):
+            raise ObserverError('rotated_incident_changed')
+        marker.unlink(missing_ok=True)
+        raw.unlink()
+        os.fsync(dir_fd)
+        return start.st_size, dest.lstat().st_size
+
+
 def compress_incidents(state: Path, limit: int) -> dict:
-    """Losslessly replace up to limit closed rotations. The current log stays open."""
+    """Process at most limit closed rotations, including failed attempts."""
     if limit < 1 or not state.is_dir():
         raise ObserverError('invalid_incident_archive_request')
     secure_directory(state)
     dir_fd = os.open(state, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     count = before = after = 0
+    first_error = None
     try:
-        # Serialize compactors without suspending the observer that owns the active log.
         fcntl.flock(dir_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        for raw in sorted(state.glob('incidents.*.jsonl')):
-            if not ROTATED_LOG.fullmatch(raw.name):
+        # One compressor, one private scratch name. Reclaim a killed writer's partial output.
+        scratch = state / '.incident-xz.partial'
+        if os.path.lexists(scratch):
+            with open_incident(scratch):
+                scratch.unlink()
+        candidates = []
+        for raw in state.glob('incidents.*.jsonl'):
+            if ROTATED_LOG.fullmatch(raw.name):
+                marker = raw.with_suffix('.archive-error.json')
+                try:
+                    priority = marker.lstat().st_mtime_ns
+                except FileNotFoundError:
+                    priority = -1
+                candidates.append((priority, raw, marker))
+        # Untouched files first. Among failures, retry the least recently attempted.
+        for _, raw, marker in sorted(candidates)[:limit]:
+            try:
+                original, compressed = archive_rotation(raw, marker, scratch, dir_fd)
+            except (ObserverError, OSError, EOFError, lzma.LZMAError) as exc:
+                code = str(exc) if isinstance(exc, ObserverError) else type(exc).__name__
+                atomic_json(marker, {'error': code})
+                if first_error is None:
+                    first_error = exc
                 continue
-            dest = raw.with_suffix('.jsonl.xz')
-            with open_incident(raw) as src:
-                start = os.fstat(src.fileno())
-                if not os.path.lexists(dest):
-                    with tempfile.NamedTemporaryFile(dir=state, prefix='.incident-xz-') as tmp:
-                        with lzma.open(tmp, mode='wb', format=lzma.FORMAT_XZ, preset=1) as compressed:
-                            shutil.copyfileobj(src, compressed, length=65536)
-                        tmp.flush()
-                        os.fsync(tmp.fileno())
-                        verify_archive(src, tmp)
-                        os.link(tmp.name, dest)
-                    os.fsync(dir_fd)
-                else:
-                    # A retry after publication must validate the existing archive before reclaiming its input.
-                    with open_incident(dest) as archive:
-                        verify_archive(src, archive)
-                    os.fsync(dir_fd)
-                end = raw.lstat()
-                if (start.st_dev, start.st_ino, start.st_size, start.st_ctime_ns) != (
-                        end.st_dev, end.st_ino, end.st_size, end.st_ctime_ns):
-                    raise ObserverError('rotated_incident_changed')
-                raw.unlink()
-                os.fsync(dir_fd)
-                count += 1
-                before += start.st_size
-                after += dest.lstat().st_size
-            if count == limit:
-                break
+            count += 1
+            before += original
+            after += compressed
+        if first_error is not None:
+            raise first_error
+        failed = sum(1 for _ in state.glob('incidents.*.archive-error.json'))
     finally:
         os.close(dir_fd)
-    return {'rotations': count, 'original_bytes': before, 'compressed_bytes': after}
+    return {'rotations': count, 'original_bytes': before, 'compressed_bytes': after,
+            'failed_rotations': failed}
 
 
 class IncidentMaintenance:
@@ -286,10 +315,16 @@ class IncidentMaintenance:
             # An explicit maintenance command already owns the directory lock.
             self.next_check = now + 60
         except (ObserverError, OSError, EOFError, lzma.LZMAError) as exc:
-            self.health['incident_archive_error'] = str(exc) if isinstance(exc, ObserverError) else type(exc).__name__
+            code = str(exc) if isinstance(exc, ObserverError) else type(exc).__name__
+            if self.health.get('incident_archive_error') != code:
+                print('observer: incident archive: ' + code, file=sys.stderr, flush=True)
+            self.health['incident_archive_error'] = code
             self.next_check = now + 300
         else:
-            self.health.pop('incident_archive_error', None)
+            if result.get('failed_rotations'):
+                self.health.setdefault('incident_archive_error', 'unresolved_rotation')
+            else:
+                self.health.pop('incident_archive_error', None)
             # Drain an existing backlog gradually; check an idle directory hourly.
             self.next_check = now + (60 if result['rotations'] else 3600)
         self.pending = None
