@@ -1,0 +1,39 @@
+name: Verify fork cargo-dist plan
+on:
+  push:
+    branches: [ci/dist-plan-d0433e3e]
+permissions:
+  contents: read
+jobs:
+  plan:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Install cargo-dist as in the release planner
+        shell: bash
+        run: curl --proto '=https' --tlsv1.2 -LsSf https://github.com/axodotdev/cargo-dist/releases/download/v0.29.0/cargo-dist-installer.sh | sh
+      - name: Verify committed workflow and generate the plan
+        run: |
+          git checkout --detach d0433e3e8308a93a805148fe13c45e0bd63dbded
+          python3 scripts/check-dist-workflow.py
+          dist plan --output-format=json > "$RUNNER_TEMP/plan.json"
+          python3 -c 'import json,os; assert json.load(open(os.path.join(os.environ["RUNNER_TEMP"], "plan.json")))["releases"]'
+      - name: Verify the check rejects unrelated workflow drift and a missing tag exclusion
+        shell: bash
+        run: |
+          git config user.name "Synthetic CI"
+          git config user.email "fixture@example.invalid"
+          for problem in unrelated tag; do
+            git checkout --detach d0433e3e8308a93a805148fe13c45e0bd63dbded
+            if test "$problem" = unrelated; then
+              sed -i 's/^name: Release$/name: Unexpected/' .github/workflows/v-release.yml
+            else
+              sed -i "/- '!v\*-sudo\.\*'/d" .github/workflows/v-release.yml
+            fi
+            git commit -am "Synthetic $problem drift"
+            if python3 scripts/check-dist-workflow.py; then exit 1; fi
+          done
