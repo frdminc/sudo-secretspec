@@ -76,47 +76,47 @@ jobs:
         run: nix profile install nixpkgs#devenv
       - name: Build staticlib + CLI and run the Haskell SDK test-suite
         run: |
-          # Everything below is one single-quoted bash -c argument. A single
-          # quote anywhere in it, an apostrophe in a comment included, ends the
-          # argument early and runs the rest outside the devenv shell.
-          devenv shell -- bash -c '
-            set -euo pipefail
-            cargo build -p libsecretspec -p secretspec
-            target_dir="$(cargo metadata --no-deps --format-version 1 \
-              | grep -o "\"target_directory\":\"[^\"]*\"" | head -1 | sed "s/.*:\"\(.*\)\"/\1/")"
-            export SECRETSPEC_BIN="$target_dir/debug/secretspec"
-            # The codegen test runs the CLI, which links the system sqlite. The
-            # devenv shell builds against the nix sqlite but does not put it on
-            # the loader path, so on Linux libsqlite3.so.0 is not found at runtime.
-            # macOS resolves sqlite by its install name, so it needs nothing.
-            if [ "$(uname)" = Linux ]; then
-              sqlite_lib="$(pkg-config --variable=libdir sqlite3)"
-              export LD_LIBRARY_PATH="$sqlite_lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-            fi
-            # Capture the staticlib archive plus its transitive native deps. Stage
-            # the .a alone so -lsecretspec resolves to the archive (target/debug
-            # also holds the .so) and the resolver is embedded with no loader path.
-            native_libs="$(cargo rustc -q -p libsecretspec --crate-type staticlib -- \
-              --print native-static-libs 2>&1 | sed -n "s/^note: native-static-libs: //p" | tail -1)"
-            hs_lib_dir="$(mktemp -d)"
-            cp "$target_dir/debug/libsecretspec.a" "$hs_lib_dir/"
-            cd secretspec-hs
-            cabal update
-            # --write-ghc-environment-files lets the codegen test compile the
-            # quicktype-generated module; SECRETSPEC_BIN lets it run the CLI.
-            # All -optl flags go in ONE --ghc-options occurrence: cabal reverses
-            # the order of repeated occurrences, which breaks `-framework X`
-            # pairs on macOS.
-            cabal test --extra-lib-dirs="$hs_lib_dir" \
-              --ghc-options="-optl${native_libs// / -optl}" \
-              --write-ghc-environment-files=always --test-show-details=streaming
-            ffi_prefix="$(mktemp -d)"
-            bash ../libsecretspec/scripts/cinstall.sh "$ffi_prefix" static
-            PKG_CONFIG_PATH="$ffi_prefix/lib/pkgconfig" \
-              pkg-config --print-errors --exists libsecretspec
-            PKG_CONFIG_PATH="$ffi_prefix/lib/pkgconfig" cabal test -f use-pkg-config \
-              --write-ghc-environment-files=always --test-show-details=streaming
-          '
+          # The script reaches the devenv shell as a file written from a quoted
+          # heredoc: no shell expands it on the way and its quotes nest freely.
+          script="$RUNNER_TEMP/haskell-sdk-test.sh"
+          cat > "$script" <<'SCRIPT'
+          set -euo pipefail
+          cargo build -p libsecretspec -p secretspec
+          target_dir="$(cargo metadata --no-deps --format-version 1 | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')"
+          export SECRETSPEC_BIN="$target_dir/debug/secretspec"
+          # The codegen test runs the CLI, which links the system sqlite. devenv
+          # builds against nix's sqlite but does not export its lib dir, so on
+          # Linux the dynamic loader cannot find libsqlite3.so.0 at runtime.
+          # macOS finds Homebrew's sqlite via its install name, so it needs nothing.
+          if [ "$(uname)" = Linux ]; then
+            sqlite_lib="$(pkg-config --variable=libdir sqlite3)"
+            export LD_LIBRARY_PATH="$sqlite_lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          fi
+          # Capture the staticlib archive plus its transitive native deps. Stage
+          # the .a alone so -lsecretspec resolves to the archive (target/debug
+          # also holds the .so) and the resolver is embedded with no loader path.
+          native_libs="$(cargo rustc -q -p libsecretspec --crate-type staticlib -- \
+            --print native-static-libs 2>&1 | sed -n "s/^note: native-static-libs: //p" | tail -1)"
+          hs_lib_dir="$(mktemp -d)"
+          cp "$target_dir/debug/libsecretspec.a" "$hs_lib_dir/"
+          cd secretspec-hs
+          cabal update
+          # --write-ghc-environment-files lets the codegen test compile the
+          # quicktype-generated module; SECRETSPEC_BIN lets it run the CLI.
+          # All -optl flags go in ONE --ghc-options occurrence: cabal reverses
+          # the order of repeated occurrences, which breaks `-framework X`
+          # pairs on macOS.
+          cabal test --extra-lib-dirs="$hs_lib_dir" \
+            --ghc-options="-optl${native_libs// / -optl}" \
+            --write-ghc-environment-files=always --test-show-details=streaming
+          ffi_prefix="$(mktemp -d)"
+          bash ../libsecretspec/scripts/cinstall.sh "$ffi_prefix" static
+          PKG_CONFIG_PATH="$ffi_prefix/lib/pkgconfig" \
+            pkg-config --print-errors --exists libsecretspec
+          PKG_CONFIG_PATH="$ffi_prefix/lib/pkgconfig" cabal test -f use-pkg-config \
+            --write-ghc-environment-files=always --test-show-details=streaming
+          SCRIPT
+          devenv shell -- bash "$script"
 
   build-windows:
     name: build (windows)
