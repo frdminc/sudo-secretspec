@@ -185,8 +185,7 @@ def check_real(deb: Path, apt_url: str, live: Path, fingerprint: str, key: bytes
         helper = Path(name).name
         # Found through PATH, as Git and Docker start it.
         assert (
-            command(helper, "--version").stdout.strip()
-            == f"{helper} {engine_version}"
+            command(helper, "--version").stdout.strip() == f"{helper} {engine_version}"
         )
     broker = "/" + aptrepo.BROKER
     assert (
