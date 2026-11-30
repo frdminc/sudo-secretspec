@@ -82,7 +82,7 @@ def main(argv: list[str] | None = None) -> int:
         if len(found) != expected:
             raise release.ReleaseError(
                 f"expected {expected} downstream version references in "
-                f"{relpath}, found {len(found)}; update STAMP_SITES if a "
+                f"{relpath}, found {len(found)}; update the stamp site definitions if a "
                 "site was legitimately added or removed"
             )
         if any(value != version for value in found):

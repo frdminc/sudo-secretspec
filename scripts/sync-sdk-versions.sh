@@ -53,7 +53,12 @@ update_file() {
 
   case "$kind" in
     pyproject)
-      awk -v version="$workspace_version" '
+      # Maturin uses PEP 440 for the Python distribution.
+      local python_version="$workspace_version"
+      if [[ "$workspace_version" =~ ^([0-9]+\.[0-9]+\.[0-9]+)-sudo\.([1-9][0-9]*)$ ]]; then
+        python_version="${BASH_REMATCH[1]}+sudo.${BASH_REMATCH[2]}"
+      fi
+      awk -v version="$python_version" '
         /^\[project\][[:space:]]*$/ { in_project = 1 }
         /^\[/ && $0 !~ /^\[project\][[:space:]]*$/ { in_project = 0 }
         in_project && /^[[:space:]]*version[[:space:]]*=/ {
