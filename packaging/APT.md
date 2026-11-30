@@ -63,6 +63,12 @@ sudo-secretspec`. Installing or upgrading the package never configures a vault
 or edits sudoers; run the broker installer explicitly, as documented for the
 Linux installer media.
 
+Packages declare `Installed-Size` (0.21.1-sudo.12+). Earlier packages do not,
+and APT counts a missing figure as zero. Upgrading from one therefore reports the
+whole new size as additional disk space (about 77 MB on arm64), far more than the
+real growth, and an upgrade between two earlier packages reports 0 B. Between two
+packages that declare the field, APT reports the difference.
+
 ## Install a release package directly
 
 For 0.21.1-sudo.10 and later, download the package for the machine’s Debian

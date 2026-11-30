@@ -10,6 +10,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tarfile
 from pathlib import Path
 
 import pytest
@@ -137,6 +138,29 @@ needs_dpkg = pytest.mark.skipif(
 )
 
 
+def staged_kib(stage: Path) -> int:
+    """The expected Installed-Size, taken from the tree rather than the archive."""
+    return sum(
+        1 if p.is_dir() and not p.is_symlink() else -(-p.lstat().st_size // 1024)
+        for p in [stage, *stage.rglob("*")]
+    )
+
+
+def test_installed_size_accounting():
+    members = {}
+    for name, size in (("empty", 0), ("byte", 1), ("kib", 1024), ("over", 1025)):
+        members[name] = (tarfile.TarInfo(name), b"x" * size)
+    for name, kind, target in (
+        ("link", tarfile.SYMTYPE, "secretspec"),
+        ("directory", tarfile.DIRTYPE, ""),
+    ):
+        info = tarfile.TarInfo(name)
+        info.type, info.linkname = kind, target
+        members[name] = (info, b"")
+    # 0 + 1 + 1 + 2 for the files, then one each for the link and the directory.
+    assert aptrepo.installed_size(members) == 6
+
+
 def make_deb(
     directory: Path,
     arch="amd64",
@@ -149,8 +173,13 @@ def make_deb(
     compression="xz",
     version=VERSION,
     retarget=None,
+    installed_size: int | str | None = "auto",
 ) -> Path:
-    """A real package built by dpkg-deb from a synthetic tree."""
+    """A real package built by dpkg-deb from a synthetic tree.
+
+    ``installed_size`` is written as given, or omitted when ``None``. "auto"
+    writes the correct figure for releases that have to declare it.
+    """
     stage = directory / "stage"
     files = {}
     for name in sorted(aptrepo.required_files(version)):
@@ -171,9 +200,14 @@ def make_deb(
         if target is not None:
             (stage / name).parent.mkdir(parents=True, exist_ok=True)
             (stage / name).symlink_to(target)
+    if installed_size == "auto":
+        installed_size = None
+        if aptrepo.requires_installed_size(version):
+            installed_size = staged_kib(stage)
+    size = "" if installed_size is None else f"Installed-Size: {installed_size}\n"
     (stage / "DEBIAN").mkdir()
     (stage / "DEBIAN" / "control").write_text(
-        f"Package: sudo-secretspec\nVersion: {version}\nArchitecture: {arch}\n"
+        f"Package: sudo-secretspec\nVersion: {version}\nArchitecture: {arch}\n{size}"
         "Maintainer: Synthetic <synthetic@invalid.example>\n"
         f"{control_extra}Description: synthetic\n body\n"
     )
@@ -250,6 +284,28 @@ def test_earlier_release_still_refuses_helper_links(tmp_path, version):
     deb = make_deb(tmp_path, version=version, retarget={GIT_HELPER: "secretspec"})
     with pytest.raises(aptrepo.Refused, match="links and special files"):
         aptrepo.inspect_deb(deb, version, "amd64")
+
+
+@needs_dpkg
+@pytest.mark.parametrize("arch", aptrepo.ARCHES)
+@pytest.mark.parametrize("offset", [None, -1, 1])
+def test_new_package_must_declare_its_installed_size(tmp_path, arch, offset):
+    good = make_deb(tmp_path / "good", arch, version=LINKED)
+    aptrepo.inspect_deb(good, LINKED, arch)
+    field = ["dpkg-deb", "--field", str(good), "Installed-Size"]
+    right = int(subprocess.run(field, check=True, capture_output=True).stdout)
+    wrong = None if offset is None else right + offset
+    deb = make_deb(tmp_path / "bad", arch, version=LINKED, installed_size=wrong)
+    with pytest.raises(aptrepo.Refused, match="control installed-size"):
+        aptrepo.inspect_deb(deb, LINKED, arch)
+
+
+@needs_dpkg
+@pytest.mark.parametrize("version", ["0.21.1+sudo.10", "0.21.1+sudo.11"])
+def test_earlier_release_needs_no_installed_size(tmp_path, version):
+    assert not aptrepo.requires_installed_size(version)
+    deb = make_deb(tmp_path, version=version, installed_size=None)
+    aptrepo.inspect_deb(deb, version, "amd64")
 
 
 @needs_dpkg

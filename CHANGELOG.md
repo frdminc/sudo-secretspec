@@ -13,6 +13,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Docker credential helpers before; Homebrew and Nix installations become about
   two binaries smaller. `cargo install` still builds the standalone helpers.
 
+- Debian and Ubuntu packages declare `Installed-Size`, so APT can report the
+  disk space an installation or upgrade needs (0.21.1-sudo.12+). Earlier
+  packages declare none, so upgrading from one makes APT report the whole new
+  size as additional space.
+
 - `sudo-secretspec backup status` exits nonzero when a compact archive fails its integrity check, even if its local and mirrored commits match.
 
 - Vault backups can group audit-only activity for up to five minutes while

@@ -160,6 +160,28 @@ def required_links(version: str) -> Mapping[str, str]:
     return HELPER_LINKS if deb_key(version) > (0, 21, 1, 11) else {}
 
 
+def requires_installed_size(version: str) -> bool:
+    """Releases after 0.21.1-sudo.11 declare their installed size."""
+    return deb_key(version) > (0, 21, 1, 11)
+
+
+def installed_size(members: Mapping[str, tuple[tarfile.TarInfo, bytes]]) -> int:
+    """Debian's Installed-Size estimate in KiB, as in deb-substvars(5).
+
+    Each file and symbolic link is rounded up to whole KiB, and every other
+    member counts as one. Packages with hard links are refused elsewhere.
+    """
+    total = 0
+    for info, body in members.values():
+        if info.isreg():
+            total += (len(body) + 1023) // 1024
+        elif info.issym():
+            total += (len(info.linkname.encode()) + 1023) // 1024
+        else:
+            total += 1
+    return total
+
+
 def deb_version(tag: str) -> str:
     major, minor, patch, serial = tag_key(tag)
     return f"{major}.{minor}.{patch}+sudo.{serial}"
@@ -285,7 +307,8 @@ def inspect_deb(deb: Path, version: str, arch: str) -> None:
     files = {}
     links = required_links(version)
     linked = set()
-    for path, (info, body) in package_tar(deb, "--fsys-tarfile").items():
+    payload = package_tar(deb, "--fsys-tarfile")
+    for path, (info, body) in payload.items():
         helper = info.issym() and info.linkname == links.get(path)
         if not (info.isreg() or info.isdir() or helper):
             refuse(f"links and special files are not allowed: {path}")
@@ -311,6 +334,11 @@ def inspect_deb(deb: Path, version: str, arch: str) -> None:
     unlinked = sorted(set(links) - linked)
     if unlinked:
         refuse(f"package is missing helper links: {unlinked}")
+    if requires_installed_size(version):
+        size = str(installed_size(payload))
+        declared = fields.get("installed-size")
+        if declared != size:
+            refuse(f"control installed-size is {declared!r}, expected {size!r}")
     for path in EXECUTABLES:
         mode, body = files[path]
         if not mode & 0o100:
