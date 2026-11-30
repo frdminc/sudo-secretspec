@@ -51,23 +51,14 @@ See [operator provisioning and integrity checks](sudo-secretspec/README.md#opera
 
 ## Install
 
-For the published .10 macOS release, install the Homebrew bottle:
+| System | Install the fork |
+| --- | --- |
+| Apple Silicon macOS | From a reviewed release checkout, run `./packaging/homebrew/install-or-upgrade.sh`. It verifies the new client and broker installer before cleaning up older fork versions. [Homebrew instructions](packaging/README.md#keep-one-installed-fork-version) |
+| Debian or Ubuntu, amd64 or arm64 | Install `sudo-secretspec` from the signed APT repository or use the verified release `.deb`. [Repository setup and package verification](packaging/APT.md) |
+| NixOS | Select `#secretspec` for the client. To install it alongside a declared broker, enable `services.sudo-secretspec.cli.enable`. [NixOS module](nix/module.nix) |
 
-```bash
-brew install frdminc/sudo-secretspec/sudo-secretspec
-```
-
-Starting with 0.21.1-sudo.11, use the checked installer in the release checkout, `./packaging/homebrew/install-or-upgrade.sh`, for fresh installs and upgrades. It verifies the fork client and broker installer, then removes eligible older fork versions. The same command is distributed by the tap. [Homebrew installation](packaging/README.md#keep-one-installed-fork-version)
-
-Debian and Ubuntu packages for amd64 and arm64 include the `secretspec` engine and broker installer media. On NixOS, the flake exposes the engine as `#secretspec` and the broker as `#sudo-secretspec`. Enable `services.sudo-secretspec.cli.enable` to install the engine alongside a declared broker. [Debian package instructions](packaging/README.md#debian-packages-0211-sudo10) · [NixOS module](nix/module.nix)
-
-Linux x86_64 (Debian 12/13, Ubuntu 24.04 or newer): extract
-`sudo-secretspec-<version>-x86_64-unknown-linux-gnu.tar.gz` from the
-[latest release](https://github.com/frdminc/sudo-secretspec/releases/latest),
-review it, and run the installer from the extracted tree. NixOS uses the
-`services.sudo-secretspec` module from this flake instead. Details:
-[`packaging/README.md`](packaging/README.md) and
-[`sudo-secretspec/README.md`](sudo-secretspec/README.md).
+Standalone x86_64 Linux installer media is also available on the
+[releases page](https://github.com/frdminc/sudo-secretspec/releases/latest).
 
 To enable privilege separation, an operator runs the bootstrap from the installed
 package or declares the broker in the NixOS configuration. Package upgrades
