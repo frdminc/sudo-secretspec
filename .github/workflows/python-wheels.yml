@@ -116,6 +116,16 @@ jobs:
         run: bash scripts/sync-sdk-versions.sh
       - name: Install Rust (pinned by rust-toolchain.toml)
         run: rustup toolchain install
+      - name: Install SQLite for the Windows extension
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          vcpkg install sqlite3:x64-windows-static-md
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $prefix = Join-Path $env:VCPKG_INSTALLATION_ROOT "installed\x64-windows-static-md"
+          "SQLITE3_LIB_DIR=$prefix\lib" >> $env:GITHUB_ENV
+          "SQLITE3_INCLUDE_DIR=$prefix\include" >> $env:GITHUB_ENV
+          "SQLITE3_STATIC=1" >> $env:GITHUB_ENV
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
         id: python
         with:
@@ -128,6 +138,15 @@ jobs:
           args: >-
             --release --out ${{ github.workspace }}/wheelhouse
             ${{ matrix.freethreaded && format('--interpreter {0}', steps.python.outputs.python-path) || '' }}
+      - name: Load the installed Windows wheel
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $wheels = @(Get-ChildItem wheelhouse -Filter '*.whl')
+          if ($wheels.Count -ne 1) { throw "Expected exactly one wheel" }
+          python -m pip install --no-index --no-deps $wheels[0].FullName
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -I -c "from secretspec._native import abi_version; assert abi_version()"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: wheels-${{ matrix.target }}${{ matrix.freethreaded && '-freethreaded' || '' }}
