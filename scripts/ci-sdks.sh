@@ -61,7 +61,12 @@ export SECRETSPEC_FFI_PREFIX
 mkdir -p \
   "$SECRETSPEC_FFI_PREFIX/lib/pkgconfig" \
   "$SECRETSPEC_FFI_PREFIX/include"
-ln -sfn "$target_dir/debug/libsecretspec.a" \
+# The archive is a copy, not a symlink: a suite's own cargo build (the codegen
+# tests build the CLI alongside libsecretspec) rewrites the target/ archive with
+# more provider features, whose SQLite and D-Bus symbols the link flags captured
+# above do not cover. Remove first so a symlink from an older run is replaced.
+rm -f "$SECRETSPEC_FFI_PREFIX/lib/libsecretspec.a"
+cp "$target_dir/debug/libsecretspec.a" \
   "$SECRETSPEC_FFI_PREFIX/lib/libsecretspec.a"
 ln -sfn "$repo_root/libsecretspec/include/secretspec.h" \
   "$SECRETSPEC_FFI_PREFIX/include/secretspec.h"

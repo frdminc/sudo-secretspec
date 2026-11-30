@@ -140,6 +140,16 @@ def deb_key(version: str) -> VersionKey:
     return tuple(int(part) for part in match.groups())
 
 
+def required_files(version: str) -> frozenset[str]:
+    if deb_key(version) <= (0, 21, 1, 10):
+        return REQUIRED_FILES
+    vendor = f"{SHARE}/skills/secretspec/scripts/_vendor/tomli"
+    return REQUIRED_FILES.union(
+        f"{vendor}/{name}"
+        for name in ("LICENSE", "__init__.py", "_parser.py", "_re.py", "_types.py")
+    )
+
+
 def deb_version(tag: str) -> str:
     major, minor, patch, serial = tag_key(tag)
     return f"{major}.{minor}.{patch}+sudo.{serial}"
@@ -278,7 +288,7 @@ def inspect_deb(deb: Path, version: str, arch: str) -> None:
         if path != ENGINE and not owned:
             refuse(f"package installs a file outside its paths: {path}")
         files[path] = (info.mode, body)
-    missing = sorted(REQUIRED_FILES - set(files))
+    missing = sorted(required_files(version) - set(files))
     if missing:
         refuse(f"package is missing files: {missing}")
     for path in EXECUTABLES:

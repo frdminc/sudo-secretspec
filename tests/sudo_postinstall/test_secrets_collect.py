@@ -27,6 +27,22 @@ CLEARED = re.compile(r"secrets-collect: clipboard cleared by the run for (\w+) a
                      r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d[+-]\d{4}, copy the value again")
 TIMEOUT = 10
 
+# These tests stub pbpaste and pbcopy, which the helper uses only on macOS. So that they also run
+# on Linux, this wrapper (nothing a user can set) tells the script under test that it is on macOS.
+# The standard modules are imported first, so only the script sees the changed name.
+AS_MACOS = (
+    "import argparse, contextlib, datetime, fcntl, getpass, hashlib, importlib.util, json, os, "
+    "pwd, re, runpy, shutil, signal, stat, subprocess, sys, tempfile, time, urllib.parse, "
+    "warnings\n"
+    "sys.argv.pop(0)\n"
+    "sys.platform = 'darwin'\n"
+    "runpy.run_path(sys.argv[0], run_name='__main__')\n")
+
+
+def command(args, script=SCRIPT, isolated=False):
+    flags = ["-I"] if isolated else []
+    return [sys.executable, *flags, "-c", AS_MACOS, str(script), *args]
+
 
 @pytest.fixture
 def env(tmp_path):
@@ -71,9 +87,8 @@ def cleared_by(text):
 def run(env, args, stdin="", extra_env=None):
     e = dict(env[0], **(extra_env or {}))
     # own session: no controlling tty, so getpass reads the piped stdin even under a terminal
-    return subprocess.run([sys.executable, str(SCRIPT), *args], input=stdin, text=True,
-                          capture_output=True, env=e, timeout=TIMEOUT, preexec_fn=_sigint_default,
-                          start_new_session=True)
+    return subprocess.run(command(args), input=stdin, text=True, capture_output=True, env=e,
+                          timeout=TIMEOUT, preexec_fn=_sigint_default, start_new_session=True)
 
 
 def calls(log):
@@ -83,7 +98,7 @@ def calls(log):
 def run_pty(env, args, keys):
     """Run with a real terminal on stdin; `keys` is what the 'operator' types. Returns (rc, out, err)."""
     master, slave = pty.openpty()
-    p = subprocess.Popen([sys.executable, str(SCRIPT), *args], stdin=slave, stdout=subprocess.PIPE,
+    p = subprocess.Popen(command(args), stdin=slave, stdout=subprocess.PIPE,
                          stderr=subprocess.PIPE, text=True, env=env[0], preexec_fn=_sigint_default)
     os.close(slave)
     if keys:
@@ -204,6 +219,7 @@ def _load_module():
     spec = importlib.util.spec_from_file_location("secrets_collect_under_test", SCRIPT)
     m = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(m)
+    m.PLATFORM = "darwin"  # the same seam as AS_MACOS
     return m
 
 
@@ -434,7 +450,7 @@ def test_parallel_runs_store_the_copy_at_most_once(env, tmp_path, own_tmpdirs):
             (tmp_path / f"tmp{n}").mkdir()
             e["TMPDIR"] = str(tmp_path / f"tmp{n}")
         procs.append(subprocess.Popen(
-            [sys.executable, str(SCRIPT), *yes_args(f"{n}=x:{LEN}")], stdin=subprocess.DEVNULL,
+            command(yes_args(f"{n}=x:{LEN}")), stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=e,
             preexec_fn=_sigint_default, start_new_session=True))
     try:
@@ -457,7 +473,7 @@ def test_group_signal_during_the_clear_cannot_leave_the_secret(env, tmp_path):
     _, log, clip, bindir = env
     started = tmp_path / "pbcopy_started"
     (bindir / "pbcopy").write_text(f"#!/bin/sh\ntouch {started}\nsleep 1\ncat > {clip}\n")
-    p = subprocess.Popen([sys.executable, str(SCRIPT), *yes_args()], stdin=subprocess.DEVNULL,
+    p = subprocess.Popen(command(yes_args()), stdin=subprocess.DEVNULL,
                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env[0],
                          preexec_fn=_sigint_default, start_new_session=True)
     try:
@@ -827,10 +843,10 @@ def test_length_mismatch_does_not_report_the_actual_length(env):
 
 def test_old_helper_path_delegates_with_the_same_exit_status(env):
     e, log, _, _ = env
-    r = subprocess.run([sys.executable, "-I", str(OLD_SCRIPT), *yes_args()], env=e,
+    r = subprocess.run(command(yes_args(), OLD_SCRIPT, isolated=True), env=e,
                        capture_output=True, text=True, timeout=TIMEOUT, stdin=subprocess.DEVNULL)
     assert r.returncode == 0, r.stderr
     assert VALUE in calls(log)
-    r = subprocess.run([sys.executable, "-I", str(OLD_SCRIPT), *yes_args("A=a")], env=e,
+    r = subprocess.run(command(yes_args("A=a"), OLD_SCRIPT, isolated=True), env=e,
                        capture_output=True, text=True, timeout=TIMEOUT, stdin=subprocess.DEVNULL)
     assert r.returncode == 2

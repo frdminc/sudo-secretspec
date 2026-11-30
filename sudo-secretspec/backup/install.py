@@ -55,6 +55,7 @@ NIXOS_MARKERS = ('/run/current-system', '/etc/NIXOS')
 OS_RELEASE = Path('/etc/os-release')
 SYSTEMD_RUNTIME = Path('/run/systemd/system')
 SYSTEMD_DIR = Path('/etc/systemd/system')
+LAUNCHD_DIR = Path('/Library/LaunchDaemons')
 TMPFILES_DIR = Path('/etc/tmpfiles.d')
 BROKER_CONFIG = Path('/etc/sudo-secretspec.toml')
 UNIT = 'sudo-secretspec-backup.service'
@@ -66,6 +67,15 @@ OBSERVER_PROGRAM = 'sudo-secretspec-fsobserve'
 OBSERVER_STARTUP_ATTEMPTS = 100
 LINUX_PROGRAMS = ('/usr/bin/git', '/usr/bin/ssh', '/usr/bin/ssh-keygen', '/usr/bin/sudo',
                   '/usr/bin/python3', '/usr/bin/systemctl', '/usr/bin/systemd-tmpfiles')
+# A compact archive must not live somewhere volatile, or somewhere the Linux
+# service sandbox makes read-only. Compared after resolving symlinks.
+ARCHIVE_UNSUITABLE = tuple(map(Path, (
+    '/tmp', '/var/tmp', '/private/tmp', '/private/var/tmp', '/run', '/private/var/run', '/dev', '/proc',
+    '/sys', '/home', '/root', '/etc', '/usr/bin', '/usr/lib', '/usr/libexec', '/boot')))
+# ProtectSystem=full also makes all of these read-only for the Linux service.
+LINUX_READ_ONLY = tuple(map(Path, ('/usr', '/efi')))
+# Names the backup helper uses inside its state directory.
+STATE_NAMES = ('history', 'observer', 'logs', 'status.json', 'backup.lock', 'incidents.jsonl')
 
 NIXOS_REFUSAL = ('imperative backup installation is not supported on NixOS: enable and configure '
                  'services.sudo-secretspec.backup in your NixOS configuration (the sudo-secretspec '
@@ -157,6 +167,118 @@ def require_protected(path):
         kind_ok = stat.S_ISDIR(info.st_mode) or (component == path and stat.S_ISREG(info.st_mode))
         if not kind_ok or info.st_uid != 0 or info.st_mode & 0o022:
             raise RuntimeError('unprotected path component: ' + str(component))
+
+
+def within(path, root):
+    return path == root or root in path.parents
+
+
+def compact_destination(path, layout):
+    """Validate a dedicated compact archive directory and resolve it (0.21.1-sudo.11+)."""
+    raw = Path(path) if isinstance(path, str) else None
+    if raw is None or not raw.is_absolute() or '..' in raw.parts or any(c in path for c in '\0\r\n'):
+        raise RuntimeError('compact archive must be an absolute single-line path without ".."')
+    # Whoever controls a link on the way could redirect the archive later.
+    for component in (*reversed(raw.parents), raw):
+        try:
+            info = os.lstat(component)
+        except FileNotFoundError:
+            break
+        if stat.S_ISLNK(info.st_mode) and info.st_uid != 0:
+            raise RuntimeError('unprotected path component: ' + str(component))
+    resolved = raw.resolve()
+    require_protected(resolved)
+    unsuitable = ARCHIVE_UNSUITABLE + (LINUX_READ_ONLY if sys.platform.startswith('linux') else ())
+    if any(within(resolved, root.resolve()) for root in unsuitable):
+        raise RuntimeError('compact archive must not be in a temporary or system directory')
+    state = layout.state.resolve()
+    reserved = [item.resolve() for item in
+                (layout.prefix, layout.keys, layout.config, layout.vault, layout.health.parent)]
+    if (within(state, resolved)
+            or any(within(resolved, item) or within(item, resolved) for item in reserved)
+            or (state in resolved.parents and (resolved.parent != state or resolved.name in STATE_NAMES
+                                               or resolved.name.startswith('.')))):
+        raise RuntimeError('compact archive needs its own directory, separate from the vault, keys, '
+                           'helpers and the original history')
+    if resolved.parent != state and not resolved.parent.is_dir():
+        raise RuntimeError('create the parent directory of the compact archive first, owned by root '
+                           'and not writable by others')
+    return resolved
+
+
+def read_configuration(config):
+    """The previous configuration, and whether it describes an installation.
+
+    A file holding only recovery metadata (such as `audit_anchor`) seeds a first install.
+    """
+    if not os.path.lexists(config):
+        return {}, False
+    validate_key(config)
+    try:
+        prior = json.loads(config.read_text())
+    except ValueError:
+        prior = None
+    if not isinstance(prior, dict):
+        raise RuntimeError('existing backup configuration is not a JSON object; repair it first')
+    return prior, bool(prior.keys() & {'vault', 'state', 'identity', 'recipient', 'remote', 'ssh_command',
+                                       'compact_archive', 'compact_remote'})
+
+
+def check_rerun(prior, layout, target, compact_archive):
+    """Accept only a rerun which keeps the installed method, paths and mirror.
+
+    Returns the active mirror. Nothing is changed here.
+    """
+    for key in ('vault', 'state'):
+        if prior.get(key, str(getattr(layout, key))) != str(getattr(layout, key)):
+            raise RuntimeError('existing configuration uses a different %s directory; '
+                               'the installer will not replace it' % key)
+    audit_window = prior.get('audit_batch_seconds', 0)
+    if type(audit_window) is not int or not 0 <= audit_window <= 300:
+        raise RuntimeError('invalid audit_batch_seconds in existing configuration')
+    if audit_window and prior.get('min_change_interval_seconds', 0):
+        raise RuntimeError('audit_batch_seconds and min_change_interval_seconds cannot both be enabled')
+    compact = 'compact_archive' in prior
+    if not compact:
+        if compact_archive:
+            raise RuntimeError('this host has a full-format backup and a rerun never changes the format; '
+                               'omit --compact-archive and follow the migration steps in BACKUPS.md')
+        if 'compact_remote' in prior:
+            raise RuntimeError('existing configuration has compact_remote without compact_archive; '
+                               'repair it first')
+    else:
+        archive = compact_destination(prior['compact_archive'], layout)
+        if compact_archive and Path(compact_archive).resolve() != archive:
+            raise RuntimeError('--compact-archive differs from the configured archive; '
+                               'a rerun never moves it')
+        for key, kinds, least in (('compact_push_batch_bytes', (int,), 1),
+                                  ('compact_memory_limit_bytes', (int,), 1),
+                                  ('min_change_interval_seconds', (int, float), 0)):
+            if key in prior and (type(prior[key]) not in kinds or not prior[key] >= least):
+                raise RuntimeError('invalid %s in existing configuration' % key)
+        if prior.get('compact_remote') == prior.get('remote'):
+            raise RuntimeError('compact configuration needs its own compact_remote, different from remote')
+    mirror = prior.get('compact_remote' if compact else 'remote')
+    if not mirror or not prior.get('recipient'):
+        raise RuntimeError('existing configuration lacks its mirror or recipient; repair it first')
+    if mirror != target:
+        raise RuntimeError('the requested operator, host and repository differ from the configured %s; '
+                           'a rerun never changes the mirror'
+                           % ('compact_remote' if compact else 'remote'))
+    return mirror
+
+
+def verify_existing_mirror(ssh_command, mirror):
+    """Read the configured mirror with the installed restricted key. Changes nothing."""
+    environment = ['GIT_CONFIG_NOSYSTEM=1', 'GIT_CONFIG_GLOBAL=/dev/null', 'GIT_TERMINAL_PROMPT=0']
+    if ssh_command:
+        environment.append('GIT_SSH_COMMAND=' + ssh_command)
+    try:
+        command(['/usr/bin/env', *environment, '/usr/bin/git', 'ls-remote', '--', mirror,
+                 'refs/heads/main'])
+    except (RuntimeError, subprocess.TimeoutExpired):
+        raise RuntimeError('the configured mirror cannot be read with the installed key and pinned host '
+                           'key; repair that access and rerun (nothing was changed)') from None
 
 
 def os_release_id():
@@ -388,6 +510,18 @@ import json,sys,os,pathlib,subprocess,shlex,stat
 d=json.load(sys.stdin)
 os.umask(0o077)
 home=pathlib.Path.home()
+if d.get('dedicated'):
+    # A compact mirror never shares or adopts a repository which holds history.
+    repo=pathlib.Path(d['repo'])
+    unused=not os.path.lexists(repo)
+    if not unused and repo.is_dir() and not repo.is_symlink():
+        r=subprocess.run(['/usr/bin/git','--git-dir',str(repo),'for-each-ref','--count=1'],
+                         stdout=subprocess.PIPE,stderr=subprocess.DEVNULL)
+        unused=r.returncode==0 and not r.stdout
+    if d.get('check_only'):
+        present=os.path.lexists(home/'.config/sudo-secretspec-backup/recovery.agekey')
+        print(json.dumps({'unused':unused,'recovery_key':present}));sys.exit(0)
+    if not unused: raise SystemExit('compact mirror must be a new or empty bare repository')
 keys=home/'.config/sudo-secretspec-backup'
 for p in (home/'.config',keys):
     if p.is_symlink(): raise SystemExit('key directory symlink refused')
@@ -439,6 +573,51 @@ print(json.dumps({'identity':str(identity)}))
 '''
 
 
+def provision(user, prefix, state, keys, identity, repo, compact, ssh, remote_cmd):
+    """First install only: create keys and the append-only mirror, and verify recovery.
+
+    Returns the public recipient and the restricted SSH command used for replication.
+    """
+    if not identity.exists():
+        command([str(prefix / 'age-keygen'), '-o', str(identity)])
+    validate_key(identity)
+    recipient = command([str(prefix / 'age-keygen'), '-y', str(identity)]).decode().strip()
+    sshkey = keys / 'mirror_ed25519'
+    if not sshkey.exists():
+        command(['/usr/bin/ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-f', str(sshkey),
+                 '-C', 'sudo-secretspec-backup'])
+    validate_key(sshkey)
+    derived = command(['/usr/bin/ssh-keygen', '-y', '-f', str(sshkey)]).decode().split()
+    if derived[:2] != Path(str(sshkey) + '.pub').read_text().split()[:2]:
+        raise RuntimeError('SSH public key mismatch')
+    payload = dict(repo=repo, recovery_key=identity.read_text(),
+                   ssh_public=Path(str(sshkey) + '.pub').read_text())
+    if compact:
+        payload['dedicated'] = True
+    print('Configuring remote append-only repository and protected recovery key', flush=True)
+    remote_info = json.loads(command(ssh + [remote_cmd], json.dumps(payload).encode()))
+    # Verify the independently stored key by actually decrypting a challenge
+    # using the remote copy. Never display key bytes or put them in argv.
+    remote_identity = remote_info['identity']
+    remote_key = command(ssh + [shlex.join(['/bin/cat', remote_identity])])
+    with tempfile.TemporaryDirectory(prefix='.key-test-', dir=state) as tmp:
+        tmp = Path(tmp)
+        key = tmp / 'remote.agekey'
+        key.write_bytes(remote_key)
+        challenge = os.urandom(32)
+        encrypted = command([str(prefix / 'age'), '-r', recipient], challenge)
+        for candidate in (identity, key):
+            if command([str(prefix / 'age'), '-d', '-i', str(candidate)], encrypted) != challenge:
+                raise RuntimeError('recovery key verification failed')
+    print('Both recovery key copies passed the decryption challenge', flush=True)
+    known = Path(user.pw_dir) / '.ssh/known_hosts'
+    write(keys / 'known_hosts', known.read_bytes())
+    ssh_command = shlex.join(['/usr/bin/ssh', '-i', str(sshkey), '-o', 'IdentitiesOnly=yes',
+         '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', '-o', 'StrictHostKeyChecking=yes',
+         '-o', 'UserKnownHostsFile=' + str(keys / 'known_hosts')])
+    return recipient, ssh_command
+
+
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
     p = argparse.ArgumentParser(description=__doc__)
@@ -453,6 +632,10 @@ def main(argv=None):
                         'of the recovery key there, and adds a restricted replication key to the '
                         'operator\'s authorized_keys')
     p.add_argument('--remote-repo', required=True)
+    p.add_argument('--compact-archive', metavar='DIRECTORY',
+                   help='(0.21.1-sudo.11+) recommended for a first install: keep compact backups in this '
+                        'new dedicated directory, with --remote-repo naming a new, empty compact mirror. '
+                        'A rerun keeps the installed format with or without this option')
     p.add_argument('--age')
     p.add_argument('--age-keygen')
     p.add_argument('--activate', action='store_true')
@@ -485,9 +668,43 @@ def main(argv=None):
     else:
         age = args.age or shutil.which('age') or '/opt/homebrew/bin/age'
         age_keygen = args.age_keygen or shutil.which('age-keygen') or '/opt/homebrew/bin/age-keygen'
+    # Every refusal about the requested format, paths or mirror happens here,
+    # before anything on this host or the mirror changes.
+    remote = args.operator + '@' + args.remote_host
+    target = remote + ':' + args.remote_repo
+    identity = keys / 'recovery.agekey'
+    # Bootstrap uses the operator's existing SSH identity, not the broken vault.
+    ssh = ['/usr/bin/sudo', '-u', args.operator, '/usr/bin/ssh', '-o', 'BatchMode=yes',
+           '-o', 'ConnectTimeout=10', '-o', 'StrictHostKeyChecking=yes', remote]
+    remote_cmd = shlex.join(['/usr/bin/python3', '-c', REMOTE_SETUP])
+    prior, existing = read_configuration(config)
+    if existing:
+        mirror = check_rerun(prior, layout, target, args.compact_archive)
+        verify_existing_mirror(prior.get('ssh_command'), mirror)
+    elif args.compact_archive:
+        if os.path.lexists(state / 'history') or os.path.lexists(state / 'status.json'):
+            raise RuntimeError('backup history exists here without its configuration; restore the '
+                               'configuration or migrate as described in BACKUPS.md')
+        archive = compact_destination(args.compact_archive, layout)
+        if os.path.lexists(archive) and (not archive.is_dir() or archive.lstat().st_mode & 0o077
+                                         or any(archive.iterdir())):
+            raise RuntimeError('compact archive must not exist yet, or be an empty owner-only directory')
+        found = json.loads(command(ssh + [remote_cmd], json.dumps(
+            dict(repo=args.remote_repo, dedicated=True, check_only=True)).encode()))
+        if not found.get('unused'):
+            raise RuntimeError('compact mirror must be a new or empty bare repository')
+        if found.get('recovery_key') and not identity.exists():
+            raise RuntimeError('the mirror account already holds a recovery key and this host has none; '
+                               'use another account or restore the matching identity')
+    else:
+        status = state / 'status.json'
+        if status.exists() and json.loads(status.read_text()).get('archive_format') == 'compact':
+            raise RuntimeError('this host last wrote a compact archive; restore its configuration '
+                               'instead of installing the full format over it')
+    compact = 'compact_archive' in prior if existing else bool(args.compact_archive)
     for path in (prefix, state, keys):
         directory(path)
-    print('Installing protected helpers and independent keys', flush=True)
+    print('Installing protected helpers' + ('' if existing else ' and independent keys'), flush=True)
     for name in layout.helpers:
         write(prefix / name, (HERE / name).read_bytes(), 0o700)
     if linux and (HERE / OBSERVER_PROGRAM).is_file():
@@ -495,77 +712,43 @@ def main(argv=None):
         write(prefix / OBSERVER_PROGRAM, (HERE / OBSERVER_PROGRAM).read_bytes(), 0o755)
     write(prefix / 'age', Path(age).resolve().read_bytes(), 0o700)
     write(prefix / 'age-keygen', Path(age_keygen).resolve().read_bytes(), 0o700)
-    identity = keys / 'recovery.agekey'
-    if not identity.exists():
-        command([str(prefix / 'age-keygen'), '-o', str(identity)])
-    validate_key(identity)
-    recipient = command([str(prefix / 'age-keygen'), '-y', str(identity)]).decode().strip()
-    sshkey = keys / 'mirror_ed25519'
-    if not sshkey.exists():
-        command(['/usr/bin/ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-f', str(sshkey),
-                 '-C', 'sudo-secretspec-backup'])
-    validate_key(sshkey)
-    derived = command(['/usr/bin/ssh-keygen', '-y', '-f', str(sshkey)]).decode().split()
-    if derived[:2] != Path(str(sshkey) + '.pub').read_text().split()[:2]:
-        raise RuntimeError('SSH public key mismatch')
-    remote = args.operator + '@' + args.remote_host
-    # Bootstrap uses the operator's existing SSH identity, not the broken vault.
-    ssh = ['/usr/bin/sudo', '-u', args.operator, '/usr/bin/ssh', '-o', 'BatchMode=yes',
-           '-o', 'ConnectTimeout=10', '-o', 'StrictHostKeyChecking=yes', remote]
-    payload = dict(repo=args.remote_repo, recovery_key=identity.read_text(),
-                   ssh_public=Path(str(sshkey) + '.pub').read_text())
-    remote_cmd = shlex.join(['/usr/bin/python3', '-c', REMOTE_SETUP])
-    print('Configuring remote append-only repository and protected recovery key', flush=True)
-    remote_info = json.loads(command(ssh + [remote_cmd], json.dumps(payload).encode()))
-    # Verify the independently stored key by actually decrypting a challenge
-    # using the remote copy. Never display key bytes or put them in argv.
-    remote_identity = remote_info['identity']
-    remote_key = command(ssh + [shlex.join(['/bin/cat', remote_identity])])
-    with tempfile.TemporaryDirectory(prefix='.key-test-', dir=state) as tmp:
-        tmp = Path(tmp)
-        key = tmp / 'remote.agekey'
-        key.write_bytes(remote_key)
-        challenge = os.urandom(32)
-        encrypted = command([str(prefix / 'age'), '-r', recipient], challenge)
-        for candidate in (identity, key):
-            if command([str(prefix / 'age'), '-d', '-i', str(candidate)], encrypted) != challenge:
-                raise RuntimeError('recovery key verification failed')
-    print('Both recovery key copies passed the decryption challenge', flush=True)
-    known = Path(user.pw_dir) / '.ssh/known_hosts'
-    write(keys / 'known_hosts', known.read_bytes())
-    ssh_command = shlex.join(['/usr/bin/ssh', '-i', str(sshkey), '-o', 'IdentitiesOnly=yes',
-         '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', '-o', 'StrictHostKeyChecking=yes',
-         '-o', 'UserKnownHostsFile=' + str(keys / 'known_hosts')])
+    if not existing:
+        recipient, ssh_command = provision(user, prefix, state, keys, identity, args.remote_repo,
+                                           compact, ssh, remote_cmd)
     health_dir = layout.health.parent
     if not linux:
         directory(Path('/usr/local/var'), 0o755)
         directory(Path('/usr/local/var/run'), 0o755)
     directory(health_dir, 0o755)
     vault_user = pwd.getpwnam(layout.service_user)
-    cfg = dict(vault=str(layout.vault), state=str(state), identity=str(identity),
-               recipient=recipient, age=str(prefix / 'age'), git='/usr/bin/git',
-               remote=remote + ':' + args.remote_repo, ssh_command=ssh_command,
-               health_file=str(layout.health), min_free_bytes=1024 ** 3,
-               vault_uid=vault_user.pw_uid, vault_gid=vault_user.pw_gid,
-               expected_databases=['secrets.db','broker-audit.sqlite3','broker-history.sqlite3'])
+    defaults = dict(vault=str(layout.vault), state=str(state), identity=str(identity),
+                    min_free_bytes=1024 ** 3,
+                    expected_databases=['secrets.db','broker-audit.sqlite3','broker-history.sqlite3'])
     # Linux alerts go to syslog/journal only; there is no desktop notifier.
     if not linux:
-        cfg['notify_argv'] = ['/bin/launchctl','asuser',str(user.pw_uid),'/usr/bin/sudo','-u',args.operator,
+        defaults['notify_argv'] = ['/bin/launchctl','asuser',str(user.pw_uid),'/usr/bin/sudo','-u',args.operator,
             '/usr/bin/osascript','-e','on run argv\ndisplay notification (item 1 of argv) with title "Vault backup"\nend run']
-    if config.exists():
-        validate_key(config)
-        prior_config = json.loads(config.read_text())
-        # Explicit offline-recovery evidence must survive service upgrades.
-        # Never derive or advance this acknowledgement from the live vault.
-        if 'audit_anchor' in prior_config:
-            cfg['audit_anchor'] = prior_config['audit_anchor']
+    if not existing:
+        defaults.update(recipient=recipient, ssh_command=ssh_command)
+        if compact:
+            defaults.update(compact_archive=os.path.normpath(args.compact_archive), compact_remote=target)
+        else:
+            defaults['remote'] = target
+    # What the installer owns and refreshes on every run.
+    managed = dict(age=str(prefix / 'age'), git='/usr/bin/git', health_file=str(layout.health),
+                   vault_uid=vault_user.pw_uid, vault_gid=vault_user.pw_gid)
+    # A rerun keeps every other setting, including the mirror, keys and format.
+    # Explicit offline-recovery evidence (`audit_anchor`) survives the same way:
+    # never derive or advance that acknowledgement from the live vault.
+    cfg = {**defaults, **prior, **managed}
     write(config, (json.dumps(cfg, indent=2) + '\n').encode())
+    summary = {'installed': True, 'activated': args.activate, 'remote_key_decryption_verified': not existing,
+               'existing_installation': existing, 'format': 'compact' if compact else 'full'}
     if linux:
         install_systemd(args.activate)
         if args.enable_observer:
             install_observer()
-        print(json.dumps({'installed': True, 'activated': args.activate, 'remote_key_decryption_verified': True,
-                          'service': UNIT, 'observer': 'enabled' if args.enable_observer
+        print(json.dumps({**summary, 'service': UNIT, 'observer': 'enabled' if args.enable_observer
                           else 'not enabled by this run: benchmark required'}))
         return
     logs = state / 'logs'
@@ -574,11 +757,14 @@ def main(argv=None):
     plist = dict(Label=label, ProgramArguments=['/usr/bin/python3', '-I', str(prefix / 'backup.py'), 'watch'],
                  RunAtLoad=True, KeepAlive=True, ThrottleInterval=30, Umask=0o077,
                  StandardOutPath=str(logs / 'backup.log'), StandardErrorPath=str(logs / 'backup-error.log'))
-    target = Path('/Library/LaunchDaemons') / (label + '.plist')
-    write(target, plistlib.dumps(plist), 0o644)
-    command(['/usr/bin/plutil', '-lint', str(target)])
+    daemon = LAUNCHD_DIR / (label + '.plist')
+    # A launchd plist starts at the next boot, so a rerun without --activate
+    # updates an installed one but never brings back a removed one.
+    if args.activate or not existing or daemon.exists():
+        write(daemon, plistlib.dumps(plist), 0o644)
+        command(['/usr/bin/plutil', '-lint', str(daemon)])
     if args.activate:
-        activate(label, target)
+        activate(label, daemon)
     if args.enable_observer:
         benchmark = state / 'observer/benchmark.json'
         validate_key(benchmark)
@@ -597,7 +783,7 @@ def main(argv=None):
         observer_plist = dict(plist, Label=observer_label,
             ProgramArguments=[observer_python, '-I', str(prefix / 'observer.py'), 'observe'],
             StandardOutPath=str(logs / 'observer.log'), StandardErrorPath=str(logs / 'observer-error.log'))
-        observer_target = Path('/Library/LaunchDaemons') / (observer_label + '.plist')
+        observer_target = LAUNCHD_DIR / (observer_label + '.plist')
         write(observer_target, plistlib.dumps(observer_plist), 0o644)
         health = state / 'observer/health.json'
         previous_mtime = health.stat().st_mtime_ns if health.exists() else None
@@ -609,8 +795,8 @@ def main(argv=None):
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             observer_target.unlink()
             raise
-    print(json.dumps({'installed': True, 'activated': args.activate, 'remote_key_decryption_verified': True,
-                      'observer': 'enabled' if args.enable_observer else 'not enabled: benchmark and Full Disk Access required'}))
+    print(json.dumps({**summary, 'observer': 'enabled' if args.enable_observer
+                      else 'not enabled: benchmark and Full Disk Access required'}))
 
 
 if __name__ == '__main__':

@@ -1,10 +1,10 @@
 # sudo-secretspec downstream packaging
 
-Downstream releases are built from upstream SecretSpec `0.21.1` and stamp the
-whole workspace — including the `secretspec` crate — with a downstream version
-of the form `0.21.1-sudo.N`. `release.py` verifies both halves: that the
-upstream tag it descends from carries `version = "0.21.1"`, and that this tree's
-root `Cargo.toml` carries the downstream version being cut.
+The downstream workspace uses `0.21.1-sudo.N` for releases based on upstream
+SecretSpec `0.21.1`. The Python SDK and its native extension use the matching
+PEP 440 local version `0.21.1+sudo.N`. The release stamp updates both Python
+manifests alongside the workspace. The release driver checks the upstream tag
+and the stamped workspace version before publishing.
 
 - Tag: `v0.21.1-sudo.N`
 - Release title: `SecretSpec 0.21.1 — sudo-secretspec downstream N`
@@ -36,6 +36,22 @@ history), change `UPSTREAM_VERSION`, run `packaging/stamp.py --version
 <new base>-sudo.1`, update the test fixtures that name the base, then rehearse
 with `python3 packaging/release.py --version <new base>-sudo.1 --dry-run`.
 
+## Keep one installed fork version
+
+On Apple Silicon macOS, run `./packaging/homebrew/install-or-upgrade.sh` from a reviewed release checkout. Starting with the .11 tap, you can run the same installer through Homebrew. Review the tap and trust its installer command once:
+
+```sh
+brew tap frdminc/sudo-secretspec
+brew trust --command frdminc/sudo-secretspec/sudo-secretspec-install
+brew sudo-secretspec-install
+```
+
+If upstream SecretSpec already owns the Homebrew command, use `"$(brew --prefix frdminc/sudo-secretspec/sudo-secretspec)/bin/secretspec"` to run the fork. Pass a release version to require that exact version. The default install requires a bottle. To choose a source build, pass `--build-from-source` before the version. Finish any bare Homebrew operation on this formula before running the installer.
+
+During an upgrade Homebrew can stage the new bottle alongside the previous one. The installer checks both binaries, runs cleanup scoped to `frdminc/sudo-secretspec/sudo-secretspec`, then checks every installed keg before reporting success. Pins, retained HEAD builds or references from other packages may require operator attention. Run `brew cleanup -n frdminc/sudo-secretspec/sudo-secretspec` to preview eligible removals. Keep any required rollback media separately. The next formula adds a runtime requirement for ordinary Homebrew installs and upgrades. When a keg already exists, it refuses cleanup-disabled upgrades outside the checked installer and reports retained HEAD builds or package references. The installer verifies the final keg count.
+
+APT replaces the installed version of the fork package for its architecture. On NixOS, select the broker and client from one pinned flake in the active configuration. The module checks that an enabled broker and its optional CLI declare the same version. Older generations can retain their store paths for rollback. Review those generations under the host’s retention policy.
+
 ## Release
 
 The maintainer entrypoint is `packaging/release.py`. It validates a clean
@@ -65,15 +81,14 @@ a macOS job for the companion crate, this helper and the formula; `--local-tests
 annotated tag, creates the titled GitHub Release with `gh`, downloads the tag
 tarball over HTTPS, rewrites the formula SHA-256, commits/pushes that formula,
 syncs the configured tap clone, force-refreshes Homebrew and the tap checkout,
-reinstalls and tests the formula, then reads back repository parent, tag,
+runs the tagged installer and tests the formula, then reads back repository parent, tag,
 release title/state, and installed engine version. Interrupt cleanup removes
 only a locally-created unpushed tag and an uncommitted formula rewrite; it
 never deletes a pushed tag.
 
 ## macOS bottle
 
-`brew reinstall` pours a bottle built on GitHub's macOS runner rather than
-compiling the crate graph on the maintainer's Mac. Two jobs in
+The release installer uses a bottle built on GitHub's macOS runner. Two jobs in
 `.github/workflows/sudo-release.yml` do it, split so that the token that can
 write to the repository never shares a runner with the crate graph's build
 scripts:
@@ -190,25 +205,16 @@ exactly that one file name to land (`--pattern` is a glob) and compares its
 sha256 too. Then it runs
 `brew bottle --merge --write` into the tap formula, refuses to commit unless
 the `bottle do` block it wrote equals the one the validated fields make,
-pushes the tap and reinstalls
-with `--force-bottle`. A missing, red or mismatched bottle is an error, never a
-quiet local compile: `--build-from-source`
-(`just release VERSION --build-from-source`) is the explicit fallback and runs
-`brew reinstall --build-from-source` through `bg`. Homebrew pours a bottle built
-on an older macOS of the same architecture, so the runner's bottle installs on
-newer macOS releases.
+pushes the tap and invokes the checked installer from the tag. The default install
+requires a bottle. A missing or mismatched bottle stops the release. If the
+tag was already published before the tap was updated, follow the recovery
+steps in the [justfile](../justfile) to verify the release and finish the tap update.
 
-Before the reinstall it checks for a linked HEAD keg (`linked_head_keg`) and
-refuses with its own hint if it finds one. `brew reinstall` reuses the spec of
-the keg that is linked, so a linked HEAD keg makes `--force-bottle` report
-"has no bottle" however good the published bottle is, and the
-build-from-source fallback is the wrong advice for it: a HEAD build is exactly
-what is already installed. The remedy the hint names is
-`brew unlink ... && brew install --force-bottle ...`, revertible with
-`brew link --overwrite <head keg>`. This is what kept 0.19.1-sudo.23 through
-.28 from pouring on djbclark's Mac (found 2026-10-20, with HEAD-7c1f700
-linked); unreadable `brew info` output counts as "not a HEAD keg", so the
-check can only ever improve a message, never fail a release.
+For an explicit source install use `--build-from-source`. On the maintainer's
+Mac the release driver runs the installer through `bgrun` with one build job.
+A working HEAD installation requires an operator decision before retirement.
+Record its revision and a recovery path first. After retiring that HEAD keg,
+run the checked installer from the matching release checkout.
 
 ## Homebrew safety boundary
 

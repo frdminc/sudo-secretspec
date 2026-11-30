@@ -6,6 +6,8 @@ on:
     tags: ['v*-sudo.*']
     paths:
       - 'packaging/**'
+      - 'tests/sudo_packaging/test_release.py'
+      - 'tests/sudo_packaging/test_apt_repository.py'
       - 'sudo-secretspec/**'
       - 'sudo-secretspec-cli/**'
       - 'secretspec/**'
@@ -13,12 +15,41 @@ on:
       - 'Cargo.*'
       - '.github/workflows/sudo-deb.yml'
   workflow_dispatch:
+    inputs:
+      packaging_checks_only:
+        description: Run archive and package validation without rebuilding the Rust binaries
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 jobs:
+  # The release validator needs tarfile's data filter. Keep the .deb jobs
+  # on stock Debian 12 and run the archive check with the release Python.
+  installer-media:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: "3.13"
+      - name: Build and validate the standalone x86_64 installer media
+        env:
+          CLANG: /usr/bin/clang
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends clang libbpf-dev linux-libc-dev
+          python -m pip install pytest
+          python -m pytest -q \
+            tests/sudo_packaging/test_release.py \
+            tests/sudo_packaging/test_apt_repository.py::test_good_package \
+            tests/sudo_packaging/test_apt_repository.py::test_new_package_requires_the_collectors_parser
+
   build:
+    if: github.event_name != 'workflow_dispatch' || !inputs.packaging_checks_only
     strategy:
       fail-fast: false
       matrix:
@@ -83,7 +114,7 @@ jobs:
 
   publish:
     if: github.event_name == 'push' && github.ref_type == 'tag'
-    needs: build
+    needs: [build, installer-media]
     runs-on: ubuntu-24.04
     permissions:
       contents: write

@@ -5,6 +5,10 @@ with an optional privilege-separated companion for autonomous local AI/operator
 use on macOS and Linux (Debian and other non-NixOS systems through the
 imperative installer, NixOS through the `services.sudo-secretspec` module).
 
+## Install or upgrade on an Apple Silicon Mac
+
+Starting with 0.21.1-sudo.11, from a reviewed checkout, run `./packaging/homebrew/install-or-upgrade.sh` as your usual user. It verifies both the SecretSpec client and broker installer before cleaning up older versions of the fork. Installing the client and activating the privileged broker are separate steps. [Broker setup](sudo-secretspec/README.md#quick-start-short-forms)
+
 ## Upstream SecretSpec
 
 See [`secretspec/README.md`](secretspec/README.md) for the upstream product,
@@ -16,8 +20,9 @@ This fork adds **`sudo-secretspec`**: a single Rust binary that mediates all
 credential CRUD/use through a privilege-separated broker, fail-closed value-free audit,
 and metadata-only doctor checks.
 
+After an operator completes [broker setup](sudo-secretspec/README.md#quick-start-short-forms), run an application through the installed client.
+
 ```bash
-sudo-secretspec install                 # prompts / auto-detects when possible
 sudo-secretspec run --reason "start app" -- your-command
 ```
 

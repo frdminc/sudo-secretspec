@@ -45,6 +45,15 @@ if [[ -n "$tag_version" && "$tag_version" != "$workspace_version" ]]; then
   exit 1
 fi
 
+python_version="$workspace_version"
+swift_version="$workspace_version"
+if [[ "$workspace_version" =~ ^([0-9]+\.[0-9]+\.[0-9]+)-sudo\.([1-9][0-9]*)$ ]]; then
+  # Maturin needs a PEP 440 version. SwiftPM downloads the XCFramework from
+  # upstream unless the user has built one locally from the fork.
+  python_version="${BASH_REMATCH[1]}+sudo.${BASH_REMATCH[2]}"
+  swift_version="${BASH_REMATCH[1]}"
+fi
+
 update_file() {
   local file="$1"
   local kind="$2"
@@ -53,7 +62,7 @@ update_file() {
 
   case "$kind" in
     pyproject)
-      awk -v version="$workspace_version" '
+      awk -v version="$python_version" '
         /^\[project\][[:space:]]*$/ { in_project = 1 }
         /^\[/ && $0 !~ /^\[project\][[:space:]]*$/ { in_project = 0 }
         in_project && /^[[:space:]]*version[[:space:]]*=/ {
@@ -115,7 +124,7 @@ update_file() {
       ' "$file" > "$tmp"
       ;;
     swift-package)
-      awk -v version="$workspace_version" '
+      awk -v version="$swift_version" '
         !changed && /^let secretSpecBinaryVersion = / {
           print "let secretSpecBinaryVersion = \"" version "\""
           changed = 1

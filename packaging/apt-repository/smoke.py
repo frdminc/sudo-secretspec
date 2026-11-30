@@ -64,7 +64,7 @@ def make_deb(directory: Path, version: str, arch: str) -> aptrepo.Package:
     elf = bytearray(64)
     elf[:6] = b"\x7fELF\x02\x01"
     elf[18:20] = aptrepo.ELF_MACHINES[arch].to_bytes(2, "little")
-    for name in sorted(aptrepo.REQUIRED_FILES):
+    for name in sorted(aptrepo.required_files(version)):
         path = stage / name
         path.parent.mkdir(parents=True, exist_ok=True)
         binary = name in aptrepo.EXECUTABLES

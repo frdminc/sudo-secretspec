@@ -150,12 +150,20 @@ jobs:
       - name: Validate the committed SwiftPM checksum
         # PRs and the pre-release suite build current source, while Package.swift
         # pins a published release.
-        if: ${{ github.event_name != 'pull_request' && !inputs.pre_release }}
+        if: ${{ inputs.publish || (github.event_name != 'pull_request' && !inputs.pre_release) }}
         shell: bash
         env:
           ACTUAL_CHECKSUM: ${{ steps.checksum.outputs.checksum }}
           PUBLISH: ${{ inputs.publish }}
         run: |
+          if [[ "$PROJECT_VERSION" =~ -sudo\.[0-9]+$ ]]; then
+            if [[ "$PUBLISH" == true ]]; then
+              echo "Package.swift references the upstream release. Fork frameworks are available as CI artifacts." >&2
+              exit 1
+            fi
+            echo "Tested the local fork framework. Package.swift pins the published upstream checksum."
+            exit 0
+          fi
           pending="0000000000000000000000000000000000000000000000000000000000000000"
           expected="$(sed -n \
             's/^let secretSpecBinaryChecksum = "\([0-9a-f]*\)"/\1/p' \

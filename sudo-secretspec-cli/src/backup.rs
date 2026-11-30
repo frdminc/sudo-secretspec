@@ -38,6 +38,7 @@ pub struct Health {
     pub mirrored_commit: Option<String>,
     pub capture_error: Option<String>,
     pub mirror_error: Option<String>,
+    pub scrub_error: Option<String>,
     /// Previously interrupted attempts preserved by an explicit recovery anchor.
     /// Omitted by older helper health records; never inferred from an event's age.
     #[serde(default)]
@@ -157,10 +158,14 @@ fn read_health_at(path: &Path, expected_uid: u32) -> Result<Health, HealthError>
     }
     let health: Health = serde_json::from_slice(&bytes).map_err(|_| HealthError::Invalid)?;
     if health.format != 1
-        || [&health.capture_error, &health.mirror_error]
-            .into_iter()
-            .flatten()
-            .any(|message| message.len() > 160 || message.chars().any(char::is_control))
+        || [
+            &health.capture_error,
+            &health.mirror_error,
+            &health.scrub_error,
+        ]
+        .into_iter()
+        .flatten()
+        .any(|message| message.len() > 160 || message.chars().any(char::is_control))
     {
         return Err(HealthError::Invalid);
     }
@@ -230,6 +235,12 @@ pub fn findings(health: Result<Health, HealthError>, now: OffsetDateTime) -> Vec
             "the mirror has not recently verified the current local backup commit",
         );
     }
+    if health.scrub_error.is_some() {
+        add(
+            "BACKUP_SCRUB_FAILED",
+            "the compact archive failed its integrity check; verify recovery from an independent copy",
+        );
+    }
     if health.historical_pending_count > 0 {
         add(
             "BACKUP_HISTORICAL_UNRESOLVED",
@@ -255,6 +266,7 @@ mod tests {
             mirrored_commit: Some("a".repeat(40)),
             capture_error: None,
             mirror_error: None,
+            scrub_error: None,
             historical_pending_count: 0,
         }
     }
@@ -271,6 +283,23 @@ mod tests {
     fn unchanged_old_snapshot_with_recent_check_is_healthy() {
         assert!(findings(Ok(healthy()), now()).is_empty());
     }
+    #[test]
+    fn archive_integrity_failure_is_reported_even_when_tips_match() {
+        let mut health = healthy();
+        health.scrub_error = Some("COMPACT_SCRUB_FAILED".into());
+        let result = findings(Ok(health), now());
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].code, "BACKUP_SCRUB_FAILED");
+    }
+
+    #[test]
+    fn older_health_without_a_scrub_field_still_passes() {
+        let mut value = serde_json::to_value(healthy()).unwrap();
+        value.as_object_mut().unwrap().remove("scrub_error");
+        let health = serde_json::from_value(value).unwrap();
+        assert!(findings(Ok(health), now()).is_empty());
+    }
+
     #[test]
     fn anchored_historical_attempts_are_informational_not_a_backup_failure() {
         let mut health = healthy();

@@ -11,7 +11,9 @@ the store, pick another provider, or skip the audit log.
 
 This repository (`frdminc/sudo-secretspec`) is a downstream fork of
 [`cachix/secretspec`](https://github.com/cachix/secretspec). Upstream remains the
-declaration and provider engine; the fork adds the companion and its packaging.
+declaration and provider engine. This build also includes the SQLite provider and
+its `verify-history` command from `secretspec-sqlite`, the privilege-separated
+broker, and packages for macOS and Linux.
 
 ## Upstream base
 
@@ -19,7 +21,7 @@ declaration and provider engine; the fork adds the companion and its packaging.
 |---|---|
 | Upstream | [`cachix/secretspec`](https://github.com/cachix/secretspec) |
 | Based on | `v0.21.1` plus 49 upstream commits, up to [`d3a1d081`](https://github.com/cachix/secretspec/commit/d3a1d081e233e6f75c0238bac87e3a331f251bb3) (2026-10-31) |
-| Release stamp | `0.21.1-sudo.N` (current: [`0.21.1-sudo.7`](https://github.com/frdminc/sudo-secretspec/releases/tag/v0.21.1-sudo.7)) |
+| Downstream releases | `0.21.1-sudo.N` · [Latest published release and installers](https://github.com/frdminc/sudo-secretspec/releases/latest) |
 | Upstream README at that version | [`cachix/secretspec@d3a1d081` `README.md`](https://github.com/cachix/secretspec/blob/d3a1d081e233e6f75c0238bac87e3a331f251bb3/README.md) |
 | Upstream README, current | [`cachix/secretspec@main` `README.md`](https://github.com/cachix/secretspec/blob/main/README.md) |
 
@@ -49,41 +51,25 @@ See [operator provisioning and integrity checks](sudo-secretspec/README.md#opera
 
 ## Install
 
-macOS, through the Homebrew tap (the bottle is built on a GitHub macOS runner):
+| System | Install the fork |
+| --- | --- |
+| Apple Silicon macOS | From a reviewed release checkout, run `./packaging/homebrew/install-or-upgrade.sh`. It verifies the new client and broker installer before cleaning up older fork versions. [Homebrew instructions](packaging/README.md#keep-one-installed-fork-version) |
+| Debian or Ubuntu, amd64 or arm64 | Install `sudo-secretspec` from the signed APT repository or use the verified release `.deb`. [Repository setup and package verification](packaging/APT.md) |
+| NixOS | Select `#secretspec` for the client. To install it alongside a declared broker, enable `services.sudo-secretspec.cli.enable`. [NixOS module](nix/module.nix) |
 
-```bash
-brew install frdminc/sudo-secretspec/sudo-secretspec
-```
+Standalone x86_64 Linux installer media is also available on the
+[releases page](https://github.com/frdminc/sudo-secretspec/releases/latest).
 
-For the upcoming 0.21.1-sudo.10 release, Debian/Ubuntu amd64 and arm64 packages include the `secretspec` engine and broker installer media. On NixOS, the flake exposes the engine as `#secretspec` and the broker as `#sudo-secretspec`. Enable `services.sudo-secretspec.cli.enable` to install the engine alongside a declared broker. [Debian package instructions](packaging/README.md#debian-packages-target-0211-sudo10-unreleased) · [NixOS module](nix/module.nix)
-
-Linux x86_64 (Debian 12/13, Ubuntu 24.04 or newer): extract
-`sudo-secretspec-<version>-x86_64-unknown-linux-gnu.tar.gz` from the
-[latest release](https://github.com/frdminc/sudo-secretspec/releases/latest),
-review it, and run the installer from the extracted tree. NixOS uses the
-`services.sudo-secretspec` module from this flake instead. Details:
-[`packaging/README.md`](packaging/README.md) and
-[`sudo-secretspec/README.md`](sudo-secretspec/README.md).
-
-Installing the package does **not** create the privilege boundary. That needs an
-explicit, interactive install (Touch ID or `sudo` password):
-
-```bash
-sudo-secretspec install                    # first install; prompts and auto-detects
-sudo-secretspec install --adopt-existing   # adopt a vault found only by path scan
-```
-
-Upgrades are not `brew upgrade` alone: Homebrew replaces files but never the
-installed boundary, which keeps running the old version until `install` is run
-again from the newly staged copy. See
-[`sudo-secretspec/README.md`](sudo-secretspec/README.md#quick-start-short-forms).
+To enable privilege separation, an operator runs the bootstrap from the installed
+package or declares the broker in the NixOS configuration. Package upgrades
+stage the new broker for the operator to activate.
+[Broker setup for your platform](sudo-secretspec/README.md#quick-start-short-forms)
 
 ## Use
 
 ```bash
 sudo-secretspec check --reason "smoke"
 sudo-secretspec run --reason "start gateway" -- your-command
-sudo-secretspec doctor
 ```
 
 Every mediated operation takes a short `--reason`; the audit ledger stores only
@@ -106,14 +92,18 @@ caller choose which store answers or copy secrets out of the boundary.
 - Ownership, mode and the resolved vault path are enforced before every
   operation, not only by `doctor`.
 - `doctor` is metadata-only and never repairs.
-- NOPASSWD sudo covers only the mediated broker verbs and `doctor`. `install`,
-  `uninstall` and `rollback` always require interactive authentication.
+- The passwordless sudo policy covers mediated broker commands. On macOS it
+  also covers `doctor`. Debian and Ubuntu reserve `doctor` for administrators.
+  NixOS manages the boundary through its module.
 - Rollback snapshots restore installed artifacts, not secret values.
 
 Policy for agents and automation: [`sudo-secretspec/AI-GUIDANCE.md`](sudo-secretspec/AI-GUIDANCE.md)
 and the distributable skills described below.
 
 ### Agent skills (0.21.1-sudo.10+)
+
+To set up with an AI assistant, start with the
+[onboarding guide](sudo-secretspec/ONBOARDING.md) (0.21.1-sudo.11+).
 
 [`/secretspec`](skills/secretspec/SKILL.md) covers managed credentials, plain
 SecretSpec projects and team SOPS/age sharing. It treats managed or unclear tasks
