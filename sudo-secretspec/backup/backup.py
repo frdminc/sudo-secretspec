@@ -1138,7 +1138,32 @@ def change_watcher(vault):
     raise BackupError('VNODE_WATCH_UNAVAILABLE')
 
 
+def only_audit_changed(previous, current):
+    """Recognize ordinary audit database writes and its transient SQLite sidecars."""
+    if not previous:
+        return False
+    audit = 'broker-audit.sqlite3'
+    sidecars = {audit + suffix for suffix in ('-wal', '-shm', '-journal')}
+    # Creating a journal also touches the vault directory. An ownership,
+    # permission or identity change on the directory or DB needs prompt capture.
+    stable = ('kind', 'device', 'inode', 'uid', 'gid', 'mode')
+    for name in ('.', audit):
+        if name not in previous or name not in current:
+            return False
+        if any(previous[name][key] != current[name][key] for key in stable):
+            return False
+    changed = {name for name in previous.keys() | current.keys()
+               if previous.get(name) != current.get(name)}
+    audit_files = sidecars | {audit}
+    return bool(changed & audit_files) and changed <= audit_files | {'.'}
+
+
 def watch(backup):
+    audit_window = backup.cfg.get('audit_batch_seconds', 0)
+    if type(audit_window) is not int or not 0 <= audit_window <= 300:
+        raise BackupError('INVALID_AUDIT_BATCH_SECONDS')
+    if audit_window and backup.cfg.get('min_change_interval_seconds', 0):
+        raise BackupError('CONFLICTING_CAPTURE_INTERVALS')
     watcher = change_watcher(backup.cfg['vault'])
     global _stop_signal
     running = True
@@ -1153,14 +1178,33 @@ def watch(backup):
     next_mirror = 0.0
     next_change = 0.0
     first_event = last_event = None
+    urgent_since = None
+    next_classification = 0.0
+    baseline = None
+    classify_pending = False
     try:
         while running:
             now = time.monotonic()
             # An optional minimum spacing groups frequent small writes into one point.
             due = (first_event is not None and now >= next_change
                    and (now - last_event >= 2 or now - first_event >= 30))
+            if first_event is not None and audit_window:
+                if classify_pending and urgent_since is None and now >= next_classification:
+                    try:
+                        audit_only = only_audit_changed(baseline, inventory(backup.cfg['vault']))
+                    except (BackupError, OSError):
+                        audit_only = False
+                    if not audit_only:
+                        urgent_since = now
+                    classify_pending = False
+                    next_classification = now + 1
+                due = (now >= first_event + audit_window
+                       or (urgent_since is not None and now >= urgent_since + 2))
             if now >= next_hour or due:
                 success = backup.once()
+                baseline = backup.capture_inventory if success and audit_window else None
+                urgent_since = None
+                next_classification = 0.0
                 dirty = watcher.poll(0)
                 watcher.refresh()
                 if success:
@@ -1171,11 +1215,13 @@ def watch(backup):
                 next_hour = time.monotonic() + 3600
                 next_change = time.monotonic() + backup.cfg.get('min_change_interval_seconds', 0)
                 next_mirror = time.monotonic() + backup.mirror_interval
+                classify_pending = dirty
                 first_event = last_event = time.monotonic() if dirty else None
             elif now >= next_mirror:
                 backup.replicate()
                 next_mirror = time.monotonic() + backup.mirror_interval
             if watcher.poll(1):
+                classify_pending = True
                 last_event = time.monotonic()
                 if first_event is None:
                     first_event = last_event

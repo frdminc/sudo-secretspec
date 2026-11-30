@@ -233,6 +233,11 @@ def check_rerun(prior, layout, target, compact_archive):
         if prior.get(key, str(getattr(layout, key))) != str(getattr(layout, key)):
             raise RuntimeError('existing configuration uses a different %s directory; '
                                'the installer will not replace it' % key)
+    audit_window = prior.get('audit_batch_seconds', 0)
+    if type(audit_window) is not int or not 0 <= audit_window <= 300:
+        raise RuntimeError('invalid audit_batch_seconds in existing configuration')
+    if audit_window and prior.get('min_change_interval_seconds', 0):
+        raise RuntimeError('audit_batch_seconds and min_change_interval_seconds cannot both be enabled')
     compact = 'compact_archive' in prior
     if not compact:
         if compact_archive:

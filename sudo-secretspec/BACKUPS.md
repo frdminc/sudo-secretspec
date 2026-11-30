@@ -209,6 +209,7 @@ backups stay stopped until the options are removed or the migration is finished.
 | `compact_checkpoint_bytes` | Write one after this much delta ciphertext. `0` disables. | 256 MiB |
 | `compact_scrub_interval_seconds` | How often every stored object is checked against its id. `0` disables. | 86400 |
 | `min_change_interval_seconds` | Minimum spacing between change-triggered captures, grouping frequent small writes into one point. Hourly capture is unaffected. | 0 |
+| `audit_batch_seconds` (0.21.1-sudo.11+) | Maximum seconds from the first pending audit-only change to a capture attempt (0–300). Other changes inside the backed-up vault, including secrets and `secretspec.toml`, trigger a prompt capture. The next point includes all committed audit rows since the previous point. Set `min_change_interval_seconds` to 0 when enabling this option. | 0 |
 
 The directory's parent must be owned by the executing user and not writable by
 others, and no other user may be able to replace any directory above it. A

@@ -107,6 +107,9 @@ let
       compact_push_batch_bytes = compact.pushBatchBytes;
       compact_memory_limit_bytes = compact.memoryLimitBytes;
     }
+    // optionalAttrs (backup.auditBatchSeconds != 0) {
+      audit_batch_seconds = backup.auditBatchSeconds;
+    }
     // optionalAttrs (backup.minChangeIntervalSeconds != 0) {
       min_change_interval_seconds = backup.minChangeIntervalSeconds;
     }
@@ -245,6 +248,12 @@ in
         default = 1073741824;
         description = "Largest total file size of one compact point held in memory (0.21.1-sudo.11+).";
       };
+    };
+
+    auditBatchSeconds = mkOption {
+      type = types.ints.between 0 300;
+      default = 0;
+      description = "Maximum seconds for grouping audit-only writes (0.21.1-sudo.11+). Keep minChangeIntervalSeconds at zero when enabled.";
     };
 
     minChangeIntervalSeconds = mkOption {
@@ -402,6 +411,10 @@ in
       };
 
       assertions = [
+        {
+          assertion = backup.auditBatchSeconds == 0 || backup.minChangeIntervalSeconds == 0;
+          message = "Choose either audit-only batching or minimum spacing for all backup captures.";
+        }
         {
           assertion = cfg.enable;
           message = "services.sudo-secretspec.backup needs services.sudo-secretspec.enable.";

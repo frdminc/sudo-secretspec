@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `sudo-secretspec backup status` exits nonzero when a compact archive fails its integrity check, even if its local and mirrored commits match.
 
+- Vault backups can group audit-only activity for up to five minutes while
+  capturing secret and configuration changes promptly (0.21.1-sudo.11+).
+
 - Vault backup captures use much less CPU when the audit history was already
   verified (0.21.1-sudo.11+). Unchanged audit rows are compared exactly instead
   of having their hashes derived again; a changed older row is still refused.

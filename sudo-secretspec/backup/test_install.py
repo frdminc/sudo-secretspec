@@ -660,6 +660,9 @@ class RerunTests(CompactSandbox):
                  (dict(compact_archive=7), 'absolute'),
                  (dict(compact_push_batch_bytes=0), 'invalid compact_push_batch_bytes'),
                  (dict(compact_memory_limit_bytes='1'), 'invalid compact_memory_limit_bytes'),
+                 (dict(audit_batch_seconds=301), 'invalid audit_batch_seconds'),
+                 (dict(audit_batch_seconds=True), 'invalid audit_batch_seconds'),
+                 (dict(audit_batch_seconds=300, min_change_interval_seconds=1), 'cannot both be enabled'),
                  (dict(min_change_interval_seconds=-1), 'invalid min_change_interval_seconds'),
                  (dict(compact_archive=None), 'compact_remote without compact_archive'))
         for changes, pattern in cases:

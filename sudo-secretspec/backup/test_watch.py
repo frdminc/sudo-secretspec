@@ -81,11 +81,12 @@ class FakeBackup:
 
 class WatchSchedulerTests(unittest.TestCase):
     def run_scheduler(self, *, events=(), stop_at=1, on_capture=None,
-                      succeeds=True, inventory_reader=None):
+                      succeeds=True, inventory_reader=None, audit_window=0):
         clock = Clock()
         handlers = {}
         live_inventory = {'generation': 0}
         worker = FakeBackup(clock, live_inventory, on_capture, succeeds)
+        worker.cfg["audit_batch_seconds"] = audit_window
         watcher = FakeVnodeWatch(clock, events, stop_at, handlers)
         self.watcher = watcher
         if inventory_reader is None:
@@ -100,6 +101,39 @@ class WatchSchedulerTests(unittest.TestCase):
         self.assertTrue(watcher.closed)
         self.assertEqual(watcher.refreshes, len(worker.captures))
         return worker
+
+    def test_audit_deadline_survives_continuous_events(self):
+        with patch.object(backup, 'only_audit_changed', return_value=True):
+            worker = self.run_scheduler(events=range(1, 302), stop_at=303, audit_window=300)
+        self.assertEqual(worker.captures, [0, 301])
+
+    def test_non_audit_event_preempts_audit_batch(self):
+        with patch.object(backup, 'only_audit_changed', side_effect=[True, False]) as classify:
+            worker = self.run_scheduler(events=[1, 100], stop_at=105, audit_window=300)
+        self.assertEqual(worker.captures, [0, 102])
+        self.assertEqual(classify.call_count, 2)
+
+    def test_unknown_inventory_uses_prompt_schedule(self):
+        worker = self.run_scheduler(events=[1], stop_at=5, audit_window=300, succeeds=False)
+        self.assertEqual(worker.captures, [0, 3])
+
+    def test_only_known_audit_file_changes_can_wait(self):
+        root = dict(kind='dir', device=1, inode=1, uid=1, gid=1, mode=448, mtime_ns=1)
+        regular = dict(root, kind='file', inode=2, mode=384)
+        name = 'broker-audit.sqlite3'
+        old = {'.': root, name: regular, 'secrets.db': dict(regular, inode=3)}
+        self.assertFalse(backup.only_audit_changed(old, old))
+        recent = {**old, '.': dict(root, mtime_ns=2), name: dict(regular, mtime_ns=2)}
+        self.assertTrue(backup.only_audit_changed(old, recent))
+        for suffix in ('-wal', '-shm', '-journal'):
+            temporary = {**old, name + suffix: regular, '.': dict(root, mtime_ns=3)}
+            self.assertTrue(backup.only_audit_changed(old, temporary))
+            self.assertTrue(backup.only_audit_changed(temporary, old))
+        for changed in ({'fresh-file': regular}, {'secrets.db-wal': regular},
+                        {'secrets.db': dict(regular, inode=3, mtime_ns=2)},
+                        {'.': dict(root, mode=320)}, {name: dict(regular, inode=4)}):
+            self.assertFalse(backup.only_audit_changed(old, {**recent, **changed}))
+        self.assertFalse(backup.only_audit_changed(old, {'.': root}))
 
     def test_startup_captures_without_an_event(self):
         worker = self.run_scheduler()
