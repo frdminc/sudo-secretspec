@@ -20,8 +20,11 @@ rustPlatform.buildRustPackage {
   cargoLock.lockFile = ../Cargo.lock;
 
   # Default features, the same provider set as an upstream `secretspec` build.
+  # Only the engine: the credential helpers below are links to it.
   cargoBuildFlags = [
     "--package"
+    "secretspec"
+    "--bin"
     "secretspec"
   ];
 
@@ -36,7 +39,20 @@ rustPlatform.buildRustPackage {
   ];
 
   postInstall = ''
+    for helper in git-credential-secretspec docker-credential-secretspec; do
+      ln -s secretspec "$out/bin/$helper"
+    done
     bash packaging/install-skills.sh "$out/share/sudo-secretspec/skills"
+  '';
+
+  doInstallCheck = true;
+  installCheckPhase = ''
+    runHook preInstallCheck
+    for helper in git-credential-secretspec docker-credential-secretspec; do
+      test "$(readlink "$out/bin/$helper")" = secretspec
+      test "$("$out/bin/$helper" --version)" = "$helper $version"
+    done
+    runHook postInstallCheck
   '';
 
   meta = {

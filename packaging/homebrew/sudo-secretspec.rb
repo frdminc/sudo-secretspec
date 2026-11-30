@@ -59,7 +59,11 @@ class SudoSecretspec < Formula
   depends_on "sqlite"
 
   def install
-    system "cargo", "install", "--locked", "--root", prefix, "--path", "secretspec"
+    # One engine answers to all three names: it selects a credential helper from
+    # the name it was started by, so the helpers need no binaries of their own.
+    system "cargo", "install", "--locked", "--root", prefix, "--path", "secretspec", "--bin", "secretspec"
+    bin.install_symlink bin/"secretspec" => "git-credential-secretspec"
+    bin.install_symlink bin/"secretspec" => "docker-credential-secretspec"
 
     # The companion goes to libexec, which Homebrew does not link, so it never
     # lands on PATH. It is only a bootstrap: the binary you run day to day is
@@ -104,6 +108,10 @@ class SudoSecretspec < Formula
   test do
     assert_match "0.21.1-sudo.10", shell_output("#{bin}/secretspec --version")
     assert_match "sudo-secretspec 0.21.1-sudo.10", shell_output("#{libexec}/sudo-secretspec --version")
+    ["git-credential-secretspec", "docker-credential-secretspec"].each do |helper|
+      assert_equal "secretspec", (bin/helper).readlink.to_s
+      assert_equal "#{helper} #{version}\n", shell_output("#{bin}/#{helper} --version")
+    end
     # The companion must never be linked onto PATH; see the install comment.
     refute_path_exists bin/"sudo-secretspec"
     skills = share/"sudo-secretspec/skills"

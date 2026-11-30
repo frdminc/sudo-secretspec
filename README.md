@@ -60,6 +60,10 @@ See [operator provisioning and integrity checks](sudo-secretspec/README.md#opera
 Standalone x86_64 Linux installer media is also available on the
 [releases page](https://github.com/frdminc/sudo-secretspec/releases/latest).
 
+Starting with 0.21.1-sudo.12, the Homebrew, Debian and Nix packages provide
+`git-credential-secretspec` and `docker-credential-secretspec` as links to the
+same `secretspec` executable.
+
 To enable privilege separation, an operator runs the bootstrap from the installed
 package or declares the broker in the NixOS configuration. Package upgrades
 stage the new broker for the operator to activate.

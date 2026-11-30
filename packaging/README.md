@@ -343,7 +343,7 @@ against the maintainer's host.
 
 ## Debian packages (0.21.1-sudo.10+)
 
-The Debian 12 native builds produce amd64 and arm64 release packages. Each package supplies the fork engine at `/usr/bin/secretspec`. Broker installer media lives under `/usr/lib/sudo-secretspec/installer`. Installing or upgrading the package does not provision a broker or change its vault.
+The Debian 12 native builds produce amd64 and arm64 release packages. Each package supplies the fork engine at `/usr/bin/secretspec`. In 0.21.1-sudo.12+ it also links `/usr/bin/git-credential-secretspec` and `/usr/bin/docker-credential-secretspec` to the engine, which runs the matching credential helper when started by either name. Broker installer media lives under `/usr/lib/sudo-secretspec/installer`. Installing or upgrading the package does not provision a broker or change its vault.
 
 To install a release file directly, download the matching `.deb` and its checksum from the fork release. Run the following in Bash in the download directory, substituting the published release version for `version`.
 

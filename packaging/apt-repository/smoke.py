@@ -70,10 +70,18 @@ def make_deb(directory: Path, version: str, arch: str) -> aptrepo.Package:
         binary = name in aptrepo.EXECUTABLES
         path.write_bytes(bytes(elf) if binary else f"{name} {version}\n".encode())
         path.chmod(0o755 if binary else 0o644)
+    for name, target in aptrepo.required_links(version).items():
+        (stage / name).parent.mkdir(parents=True, exist_ok=True)
+        (stage / name).symlink_to(target)
+    # Installed-Size in KiB: files and links rounded up, one per directory.
+    kib = sum(
+        1 if p.is_dir() and not p.is_symlink() else -(-p.lstat().st_size // 1024)
+        for p in [stage, *stage.rglob("*")]
+    )
     (stage / "DEBIAN").mkdir()
     (stage / "DEBIAN" / "control").write_text(
         f"Package: {aptrepo.PACKAGE}\nVersion: {version}\nSection: utils\n"
-        f"Priority: optional\nArchitecture: {arch}\n"
+        f"Priority: optional\nArchitecture: {arch}\nInstalled-Size: {kib}\n"
         "Maintainer: Synthetic <synthetic@invalid.example>\n"
         "Description: synthetic test package\n Not for installation.\n"
     )
@@ -172,11 +180,24 @@ def check_real(deb: Path, apt_url: str, live: Path, fingerprint: str, key: bytes
         f"{aptrepo.PACKAGE}:{arch}={version}",
     )
     assert apt.installed() == version
+    # What the package declares is what dpkg records; earlier releases have none.
+    declared = command("dpkg-deb", "--field", str(deb), "Installed-Size").stdout
+    recorded = command(
+        "dpkg-query", "-W", "-f=${Installed-Size}", aptrepo.PACKAGE
+    ).stdout
+    assert recorded.strip() == declared.strip()
     engine_version = version.replace("+sudo.", "-sudo.")
     assert (
         command("/usr/bin/secretspec", "--version").stdout.strip()
         == f"secretspec {engine_version}"
     )
+    for name, target in aptrepo.required_links(version).items():
+        assert os.readlink(f"/{name}") == target
+        helper = Path(name).name
+        # Found through PATH, as Git and Docker start it.
+        assert (
+            command(helper, "--version").stdout.strip() == f"{helper} {engine_version}"
+        )
     broker = "/" + aptrepo.BROKER
     assert (
         command(broker, "--version").stdout.strip()

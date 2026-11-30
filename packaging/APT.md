@@ -63,6 +63,12 @@ sudo-secretspec`. Installing or upgrading the package never configures a vault
 or edits sudoers; run the broker installer explicitly, as documented for the
 Linux installer media.
 
+Packages declare `Installed-Size` (0.21.1-sudo.12+). Earlier packages do not,
+and APT counts a missing figure as zero. Upgrading from one therefore reports the
+whole new size as additional disk space (about 77 MB on arm64), far more than the
+real growth, and an upgrade between two earlier packages reports 0 B. Between two
+packages that declare the field, APT reports the difference.
+
 ## Install a release package directly
 
 For 0.21.1-sudo.10 and later, download the package for the machine’s Debian
@@ -181,8 +187,12 @@ For every release that goes into the index (the newest `retain`, default 2):
   `Provides`, `Conflicts`, `Breaks` or `Pre-Depends`; only root-owned regular
   files and directories without set-id or group/world write bits; files only at
   `/usr/bin/secretspec`, `/usr/lib/sudo-secretspec/` and
-  `/usr/share/doc/sudo-secretspec/`; both executables are ELF files for the
+  `/usr/share/doc/sudo-secretspec/`; the executables are ELF files for the
   architecture; the broker is not a test-boundary build.
+- From 0.21.1-sudo.12, a package must also hold exactly two root-owned symbolic
+  links, `/usr/bin/git-credential-secretspec` and
+  `/usr/bin/docker-credential-secretspec`, each with the target `secretspec`.
+  Every other link is refused, and earlier releases may hold no link at all.
 
 A package change that adds a maintainer script, a control field or an install
 location therefore needs a matching change to
