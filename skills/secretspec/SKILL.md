@@ -134,6 +134,12 @@ terminal (the prompt hides input), or connect a source that displays nothing to
 `set` on standard input (surrounding whitespace is trimmed) or use
 `--from-file PATH` (exact bytes) with a file the user provided.
 
+<!-- downstream:start -->
+For several values from a person, or a names-and-status receipt to resume from,
+use the collection helper with `--destination project` (0.21.1-sudo.11+). Read
+[references/collect.md](references/collect.md) first.
+<!-- downstream:end -->
+
 ### Verifying presence without values
 
 ```sh
@@ -199,3 +205,11 @@ SecretSpec's `sops` provider on a checkout the user identifies.
 
 If decryption is denied, report the profile and ask a maintainer to check the
 public recipient. Do not try another identity, provider, store or broker.
+
+<!-- downstream:start -->
+To enroll values a person holds, use the collection helper with
+`--destination sops` (0.21.1-sudo.11+) after reading
+[references/collect.md](references/collect.md). Preflight first, collect one
+name at a time, and read the receipt. Never use the managed destination for a
+share.
+<!-- downstream:end -->

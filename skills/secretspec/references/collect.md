@@ -1,13 +1,108 @@
-# Collecting values from a person (managed broker)
+# Collecting values from a person
 
 [`scripts/secrets-collect.py`](../scripts/secrets-collect.py) takes values from
-a person and stores them with `sudo-secretspec set` on standard input. It prints
-names and statuses, never values or their lengths. It stores only through the
-managed broker.
+a person and stores them on the store command's standard input. It prints names
+and statuses, never values or their lengths. It stores to one destination: the
+managed broker, or (0.21.1-sudo.11+) a project or SOPS/age target the user chose.
 
-Requires Python 3.9 or newer (standard library only) and `sudo-secretspec` on
-`PATH`. Clipboard mode also needs `pbpaste` and `pbcopy` (macOS); elsewhere, use
-typed input.
+Requires Python 3.9 or newer (standard library only), on macOS or Linux, and the
+destination's client on `PATH`: `sudo-secretspec`, or `secretspec` (plus `sops`
+and `age` for a share). Clipboard mode also needs `pbpaste` and `pbcopy`
+(macOS); elsewhere, use typed input in the person's terminal.
+
+The person chooses every value: they type it, or copy it for the one name you
+asked for and then say so. Never watch or poll the clipboard, never read it for
+any other purpose, and never run clipboard mode before they confirm.
+
+## Destinations (0.21.1-sudo.11+)
+
+`python3 -I "$S" --help` lists `--destination` when the helper has it. An older
+helper stores to the managed broker only; do not use it for any other target.
+
+| Destination | Flags | Preflight, without values |
+| --- | --- | --- |
+| Managed broker | `--destination managed` | `sudo-secretspec schema` lists each name (or `--declare` is given). |
+| Project | `--destination project --manifest FILE --profile P --provider ALIAS` | `secretspec check --json` answers for that profile and declares each name. |
+| SOPS/age share | `--destination sops` and the same three flags | As project, and the alias is a `sops://` store. |
+
+`FILE` is an absolute path and `ALIAS` a provider alias or name, never a URI.
+Always pass `--destination`. Omitting it stores to the managed broker (the
+behaviour of earlier releases), which is never a substitute for another target.
+A failed preflight or store stops there; no other destination is tried.
+
+The preflight reads the destination but cannot prove a write will succeed, and
+for a share whose profile file does not exist yet it cannot test the identity.
+Verify presence afterwards with the same profile and alias.
+
+## Request, collect, resume (0.21.1-sudo.11+)
+
+1. Confirm with the person the destination, profile and names.
+2. Make a private directory for receipts: `mktemp -d`. Each run needs a new file
+   name; an existing one is refused.
+3. Preflight. Nothing is read, so no value needs to exist yet:
+
+   ```sh
+   python3 -I "$S" --destination sops --manifest /abs/secretspec.toml \
+     --profile dev --provider team --reason "enroll dev credentials" \
+     --secret 'SERVICE_ID=client ID' --secret 'SERVICE_API_KEY=client secret' \
+     --preflight --receipt /private/dir/preflight.json
+   ```
+
+4. Collect with one of the two workflows below, with a new `--receipt` path.
+5. Read the receipt. Report names and statuses, then verify presence.
+
+### In the person's terminal (any supported platform)
+
+Give them the whole command, without `--preflight` and `--clipboard`. It asks for
+each name in order at a hidden prompt and stores only after a final confirmation.
+
+### Fresh-copy handshake (macOS), run by you
+
+One name at a time: name the credential; the person copies it from the issuer and
+says it is copied; run the command for that name only; report its status; then
+ask for the next.
+
+```sh
+python3 -I "$S" --destination sops --manifest /abs/secretspec.toml \
+  --profile dev --provider team --reason "enroll dev credentials" \
+  --secret 'SERVICE_API_KEY=client secret:LEN' --clipboard --yes \
+  --receipt /private/dir/SERVICE_API_KEY.json
+```
+
+`LEN` is required: see [below](#without-a-terminal---clipboard---yes). With
+`--destination`, `--clipboard` without `--yes` is refused, since it would leave
+the value on the clipboard. Clearing replaces the current clipboard only; a
+clipboard manager or a synced clipboard may keep its own copy, so ask the person
+to remove it there.
+
+## Receipt (0.21.1-sudo.11+)
+
+`--receipt FILE` writes a JSON file readable only by its owner, in a directory
+only they can write, and updates it as the run proceeds. It holds the
+destination (including the manifest path), names and statuses, never a value or
+a length.
+
+| Field | Values |
+| --- | --- |
+| `outcome` | `preflight_ok`, `preflight_failed`, `stored`, `partial`, `unknown`, `nothing_stored`, `dry_run_ok`, `in_progress` |
+| `secrets[].status` | `pending`, `stored`, `not_stored`, `unknown`, `not_declared` |
+| `reason` | `null`, or `cancelled`, `validation_failed`, `input_failed`, `declare_failed`, `store_failed`, `client_missing`, `destination_check_failed`, `wrong_destination`, `not_declared` |
+| `clipboard` | `not_used`, `unchanged`, `cleared`, `not_cleared`, `may_hold_value` |
+| `notification` | `not_requested`, `sent`, `failed`, `skipped`, `unknown` |
+| `phase`, `exit_code`, `schema` | `preflight` or `collect`; the exit status (`null` while running); `secrets-collect-receipt/1` |
+
+- No receipt file: the run was refused or never started, and nothing was read or
+  stored. Read the terminal message.
+- `stored`: verify presence, then continue.
+- `not_stored`: collect that name again after fixing the reason.
+- `unknown`: the value may or may not be stored. Verify presence; an older value
+  also counts as present, so collect it again when you cannot tell.
+- `in_progress` and no helper still running: it was killed. Treat names as
+  listed (`pending` was not attempted), and overwrite the clipboard yourself if
+  it says `may_hold_value`.
+- `clipboard` `not_cleared`: overwrite it now.
+
+## Managed broker without a receipt
 
 Set `S` to the script's absolute path inside this skill's directory, then:
 
@@ -36,13 +131,17 @@ Take it from the issuer's documentation, not from a value.
    masked renderings and copied labels. `--literal` removes that check and is for
    endpoints and URLs. A key whose alphabet includes `/`, `+` or `=` also needs
    `--literal`; give its documented `LEN` too.
-4. `--declare` runs `add --optional` for names not yet declared. It creates
-   runtime drift on hosts with tracked declarations (see
+4. `--declare` (managed only) runs `add --optional` for names not yet declared. It
+   creates runtime drift on hosts with tracked declarations (see
    [broker.md](broker.md#declaration-lifecycle)).
-5. `--reason` sets the audit reason.
-6. `--notify-to ROLE` sends the stored names to another party. It needs
+5. `--reason` sets the audit reason. Keep it free of values.
+6. `--notify-to ROLE` sends names to another party: the stored names, or
+   (0.21.1-sudo.11+) every name with its status when a store fails. It needs
    `SECRETS_COLLECT_NOTIFIER` set to an executable that takes the role as its one
-   argument and reads the message on standard input.
+   argument and reads the message on standard input. Without a notifier, use a
+   receipt.
+7. A store command's error text is withheld when it repeats part of a value, and
+   always for a project or share, where it can quote stored data.
 
 ## Without a terminal: `--clipboard --yes`
 
@@ -61,15 +160,17 @@ Take it from the issuer's documentation, not from a value.
 
 | Exit | Meaning and next step |
 | --- | --- |
-| 0 | Stored (or dry run passed), clipboard cleared. |
-| 1 | Refused or failed; read the message. |
+| 0 | Stored (or preflight or dry run passed), clipboard cleared if it was read. |
+| 1 | Refused or failed; read the message and the receipt. |
 | 2 | Invalid call; the clipboard was not read. Fix the call. |
 | 3 | Done, but the clipboard was **not** cleared. Overwrite it now. |
+| 4 | Done, but the receipt could not be finalised; rely on the terminal output. |
 | 130 | Interrupted; read what was stored. |
 
 Overwrite the clipboard yourself (`printf cleared | pbcopy`) only after exit 3,
 a `NOT cleared` warning, or a run that was killed before reporting. Doing it
 after a normal run erases the marker.
 
-Then verify presence as described in
-[broker.md](broker.md#verifying-presence-without-values).
+Then verify presence: for the broker as described in
+[broker.md](broker.md#verifying-presence-without-values), and for a project or
+share as in the skill's project mode, with the same profile and alias.
