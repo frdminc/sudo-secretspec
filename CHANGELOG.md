@@ -24,6 +24,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - The deletion observer compresses closed incident logs in the background on macOS and Linux. Each XZ archive is checked against the original before reclaiming its space. Operators can also process a backlog with `observer.py compress-incidents`.
 
+- The secret collection helper (0.21.1-sudo.11+) accepts an explicit
+  destination: the managed broker, a project provider or a SOPS/age share, with
+  a value-free `--preflight` of the destination and names. `--receipt` writes a
+  private names-and-status record, so the requesting agent can resume a partial
+  batch. Project and SOPS destinations that reach the managed broker's storage,
+  declarations or settings, including through symlinks, are refused before the
+  engine runs. A store with no recorded outcome is reported as unknown, store error
+  text that repeats a value is withheld, and `--notify-to` now also reports
+  incomplete stores. Invocations without `--destination` still store to the
+  broker. A new onboarding guide with a disposable demo is in
+  `sudo-secretspec/ONBOARDING.md`.
+
 - Encrypted backup mirrors stream large snapshots without delta search. Timed-out or interrupted pushes terminate their Git and SSH helpers, and failed mirrors retry after five minutes while local captures continue. A recovering mirror advances one verified snapshot at a time. Newly provisioned mirrors disable automatic repacking on receipt.
 
 - Downstream 0.21.1-sudo.10 ships a `/secretspec` agent skill covering managed

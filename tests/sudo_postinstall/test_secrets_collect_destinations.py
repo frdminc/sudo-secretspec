@@ -1,0 +1,673 @@
+"""secrets-collect.py destinations, preflight and receipts, with stub clients and a stub clipboard.
+
+Synthetic values only; no real vault, provider or clipboard. Typed input runs on a real
+pseudo-terminal that is the child's controlling terminal, so the transcript is what a person
+would see. Every subprocess has a hard timeout.
+"""
+import fcntl
+import importlib.util
+import json
+import os
+import pty
+import select
+import shutil
+import signal
+import stat
+import subprocess
+import sys
+import termios
+import time
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[2]
+SCRIPT = ROOT / "skills/secretspec/scripts/secrets-collect.py"
+VALUE = "synthetic-Q7x9_primary"
+VALUES = {"A": "synthetic-alpha-71c4", "B": "synthetic-bravo-92fd", "C": "synthetic-charlie-5a0e"}
+LEN = len(VALUE)
+TIMEOUT = 20
+
+# One stub plays both clients. It logs argv, standard input and engine variables as JSON lines.
+STUB = r'''
+import json, os, signal, sys, time
+client = os.path.basename(sys.argv[0])
+argv = sys.argv[1:]
+verb = argv[0]
+cfg = os.environ.get
+data = sys.stdin.buffer.read().decode() if verb == "set" else ""
+with open(cfg("STUB_LOG"), "a") as log:
+    log.write(json.dumps({"client": client, "argv": argv, "stdin": data,
+                          "engine_env": sorted(k for k in os.environ
+                                               if k.startswith("SECRETSPEC_"))}) + "\n")
+declared = cfg("STUB_DECLARED", "A,B,C").split(",")
+def flag(name):
+    return argv[argv.index(name) + 1]
+if verb == "schema":
+    if cfg("STUB_QUERY_FAIL"):
+        sys.exit("broker: refused")
+    print(json.dumps({"properties": {n: {} for n in declared}}))
+elif verb == "check":
+    if cfg("STUB_QUERY_FAIL"):
+        sys.exit("parse error near line: STORED_ELSEWHERE=synthetic-stored-elsewhere")
+    print(json.dumps({"profile": cfg("STUB_PROFILE") or flag("--profile"),
+                      "provider": cfg("STUB_URI", "sops://secrets/{profile}.enc.yaml"),
+                      "secrets": [{"name": n, "status": "missing_required"} for n in declared]}))
+    sys.exit(1)
+elif verb == "set":
+    name = argv[1]
+    if client == "secretspec":
+        print("Writing secret ...\n  target: /fixture/dev.enc.yaml [\"%s\"]" % name,
+              file=sys.stderr)
+    if name == cfg("FAIL_NAME"):
+        print("provider rejected input " + data, file=sys.stderr)
+        sys.exit(int(cfg("FAIL_RC", "1")))
+    if name == cfg("KILL_SELF_NAME"):
+        os.kill(os.getpid(), signal.SIGKILL)
+    if name == cfg("INT_NAME"):
+        os.kill(os.getppid(), signal.SIGINT); time.sleep(5)
+    if name == cfg("KILL_PARENT_NAME"):
+        os.kill(os.getppid(), signal.SIGKILL); sys.exit(0)
+    if name == cfg("LOCK_DIR_NAME"):
+        os.chmod(cfg("STUB_RECEIPT_DIR"), 0o500)
+elif verb == "add":
+    pass
+'''
+
+
+# Runs the real script, but never lets it read this computer's broker settings.
+HERMETIC = """
+import importlib.util, sys
+sys.argv = sys.argv[1:]
+spec = importlib.util.spec_from_file_location("collector", sys.argv[0])
+collector = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(collector)
+collector.BROKER_CONFIGS = ()
+sys.exit(collector.main())
+"""
+COLLECTOR = [sys.executable, "-I", "-c", HERMETIC, str(SCRIPT)]
+
+
+class Fixture:
+    def __init__(self, tmp_path):
+        self.tmp = tmp_path
+        self.bin = tmp_path / "bin"
+        self.bin.mkdir()
+        for name in ("secretspec", "sudo-secretspec"):
+            self.script(name, f"#!{sys.executable}\n{STUB}")
+        self.clip = tmp_path / "clip"
+        self.clip.write_text(VALUE)
+        self.script("pbpaste", f"#!/bin/sh\ncat {self.clip}\n")
+        self.script("pbcopy", f"#!/bin/sh\ncat > {self.clip}\n")
+        self.log = tmp_path / "calls.jsonl"
+        self.manifest = tmp_path / "secretspec.toml"
+        self.manifest.write_text("# stubbed\n")
+        self.private = tmp_path / "private"
+        self.private.mkdir(mode=0o700)
+        self.receipt = self.private / "receipt.json"
+        self.env = {
+            "PATH": f"{self.bin}:/usr/bin:/bin",
+            "HOME": str(tmp_path),
+            "STUB_LOG": str(self.log),
+            "STUB_RECEIPT_DIR": str(self.private),
+            "SECRETS_COLLECT_LOCK_DIR": str(tmp_path / "lock"),
+        }
+
+    def script(self, name, body):
+        path = self.bin / name
+        path.write_text(body)
+        path.chmod(path.stat().st_mode | stat.S_IXUSR)
+        return str(path)
+
+    def calls(self, verb=None):
+        if not self.log.exists():
+            return []
+        found = [json.loads(line) for line in self.log.read_text().splitlines()]
+        return [c for c in found if verb is None or c["argv"][0] == verb]
+
+    def sops(self, *more, kind="sops"):
+        return ["--destination", kind, "--manifest", str(self.manifest), "--profile", "dev",
+                "--provider", "team", "--receipt", str(self.receipt), *more]
+
+    def read_receipt(self):
+        return json.loads(self.receipt.read_text())
+
+    def statuses(self):
+        return {s["name"]: s["status"] for s in self.read_receipt()["secrets"]}
+
+    def run(self, args, **extra):
+        return subprocess.run(
+            [*COLLECTOR, *args], env=dict(self.env, **extra),
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=TIMEOUT,
+            start_new_session=True,
+            preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL))
+
+    def type(self, args, answers, **extra):
+        """Run on a controlling terminal. `answers` is [(prompt to wait for, bytes to type)].
+        Returns (exit status, everything the terminal showed)."""
+        master, slave = pty.openpty()
+
+        def controlling_terminal():
+            signal.signal(signal.SIGINT, signal.SIG_DFL)
+            fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+
+        proc = subprocess.Popen(
+            [*COLLECTOR, *args], env=dict(self.env, **extra),
+            stdin=slave, stdout=slave, stderr=slave, start_new_session=True,
+            preexec_fn=controlling_terminal)
+        os.close(slave)
+        seen, pending, mark = b"", list(answers), 0
+        deadline = time.monotonic() + TIMEOUT
+        try:
+            while time.monotonic() < deadline:
+                ready, _, _ = select.select([master], [], [], 0.05)
+                if ready:
+                    try:
+                        chunk = os.read(master, 4096)
+                    except OSError:
+                        break
+                    if not chunk:
+                        break
+                    seen += chunk
+                    # getpass flushes typed-ahead input, so type only after the prompt shows.
+                    if pending and pending[0][0].encode() in seen[mark:]:
+                        mark = len(seen)
+                        os.write(master, pending.pop(0)[1])
+                elif proc.poll() is not None:
+                    break
+            rc = proc.wait(timeout=max(0.1, deadline - time.monotonic()))
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+            os.close(master)
+        return rc, seen.decode("utf-8", "replace")
+
+
+@pytest.fixture
+def fx(tmp_path):
+    return Fixture(tmp_path)
+
+
+def clip_args(name="A", length=LEN):
+    return ["--secret", f"{name}=synthetic {name}:{length}", "--clipboard", "--yes"]
+
+
+def typed_args(*names):
+    return [part for n in names for part in ("--secret", f"{n}=value for {n}")]
+
+
+def typed_answers(*names, confirm=b"y\n"):
+    answers = [(f"value for {n}: ", VALUES[n].encode() + b"\n") for n in names]
+    return answers + ([("Store these? [y/N] ", confirm)] if confirm else [])
+
+
+def assert_no_value(text, *values):
+    for value in values or (VALUE, *VALUES.values()):
+        assert value not in text
+
+
+# --- the destination is explicit, checked first and never substituted -----------------------
+
+@pytest.mark.parametrize("args, why", [
+    (["--preflight"], "explicit --destination"),
+    (["--receipt", "/x/r.json"], "explicit --destination"),
+    (["--manifest", "/x/secretspec.toml"], "explicit --destination"),
+    (["--profile", "dev"], "explicit --destination"),
+    (["--destination", "managed", "--profile", "dev"], "takes no"),
+    (["--destination", "sops", "--profile", "dev", "--provider", "team"], "needs --manifest"),
+    (["--destination", "project", "--manifest", "relative.toml", "--profile", "d",
+      "--provider", "p"], "absolute path"),
+])
+def test_incomplete_destinations_are_refused_before_anything_is_read(fx, args, why):
+    r = fx.run([*clip_args(), *args])
+    assert r.returncode == 2 and why in r.stderr, r.stderr
+    assert fx.calls() == [] and fx.clip.read_text() == VALUE and not fx.receipt.exists()
+
+
+@pytest.mark.parametrize("extra, why", [
+    (["--declare"], "--declare is for the managed broker"),
+    (["--provider", "sops://other.enc.yaml"], "not a URI"),
+    (["--secret", f"A=again:{LEN}", "--preflight"], "each name may appear once"),
+])
+def test_unusable_project_options_are_refused(fx, extra, why):
+    r = fx.run([*fx.sops(*clip_args()), *extra])
+    assert r.returncode == 2 and why in r.stderr, r.stderr
+    assert fx.calls() == [] and fx.clip.read_text() == VALUE and not fx.receipt.exists()
+
+
+def test_explicit_destination_refuses_the_clipboard_mode_that_does_not_clear(fx):
+    rc, seen = fx.type(fx.sops("--secret", f"A=a:{LEN}", "--clipboard"), [])
+    assert rc == 2 and "needs --yes" in seen
+    assert fx.calls() == [] and fx.clip.read_text() == VALUE
+
+
+def test_explicit_destination_refuses_typed_input_without_a_terminal(fx):
+    r = fx.run(fx.sops(*typed_args("A")))
+    assert r.returncode == 2 and "own terminal" in r.stderr
+    assert fx.calls() == [] and not fx.receipt.exists()
+
+
+@pytest.mark.parametrize("kind", ["project", "sops"])
+def test_preflight_reads_nothing_and_stores_nothing(fx, kind):
+    r = fx.run(fx.sops(*clip_args(), *clip_args("B")[:2], "--preflight", kind=kind))
+    assert r.returncode == 0, r.stderr
+    assert fx.clip.read_text() == VALUE
+    assert [c["argv"][0] for c in fx.calls()] == ["check"]
+    receipt = fx.read_receipt()
+    assert receipt["outcome"] == "preflight_ok" and receipt["phase"] == "preflight"
+    assert receipt["destination"] == {"kind": kind, "manifest": str(fx.manifest),
+                                      "profile": "dev", "provider": "team"}
+    assert fx.statuses() == {"A": "pending", "B": "pending"}
+    assert receipt["clipboard"] == "unchanged" and receipt["exit_code"] == 0
+    assert stat.S_IMODE(fx.receipt.stat().st_mode) == 0o600
+    assert list(fx.private.iterdir()) == [fx.receipt]  # no temporary file left
+
+
+def test_preflight_still_requires_the_clipboard_length(fx):
+    r = fx.run(fx.sops("--secret", "A=a", "--clipboard", "--preflight"))
+    assert r.returncode == 2 and "expected length" in r.stderr
+    assert fx.calls() == [] and not fx.receipt.exists()
+
+
+@pytest.mark.parametrize("extra, reason", [
+    ({"STUB_DECLARED": "B"}, "not_declared"),
+    ({"STUB_PROFILE": "prod"}, "wrong_destination"),
+    ({"STUB_URI": "dotenv://.env"}, "wrong_destination"),
+    ({"STUB_QUERY_FAIL": "1"}, "destination_check_failed"),
+])
+def test_failed_preflight_reads_no_value_and_never_falls_back(fx, extra, reason):
+    r = fx.run(fx.sops(*clip_args()), **extra)
+    assert r.returncode == 1 and "PREFLIGHT FAILED" in r.stderr, r.stderr
+    assert fx.clip.read_text() == VALUE
+    assert [(c["client"], c["argv"][0]) for c in fx.calls()] == [("secretspec", "check")]
+    receipt = fx.read_receipt()
+    assert (receipt["outcome"], receipt["reason"]) == ("preflight_failed", reason)
+    assert fx.statuses() == {"A": "not_declared" if reason == "not_declared" else "not_stored"}
+    assert "synthetic-stored-elsewhere" not in r.stdout + r.stderr
+
+
+def test_missing_client_fails_preflight_and_does_not_use_the_broker(fx):
+    (fx.bin / "secretspec").unlink()
+    r = fx.run(fx.sops(*clip_args()))
+    assert r.returncode == 1 and "secretspec is not on PATH" in r.stderr
+    assert fx.calls() == [] and fx.read_receipt()["reason"] == "client_missing"
+
+
+# --- accepted paths --------------------------------------------------------------------------
+
+def test_clipboard_to_sops_pins_the_target_and_reports_names_only(fx):
+    r = fx.run(fx.sops(*clip_args()), SECRETSPEC_PROFILE="prod", SECRETSPEC_PROVIDER="keyring",
+               SECRETSPEC_FILE="/elsewhere", SECRETSPEC_SCOPE="s")
+    assert r.returncode == 0, r.stderr
+    check, stored = fx.calls()
+    pinned = ["--file", str(fx.manifest), "--profile", "dev", "--provider", "team",
+              "--reason", "store values supplied by the operator"]
+    assert check["argv"] == ["check", "--json", *pinned] and check["stdin"] == ""
+    assert stored["argv"] == ["set", "A", *pinned] and stored["stdin"] == VALUE
+    assert check["engine_env"] == stored["engine_env"] == []
+    assert {c["client"] for c in fx.calls()} == {"secretspec"}
+    assert 'target: /fixture/dev.enc.yaml ["A"]' in r.stdout
+    receipt = fx.read_receipt()
+    assert (receipt["outcome"], receipt["phase"], receipt["clipboard"], receipt["exit_code"]) == (
+        "stored", "collect", "cleared", 0)
+    assert fx.statuses() == {"A": "stored"}
+    assert_no_value(r.stdout + r.stderr + fx.receipt.read_text())
+    assert str(LEN) not in fx.receipt.read_text().replace(str(fx.tmp), "")
+    assert VALUE != fx.clip.read_text()
+
+
+def test_typed_batch_stores_each_name_and_shows_no_value(fx):
+    rc, seen = fx.type(fx.sops(*typed_args("A", "B", "C")), typed_answers("A", "B", "C"))
+    assert rc == 0, seen
+    assert [(c["argv"][1], c["stdin"]) for c in fx.calls("set")] == list(VALUES.items())
+    assert fx.statuses() == dict.fromkeys("ABC", "stored")
+    assert fx.read_receipt()["clipboard"] == "not_used"
+    assert_no_value(seen + fx.receipt.read_text())
+
+
+def test_managed_preflight_uses_declared_names_then_stores(fx):
+    args = ["--destination", "managed", "--receipt", str(fx.receipt), *clip_args()]
+    r = fx.run(args)
+    assert r.returncode == 0, r.stderr
+    assert [(c["client"], c["argv"][0]) for c in fx.calls()] == [
+        ("sudo-secretspec", "schema"), ("sudo-secretspec", "set")]
+    assert fx.read_receipt()["destination"] == {"kind": "managed"}
+    assert fx.statuses() == {"A": "stored"}
+
+
+def test_managed_preflight_rejects_an_undeclared_name_unless_declaring(fx):
+    args = ["--destination", "managed", "--receipt", str(fx.receipt), *clip_args()]
+    r = fx.run(args, STUB_DECLARED="B")
+    assert r.returncode == 1 and "not declared" in r.stderr
+    assert fx.clip.read_text() == VALUE and fx.calls("set") == []
+    fx.receipt.unlink()
+    r = fx.run([*args, "--declare"], STUB_DECLARED="B")
+    assert r.returncode == 0, r.stderr
+    assert [c["argv"][0] for c in fx.calls()][-3:] == ["schema", "add", "set"]
+
+
+# --- partial failure, unknown outcomes and cancellation --------------------------------------
+
+def test_partial_failure_reports_each_name_and_withholds_echoed_values(fx):
+    got = fx.tmp / "notice"
+    notifier = fx.script("notifier", f'#!/bin/sh\necho "ROLE $1" > {got}\ncat >> {got}\n')
+    rc, seen = fx.type(fx.sops(*typed_args("A", "B", "C"), "--notify-to", "requester"),
+                       typed_answers("A", "B", "C"), FAIL_NAME="B",
+                       SECRETS_COLLECT_NOTIFIER=notifier)
+    assert rc == 1, seen
+    assert "stored=[A] not_stored=[B, C]" in seen and "error text is withheld" in seen
+    assert "provider rejected input" not in seen
+    receipt = fx.read_receipt()
+    assert (receipt["outcome"], receipt["reason"], receipt["notification"]) == (
+        "partial", "store_failed", "sent")
+    assert fx.statuses() == {"A": "stored", "B": "not_stored", "C": "not_stored"}
+    message = got.read_text()
+    assert message.startswith("ROLE requester\n") and "INCOMPLETE" in message
+    assert "  A stored\n  B not_stored\n  C not_stored\n" in message
+    assert str(fx.manifest) not in message
+    assert_no_value(seen + message + fx.receipt.read_text())
+
+
+def test_managed_error_that_repeats_the_value_is_withheld(fx):
+    r = fx.run(["--destination", "managed", *clip_args()], FAIL_NAME="A")
+    assert r.returncode == 1 and "error text withheld" in r.stderr
+    assert_no_value(r.stdout + r.stderr)
+
+
+@pytest.mark.parametrize("args, extra", [
+    ("sops", {"KILL_SELF_NAME": "B"}),
+    ("managed", {"FAIL_NAME": "B", "FAIL_RC": "126"}),
+])
+def test_an_unrecorded_store_is_unknown_not_failed(fx, args, extra):
+    base = (fx.sops() if args == "sops"
+            else ["--destination", "managed", "--receipt", str(fx.receipt)])
+    rc, seen = fx.type([*base, *typed_args("A", "B", "C")], typed_answers("A", "B", "C"), **extra)
+    assert rc == 1 and "UNKNOWN whether B was stored" in seen, seen
+    assert "stored=[A] not_stored=[C] unknown=[B]" in seen
+    assert fx.statuses() == {"A": "stored", "B": "unknown", "C": "not_stored"}
+    assert fx.read_receipt()["outcome"] == "unknown"
+    assert_no_value(seen)
+
+
+@pytest.mark.parametrize("keys", [b"\x03", b"\x04"], ids=["ctrl-c", "end-of-input"])
+def test_cancel_at_a_hidden_prompt_stores_nothing(fx, keys):
+    rc, seen = fx.type(fx.sops(*typed_args("A", "B")),
+                       [("value for A: ", VALUES["A"].encode() + b"\n"), ("value for B: ", keys)])
+    assert rc == (130 if keys == b"\x03" else 1), seen
+    assert fx.calls("set") == []
+    receipt = fx.read_receipt()
+    assert receipt["outcome"] == "nothing_stored" and receipt["exit_code"] == rc
+    assert receipt["reason"] == ("cancelled" if keys == b"\x03" else "input_failed")
+    assert fx.statuses() == {"A": "not_stored", "B": "not_stored"}
+    assert_no_value(seen)
+
+
+def test_declining_the_confirmation_stores_nothing(fx):
+    rc, _ = fx.type(fx.sops(*typed_args("A")), typed_answers("A", confirm=b"n\n"))
+    assert rc == 1 and fx.calls("set") == []
+    assert fx.read_receipt()["reason"] == "cancelled"
+
+
+def test_interrupt_while_storing_marks_the_name_in_flight_unknown(fx):
+    rc, seen = fx.type(fx.sops(*typed_args("A", "B", "C")), typed_answers("A", "B", "C"),
+                       INT_NAME="B")
+    assert rc == 130, seen
+    assert fx.statuses() == {"A": "stored", "B": "unknown", "C": "not_stored"}
+    assert (fx.read_receipt()["outcome"], fx.read_receipt()["reason"]) == ("unknown", "cancelled")
+
+
+def test_a_hard_kill_leaves_an_honest_receipt(fx):
+    rc, _ = fx.type(fx.sops(*typed_args("A", "B", "C")), typed_answers("A", "B", "C"),
+                    KILL_PARENT_NAME="B")
+    assert rc == -signal.SIGKILL
+    receipt = fx.read_receipt()
+    assert receipt["outcome"] == "in_progress" and receipt["exit_code"] is None
+    assert fx.statuses() == {"A": "stored", "B": "unknown", "C": "pending"}
+
+
+def test_rejected_clipboard_value_is_cleared_and_reported(fx):
+    r = fx.run(fx.sops(*clip_args(length=LEN + 1)))
+    assert r.returncode == 1 and fx.calls("set") == []
+    receipt = fx.read_receipt()
+    assert (receipt["outcome"], receipt["reason"], receipt["clipboard"]) == (
+        "nothing_stored", "validation_failed", "cleared")
+    assert VALUE not in fx.clip.read_text()
+    assert_no_value(r.stdout + r.stderr + fx.receipt.read_text())
+
+
+def test_a_clipboard_that_cannot_be_cleared_is_in_the_receipt(fx):
+    fx.script("pbcopy", "#!/bin/sh\nexit 1\n")
+    r = fx.run(fx.sops(*clip_args()))
+    assert r.returncode == 3, r.stderr
+    receipt = fx.read_receipt()
+    assert (receipt["outcome"], receipt["clipboard"], receipt["exit_code"]) == (
+        "stored", "not_cleared", 3)
+
+
+def test_dry_run_is_reported_as_such(fx):
+    r = fx.run(fx.sops(*clip_args(), "--dry-run"))
+    assert r.returncode == 0 and fx.calls("set") == []
+    assert fx.read_receipt()["outcome"] == "dry_run_ok"
+    assert fx.statuses() == {"A": "not_stored"}
+
+
+# --- receipt delivery ------------------------------------------------------------------------
+
+def test_a_receipt_is_never_overwritten(fx):
+    fx.receipt.write_text("earlier")
+    r = fx.run(fx.sops(*clip_args()))
+    assert r.returncode == 2 and "already exists" in r.stderr
+    assert fx.receipt.read_text() == "earlier"
+    assert fx.calls() == [] and fx.clip.read_text() == VALUE
+
+
+def test_a_dangling_receipt_symlink_is_not_followed(fx):
+    elsewhere = fx.tmp / "elsewhere"
+    fx.receipt.symlink_to(elsewhere)
+    r = fx.run(fx.sops(*clip_args()))
+    assert r.returncode == 2 and not elsewhere.exists() and fx.clip.read_text() == VALUE
+
+
+@pytest.mark.parametrize("case", ["relative", "missing", "shared"])
+def test_an_unsafe_receipt_location_is_refused(fx, case):
+    if case == "shared":
+        fx.private.chmod(0o777)
+    path = {"relative": "r.json", "missing": str(fx.tmp / "none/r.json"),
+            "shared": str(fx.receipt)}[case]
+    args = fx.sops(*clip_args())
+    args[args.index("--receipt") + 1] = path
+    r = fx.run(args)
+    assert r.returncode == 2, r.stderr
+    assert fx.calls() == [] and fx.clip.read_text() == VALUE
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root ignores directory permissions")
+def test_a_receipt_that_cannot_be_finalised_exits_4(fx):
+    try:
+        r = fx.run(fx.sops(*clip_args()), LOCK_DIR_NAME="A")
+    finally:
+        fx.private.chmod(0o700)
+    assert r.returncode == 4 and "could NOT be finalised" in r.stderr, r.stderr
+    assert fx.statuses() == {"A": "unknown"}  # the last state written is still honest
+
+
+def test_notification_failure_keeps_the_store_and_says_so(fx):
+    notifier = fx.script("notifier", "#!/bin/sh\nexit 7\n")
+    r = fx.run(fx.sops(*clip_args(), "--notify-to", "requester"),
+               SECRETS_COLLECT_NOTIFIER=notifier)
+    assert r.returncode == 0 and "could NOT notify requester (exit 7)" in r.stderr
+    assert fx.read_receipt()["notification"] == "failed"
+    assert fx.statuses() == {"A": "stored"}
+
+
+def test_notification_is_marked_skipped_when_nothing_was_attempted(fx):
+    notifier = fx.script("notifier", "#!/bin/sh\nexit 0\n")
+    fx.run(fx.sops(*clip_args(length=1), "--notify-to", "requester"),
+           SECRETS_COLLECT_NOTIFIER=notifier)
+    assert fx.read_receipt()["notification"] == "skipped"
+
+
+# --- the disposable demo, against the real engine --------------------------------------------
+
+@pytest.mark.skipif(not all(shutil.which(t) for t in ("secretspec", "sops", "age-keygen")),
+                    reason="needs secretspec, sops and age")
+@pytest.mark.parametrize("installed", [False, True], ids=["checkout", "installed-copy"])
+def test_disposable_demo_passes_with_real_tools(tmp_path, installed):
+    args = [sys.executable, "-I", str(ROOT / "sudo-secretspec/onboarding/demo.py")]
+    if installed:
+        subprocess.run(["bash", str(ROOT / "packaging/install-skills.sh"),
+                        str(tmp_path / "skills")], check=True, timeout=TIMEOUT)
+        args += ["--skill-dir", str(tmp_path / "skills/secretspec")]
+    r = subprocess.run(args, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                       timeout=600)
+    assert r.returncode == 0 and "DEMO PASSED" in r.stdout, r.stdout + r.stderr
+    assert "FAIL" not in r.stdout
+
+
+def test_demo_rejects_an_incomplete_skill_directory(tmp_path):
+    r = subprocess.run([sys.executable, "-I", str(ROOT / "sudo-secretspec/onboarding/demo.py"),
+                        "--skill-dir", str(tmp_path)], capture_output=True, text=True,
+                       timeout=TIMEOUT)
+    assert r.returncode == 1 and "no complete secretspec skill" in r.stdout
+
+
+# --- the broker's storage is never a project or SOPS destination ------------------------------
+
+@pytest.fixture(scope="module")
+def module():
+    spec = importlib.util.spec_from_file_location("secrets_collect_under_test", SCRIPT)
+    loaded = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(loaded)
+    return loaded
+
+
+@pytest.fixture
+def broker(module, monkeypatch, tmp_path):
+    """A synthetic broker layout that replaces the module's real path lists."""
+    state, custom, work = (tmp_path / n for n in ("broker-state", "custom-vault", "work"))
+    for directory in (state, custom, work):
+        directory.mkdir()
+    (state / "secretspec.toml").write_text("# synthetic\n")
+    settings = tmp_path / "broker.toml"
+    settings.write_text(f'engine = "/synthetic/engine"\nvault = "{custom}"\n')
+    monkeypatch.setattr(module, "BROKER_ROOTS", (str(state),))
+    monkeypatch.setattr(module, "BROKER_CONFIGS", (str(settings),))
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
+    monkeypatch.setattr(module.shutil, "which", lambda name: name)
+    monkeypatch.setattr(module, "_query",
+                        lambda *a: pytest.fail("the engine ran against broker storage"))
+    return tmp_path
+
+
+def refused_code(module, manifest, kind="project"):
+    dest = module.Destination(kind, str(manifest), "dev", "team", True)
+    with pytest.raises(module.PreflightError) as caught:
+        module.preflight(dest, ["A"], "synthetic", False)
+    return caught.value.code
+
+
+def write_manifest(path, uri, project_extra=""):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(f'[project]\nname = "p"\n{project_extra}[providers]\nteam = "{uri}"\n')
+    return path
+
+
+@pytest.mark.parametrize("uri", [
+    "dotenv://{root}/broker-state/.env",
+    "sops://{root}/custom-vault/share.yaml",          # a custom vault named by the settings file
+    "dotenv:../broker-state/.env",                    # relative to the manifest
+    "dotenv://localhost{root}/broker-state/.env",
+    "sops://safe.yaml?config={root}/broker.toml",     # a query value naming the settings file
+    "dotenv://{root}/BROKER-STATE/.env",              # macOS volumes ignore case
+    "dotenv://{root}/broker%2Dstate/.env",
+    "sops://link/{{profile}}.yaml",                   # a template through a symlink
+    "sops://{{project}}-link/x.yaml",
+])
+def test_a_provider_uri_naming_broker_storage_is_refused(module, broker, uri):
+    work = broker / "work"
+    (work / "link").symlink_to(broker / "broker-state")
+    (work / "p-link").symlink_to(broker / "broker-state")
+    manifest = write_manifest(work / "secretspec.toml", uri.format(root=broker))
+    assert refused_code(module, manifest) == "broker_storage"
+
+
+@pytest.mark.parametrize("case", [
+    "manifest", "manifest-symlink", "directory-symlink", "store-symlink", "default-dotenv",
+    "default-sops", "extends-directory", "extends-file", "extends-chain", "user-config"])
+def test_indirect_routes_to_broker_storage_are_refused(module, broker, case):
+    work, state = broker / "work", broker / "broker-state"
+    manifest = write_manifest(work / "secretspec.toml", "dotenv://safe.env")
+    if case == "manifest":
+        manifest = state / "secretspec.toml"
+    elif case == "manifest-symlink":
+        manifest = work / "linked.toml"
+        manifest.symlink_to(state / "secretspec.toml")
+    elif case == "directory-symlink":
+        (broker / "alias").symlink_to(state)
+        manifest = broker / "alias/secretspec.toml"
+    elif case == "store-symlink":
+        (work / "safe.env").symlink_to(state / ".env")  # dangling is enough
+    elif case == "default-dotenv":
+        (work / ".env").symlink_to(state / ".env")
+    elif case == "default-sops":
+        (work / "secrets.enc.yaml").symlink_to(state / "share.yaml")
+    elif case == "extends-directory":
+        write_manifest(manifest, "dotenv://safe.env", 'extends = ["../broker-state"]\n')
+    elif case == "extends-file":
+        write_manifest(manifest, "dotenv://safe.env",
+                       'extends = ["../broker-state/secretspec.toml"]\n')
+    elif case == "extends-chain":
+        write_manifest(manifest, "dotenv://safe.env", 'extends = ["../parent/base.toml"]\n')
+        write_manifest(broker / "parent/base.toml", "dotenv:../broker-state/.env")
+    elif case == "user-config":
+        user = broker / "xdg/secretspec/config.toml"
+        user.parent.mkdir(parents=True)
+        user.write_text(f'[defaults.providers]\nteam = "dotenv://{state}/.env"\n')
+    assert refused_code(module, manifest) == "broker_storage"
+
+
+@pytest.mark.parametrize("kind", ["project", "sops"])
+def test_a_provider_the_engine_resolves_into_broker_storage_is_refused(module, broker,
+                                                                       monkeypatch, kind):
+    manifest = write_manifest(broker / "work/secretspec.toml", "dotenv://safe.env")
+    answer = json.dumps({"profile": "dev", "secrets": [{"name": "A"}],
+                         "provider": f"sops://{broker}/broker-state/dev.yaml"})
+    monkeypatch.setattr(module, "_query",
+                        lambda argv, env: subprocess.CompletedProcess(argv, 0, answer, ""))
+    assert refused_code(module, manifest, kind) == "broker_storage"
+
+
+def test_ordinary_destinations_pass_the_broker_check(module, broker):
+    work = broker / "work"
+    write_manifest(broker / "parent/secretspec.toml", "keyring://")
+    manifest = write_manifest(work / "secretspec.toml",
+                              "sops://secrets/{project}/{profile}.enc.yaml",
+                              'extends = ["../parent"]\n')
+    (work / "broker-state-notes").mkdir()  # a similar name is not the broker's
+    manifest.write_text(manifest.read_text() + 'other = "dotenv://broker-state-notes/.env"\n'
+                        f'long = "{"x" * 600}"\nroot = "/"\nhome = "~"\n')
+    module.refuse_broker_storage(module.Destination("sops", str(manifest), "dev", "team", True))
+
+
+def test_a_refused_destination_is_reported_in_the_receipt(fx):
+    fx.manifest.write_text('[providers]\nteam = "dotenv:///var/lib/sudo-secretspec/.env"\n')
+    r = fx.run(fx.sops("--secret", "A=a", "--preflight"))
+    assert r.returncode == 1
+    receipt = fx.read_receipt()
+    assert (receipt["outcome"], receipt["reason"]) == ("preflight_failed", "broker_storage")
+    assert not fx.calls()
+
+
+# --- redaction -------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("text", [
+    f"bad input {VALUE}", f"near '{VALUE[:8]}'", f"...{VALUE[-8:]}", f"x{VALUE[5:15]}y"])
+def test_error_text_holding_part_of_a_value_is_withheld(module, text):
+    assert module.safe_detail(text, ["unrelated-value", VALUE]).startswith("(error text withheld")
+
+
+def test_error_text_without_a_value_passes_through(module):
+    assert module.safe_detail("database is locked", [VALUE]) == "database is locked"
+    assert module.safe_detail("code q7", ["q7"]).startswith("(error text withheld")
