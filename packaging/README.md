@@ -36,6 +36,14 @@ history), change `UPSTREAM_VERSION`, run `packaging/stamp.py --version
 <new base>-sudo.1`, update the test fixtures that name the base, then rehearse
 with `python3 packaging/release.py --version <new base>-sudo.1 --dry-run`.
 
+## Keep one installed fork version
+
+On Apple Silicon macOS, run `./packaging/homebrew/install-or-upgrade.sh` from a reviewed checkout. The tap command targeted for 0.21.1-sudo.11 is `brew sudo-secretspec-install`. Both use the same script. If upstream SecretSpec already owns the Homebrew command, a fresh install leaves it linked. Run the fork using `"$(brew --prefix frdminc/sudo-secretspec/sudo-secretspec)/bin/secretspec"`. An optional release version argument makes the installer stop if the tap offers a different version. The default requires a release bottle. For an explicitly chosen source build, pass `--build-from-source` before the version.
+
+During an upgrade Homebrew can stage the new bottle alongside the previous one. The installer checks both binaries, runs cleanup scoped to `frdminc/sudo-secretspec/sudo-secretspec`, then checks every installed keg before reporting success. Pins, retained HEAD builds or references from other packages may require operator attention. Run `brew cleanup -n frdminc/sudo-secretspec/sudo-secretspec` to preview eligible removals. Keep any required rollback media separately. The next formula adds a runtime requirement for ordinary Homebrew installs and upgrades. When a keg already exists, it refuses cleanup-disabled upgrades outside the checked installer and reports retained HEAD builds or package references. The installer verifies the final keg count.
+
+APT replaces the installed version of the fork package for its architecture. On NixOS, select the broker and client from one pinned flake in the active configuration. The module checks that an enabled broker and its optional CLI declare the same version. Older generations can retain their store paths for rollback. Review those generations under the host’s retention policy.
+
 ## Release
 
 The maintainer entrypoint is `packaging/release.py`. It validates a clean

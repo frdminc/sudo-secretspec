@@ -50,6 +50,7 @@ ORIGIN_URL = f"https://github.com/{FORK_REPO}.git"
 UPSTREAM_URL = f"https://github.com/{UPSTREAM_REPO}.git"
 FORMULA_REL = Path("packaging/homebrew/sudo-secretspec.rb")
 FORMULA = ROOT / FORMULA_REL
+INSTALLER_REL = Path("packaging/homebrew/install-or-upgrade.sh")
 DEFAULT_TAP = Path.home() / "src" / "homebrew-sudo-secretspec"
 # The Homebrew tap is named after the fork's owner and repo, so both derive from
 # FORK_REPO. Moving the fork to another org then means editing one constant --
@@ -192,6 +193,7 @@ LINUX_MEDIA_EXECUTABLES = frozenset({"libexec/sudo-secretspec", LINUX_OBSERVER})
 # so it can be compared with the archive hashed here for the formula.
 SOURCE_SHA_FILE = "source.sha256"
 TAP_FORMULA_REL = Path("Formula/sudo-secretspec.rb")
+TAP_INSTALLER_REL = Path("cmd/brew-sudo-secretspec-install")
 # What `brew bottle --json` writes for this tap's formula (the throwaway tap
 # `brew tap-new` makes in the bottle job has the same name as the real one).
 # `brew bottle --merge --write` opens that path under Homebrew's repository, so
@@ -230,21 +232,15 @@ BREW_ENV = {"HOMEBREW_NO_INSTALL_FROM_API": "1"}
 # The one place that names the escape hatch; every bottle failure repeats it.
 BOTTLE_FALLBACK_HINT = (
     "The tag and Release are already published, so re-running release.py is "
-    "refused. To install on this Mac anyway, run `brew reinstall "
-    f"--build-from-source {FORMULA_NAME}` (what `release.py --build-from-source` "
-    "runs); that compiles the whole crate graph locally."
+    "refused. For an explicit local source build, use the matching release "
+    "checkout and run packaging/homebrew/install-or-upgrade.sh --build-from-source "
+    "<release-version>. This compiles the whole crate graph locally."
 )
-# A HEAD keg is a different failure with a different remedy, so it gets its
-# own hint: compiling the crate graph would not help, because `brew reinstall`
-# would still resolve the HEAD spec, which by definition carries no bottle.
 HEAD_KEG_HINT = (
-    "A HEAD keg is linked ({keg}), and `brew reinstall` reuses the spec of the "
-    "linked keg, so it resolves HEAD -- which has no bottle at any version. The "
-    "bottle this release published is fine; the install is what cannot take it. "
-    f"To move this Mac onto the stable spec: `brew unlink {FORMULA_NAME} && brew "
-    f"install --force-bottle {FORMULA_NAME}`; to go back, `brew link --overwrite "
-    "{keg}`. Upgrading the privileged boundary is a separate, explicit step "
-    "(see the formula's caveats)."
+    "The installed HEAD keg ({keg}) needs an explicit choice before a stable "
+    "fork release can take its place. Keep the working HEAD installation until "
+    "you have its revision and a recovery path. After retiring it, run the "
+    "checked installer from the matching release checkout."
 )
 # Every hint above is SELF-SUFFICIENT: it already says how far the release got
 # and names the one recovery route for its own failure. Two places wrap an
@@ -1234,11 +1230,33 @@ def update_formula_commit(
     run(["git", "push", "origin", "HEAD"])
 
 
+def write_tagged_installer(release: Release, destination: Path) -> None:
+    """Use the executable in the release tag, even with a dirty local checkout."""
+    entry = output(["git", "ls-tree", release.tag, "--", str(INSTALLER_REL)]).split()
+    _require(
+        len(entry) == 4
+        and entry[:2] == ["100755", "blob"]
+        and entry[3] == str(INSTALLER_REL),
+        f"{release.tag} lacks the executable {INSTALLER_REL}",
+    )
+    blob = subprocess.check_output(["git", "cat-file", "blob", entry[2]], cwd=ROOT)
+    # The tap command can already exist. Publish the checked blob atomically.
+    with tempfile.TemporaryDirectory(dir=destination.parent) as directory:
+        staged = Path(directory) / "installer"
+        staged.write_bytes(blob)
+        staged.chmod(0o755)
+        staged.replace(destination)
+
+
 def sync_tap(release: Release, tap_path: Path, *, dry_run: bool) -> None:
     destination = tap_path / "Formula" / "sudo-secretspec.rb"
     if dry_run:
         log(f"[dry-run] copy {FORMULA_REL} -> {destination}")
-        run(["git", "add", "Formula/sudo-secretspec.rb"], cwd=tap_path, dry_run=True)
+        run(
+            ["git", "add", str(TAP_FORMULA_REL), str(TAP_INSTALLER_REL)],
+            cwd=tap_path,
+            dry_run=True,
+        )
         run(
             ["git", "commit", "-m", f"sudo-secretspec {release.version}"],
             cwd=tap_path,
@@ -1253,7 +1271,10 @@ def sync_tap(release: Release, tap_path: Path, *, dry_run: bool) -> None:
     )
     destination.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(FORMULA, destination)
-    run(["git", "add", "Formula/sudo-secretspec.rb"], cwd=tap_path)
+    installer = tap_path / TAP_INSTALLER_REL
+    installer.parent.mkdir(parents=True, exist_ok=True)
+    write_tagged_installer(release, installer)
+    run(["git", "add", str(TAP_FORMULA_REL), str(TAP_INSTALLER_REL)], cwd=tap_path)
     if output(["git", "diff", "--cached", "--name-only"], cwd=tap_path):
         run(["git", "commit", "-m", f"sudo-secretspec {release.version}"], cwd=tap_path)
         run(["git", "push", "origin", "HEAD"], cwd=tap_path)
@@ -1841,20 +1862,14 @@ def merge_bottle(
     run(["git", "push", "origin", "HEAD"], cwd=tap_path)
 
 
-def install_from_source(*, dry_run: bool) -> None:
+def install_from_source(installer: Path, version: str, *, dry_run: bool) -> None:
     """The explicit fallback: compile the formula here, one job at a time.
 
-    Run through ``bg``, which gates on machine load. ``just release`` is
-    normally started under ``bg`` itself, so this is bg inside bg. That cannot
-    wait on the parent's slot: ``bg`` takes machine-wide slots only for gradle
-    and test runners (pytest, swift, xcodebuild), and neither ``just``,
-    ``release.py`` nor ``brew`` is one, so the inner call only re-reads the load
-    gate the outer one already passed. It runs from ``$HOME`` because ``bg``
-    refuses any build whose cwd is a CI-first repo such as this one, and the
-    brew build never touches the checkout.
+    Use the operator's load gate when available. Running from the home directory
+    lets Homebrew build from the release source independently of this checkout.
     """
-    bg = Path.home() / "ops" / "site-private" / "bin" / "bg"
-    argv = ["brew", "reinstall", "--build-from-source", FORMULA_NAME]
+    bg = Path.home() / "ops" / "site-private-djbclark" / "bin" / "bgrun"
+    argv = [str(installer), "--build-from-source", version]
     if bg.is_file() or dry_run:
         argv = [str(bg), *argv]
     else:
@@ -1898,9 +1913,11 @@ def linked_head_keg(*, dry_run: bool) -> str | None:
     return None
 
 
-def brew_install_and_test(*, build_from_source: bool, dry_run: bool) -> str:
+def brew_install_and_test(
+    *, installer: Path, version: str, build_from_source: bool, dry_run: bool
+) -> str:
     if build_from_source:
-        install_from_source(dry_run=dry_run)
+        install_from_source(installer, version, dry_run=dry_run)
     else:
         head_keg = linked_head_keg(dry_run=dry_run)
         _require(
@@ -1911,7 +1928,7 @@ def brew_install_and_test(*, build_from_source: bool, dry_run: bool) -> str:
         # --force-bottle makes brew refuse rather than quietly compile when it
         # finds no bottle it can pour; the cause is named, not hidden.
         result = run(
-            ["brew", "reinstall", "--force-bottle", FORMULA_NAME],
+            [str(installer), version],
             env=BREW_ENV,
             capture=False,
             check=False,
@@ -2140,8 +2157,14 @@ def _release_body(
                 if not args.build_from_source:
                     merge_bottle(release, args.tap_path, jsons, dry_run=args.dry_run)
                 brew_refresh(release, dry_run=args.dry_run)
+                installer = Path(work) / "install-or-upgrade.sh"
+                if not args.dry_run:
+                    write_tagged_installer(release, installer)
                 prefix = brew_install_and_test(
-                    build_from_source=args.build_from_source, dry_run=args.dry_run
+                    installer=installer,
+                    version=release.version,
+                    build_from_source=args.build_from_source,
+                    dry_run=args.dry_run,
                 )
             if not args.dry_run:
                 verify_readback(release, prefix)

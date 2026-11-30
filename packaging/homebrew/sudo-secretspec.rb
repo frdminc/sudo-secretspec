@@ -13,12 +13,42 @@ class SudoSecretspec < Formula
   license "Apache-2.0"
   head "https://github.com/frdminc/sudo-secretspec.git", branch: "sudo-main"
 
+  # Homebrew evaluates runtime requirements before a bottle pour as well as a
+  # source build. A deliberately staged upgrade has its own final cleanup.
+  class SingleVersionRequirement < Requirement
+    fatal true
+
+    satisfy(build_env: false) do
+      rack = HOMEBREW_CELLAR/"sudo-secretspec"
+      kegs = rack.directory? ? rack.children.select(&:directory?) : []
+      next true if kegs.empty?
+
+      exclusions = ENV.fetch("HOMEBREW_NO_CLEANUP_FORMULAE", "").split(",")
+      next false if exclusions.any? { |name| Utils.name_from_full_name(name) == "sudo-secretspec" }
+      next false if kegs.any? { |keg| keg.basename.to_s.start_with?("HEAD-") || Keg.new(keg).keepme_refs.present? }
+
+      ENV["HOMEBREW_SUDO_SECRETSPEC_CHECKED_UPGRADE"] == "1" || !Homebrew::EnvConfig.no_install_cleanup?
+    end
+
+    def tap
+      nil
+    end
+
+    def message
+      "sudo-secretspec was not changed: Homebrew would be unable to remove the previous installation afterwards. " \
+        "Unset HOMEBREW_NO_INSTALL_CLEANUP, take sudo-secretspec out of HOMEBREW_NO_CLEANUP_FORMULAE, " \
+        "and review any HEAD build or keg that a package still references. Then retry, " \
+        "or use the install-or-upgrade helper from frdminc/sudo-secretspec."
+    end
+  end
+
   depends_on "pkg-config" => :build
   depends_on "rust" => :build
   depends_on "age"
   # install.rs targets /private/etc and the sudoers boundary it manages is
   # macOS-only, so there is nothing for this formula to do on Linux.
   depends_on :macos
+  depends_on SingleVersionRequirement
   # The companion builds rusqlite against the system SQLite rather than the
   # bundled copy, which hangs in libsqlite3-sys on macOS. pkg-config finds it at
   # build time, and it resolves to Homebrew's sqlite rather than the one in

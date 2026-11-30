@@ -36,6 +36,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   broker. A new onboarding guide with a disposable demo is in
   `sudo-secretspec/ONBOARDING.md`.
 
+- Homebrew upgrades can stage a replacement and verify both fork binaries before removing older kegs. The NixOS module checks that its active broker and optional CLI use one release.
+
 - Encrypted backup mirrors stream large snapshots without delta search. Timed-out or interrupted pushes terminate their Git and SSH helpers, and failed mirrors retry after five minutes while local captures continue. A recovering mirror advances one verified snapshot at a time. Newly provisioned mirrors disable automatic repacking on receipt.
 
 - Downstream 0.21.1-sudo.10 ships a `/secretspec` agent skill covering managed
