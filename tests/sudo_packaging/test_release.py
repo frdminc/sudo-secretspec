@@ -2392,20 +2392,24 @@ def test_install_pours_the_bottle_and_never_builds_from_source(
     assert any(a[:2] == ["brew", "test"] for a, _k in calls)
 
 
-def test_install_with_no_pourable_bottle_is_an_error_not_a_compile(
-    monkeypatch, release
-):
+def test_checked_installer_refusal_preserves_its_diagnostic(monkeypatch, release):
     def fake_run(argv, **kwargs):
-        return completed(argv, returncode=1 if argv[0] == "/test/installer" else 0)
+        if argv[0] == "/test/installer":
+            assert kwargs["capture"] is False
+            return completed(argv, returncode=3)
+        return completed(argv)
 
     monkeypatch.setattr(release, "run", fake_run)
-    with pytest.raises(release.ReleaseError, match="--build-from-source"):
+    with pytest.raises(release.ReleaseError, match="exited with status 3") as error:
         release.brew_install_and_test(
             installer=Path("/test/installer"),
             version="2.0",
             build_from_source=False,
             dry_run=False,
         )
+    message = str(error.value)
+    assert "packaging/homebrew/install-or-upgrade.sh 2.0" in message
+    assert "--build-from-source" not in message
 
 
 def test_build_from_source_compiles_through_bg_from_home(monkeypatch, release):

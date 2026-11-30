@@ -1936,8 +1936,7 @@ def brew_install_and_test(
             HEAD_KEG_HINT.format(keg=head_keg),
             self_sufficient=True,
         )
-        # --force-bottle makes brew refuse rather than quietly compile when it
-        # finds no bottle it can pour; the cause is named, not hidden.
+        # The checked installer prints the specific refusal directly to the terminal.
         result = run(
             [str(installer), version],
             env=BREW_ENV,
@@ -1947,8 +1946,10 @@ def brew_install_and_test(
         )
         _require(
             result.returncode == 0,
-            f"brew could not pour a bottle for {FORMULA_NAME}.\n"
-            + BOTTLE_FALLBACK_HINT,
+            f"The installer for {FORMULA_NAME} exited with status {result.returncode}. "
+            "Follow its diagnostic above, then retry the installer from the matching "
+            f"release checkout: packaging/homebrew/install-or-upgrade.sh {version}. "
+            "The release is already published.",
             self_sufficient=True,
         )
     prefix = (

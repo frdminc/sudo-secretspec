@@ -38,7 +38,15 @@ with `python3 packaging/release.py --version <new base>-sudo.1 --dry-run`.
 
 ## Keep one installed fork version
 
-On Apple Silicon macOS, run `./packaging/homebrew/install-or-upgrade.sh` from a reviewed checkout. The tap command targeted for 0.21.1-sudo.11 is `brew sudo-secretspec-install`. Both use the same script. If upstream SecretSpec already owns the Homebrew command, a fresh install leaves it linked. Run the fork using `"$(brew --prefix frdminc/sudo-secretspec/sudo-secretspec)/bin/secretspec"`. An optional release version argument makes the installer stop if the tap offers a different version. The default requires a release bottle. For an explicitly chosen source build, pass `--build-from-source` before the version.
+On Apple Silicon macOS, run `./packaging/homebrew/install-or-upgrade.sh` from a reviewed release checkout. Starting with the .11 tap, you can run the same installer through Homebrew. Review the tap and trust its installer command once:
+
+```sh
+brew tap frdminc/sudo-secretspec
+brew trust --command frdminc/sudo-secretspec/sudo-secretspec-install
+brew sudo-secretspec-install
+```
+
+If upstream SecretSpec already owns the Homebrew command, use `"$(brew --prefix frdminc/sudo-secretspec/sudo-secretspec)/bin/secretspec"` to run the fork. Pass a release version to require that exact version. The default install requires a bottle. To choose a source build, pass `--build-from-source` before the version. Finish any bare Homebrew operation on this formula before running the installer.
 
 During an upgrade Homebrew can stage the new bottle alongside the previous one. The installer checks both binaries, runs cleanup scoped to `frdminc/sudo-secretspec/sudo-secretspec`, then checks every installed keg before reporting success. Pins, retained HEAD builds or references from other packages may require operator attention. Run `brew cleanup -n frdminc/sudo-secretspec/sudo-secretspec` to preview eligible removals. Keep any required rollback media separately. The next formula adds a runtime requirement for ordinary Homebrew installs and upgrades. When a keg already exists, it refuses cleanup-disabled upgrades outside the checked installer and reports retained HEAD builds or package references. The installer verifies the final keg count.
 
