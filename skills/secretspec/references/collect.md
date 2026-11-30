@@ -30,6 +30,12 @@ Always pass `--destination`. Omitting it stores to the managed broker (the
 behaviour of earlier releases), which is never a substitute for another target.
 A failed preflight or store stops there; no other destination is tried.
 
+A project or SOPS destination is refused when its manifest, what that extends, a
+path it or your user configuration mentions, or the provider it resolves to
+reaches the broker's storage, declarations or settings, symlinks included. This
+is a static guard, not proof (it cannot see hard links or paths a provider
+builds itself): never point these destinations at broker files.
+
 The preflight reads the destination but cannot prove a write will succeed, and
 for a share whose profile file does not exist yet it cannot test the identity.
 Verify presence afterwards with the same profile and alias.
@@ -86,7 +92,7 @@ a length.
 | --- | --- |
 | `outcome` | `preflight_ok`, `preflight_failed`, `stored`, `partial`, `unknown`, `nothing_stored`, `dry_run_ok`, `in_progress` |
 | `secrets[].status` | `pending`, `stored`, `not_stored`, `unknown`, `not_declared` |
-| `reason` | `null`, or `cancelled`, `validation_failed`, `input_failed`, `declare_failed`, `store_failed`, `client_missing`, `destination_check_failed`, `wrong_destination`, `not_declared` |
+| `reason` | `null`, or `cancelled`, `validation_failed`, `input_failed`, `declare_failed`, `store_failed`, `client_missing`, `destination_check_failed`, `wrong_destination`, `not_declared`, `broker_storage` |
 | `clipboard` | `not_used`, `unchanged`, `cleared`, `not_cleared`, `may_hold_value` |
 | `notification` | `not_requested`, `sent`, `failed`, `skipped`, `unknown` |
 | `phase`, `exit_code`, `schema` | `preflight` or `collect`; the exit status (`null` while running); `secrets-collect-receipt/1` |

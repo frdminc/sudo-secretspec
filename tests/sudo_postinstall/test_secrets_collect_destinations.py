@@ -75,6 +75,19 @@ elif verb == "add":
 '''
 
 
+# Runs the real script, but never lets it read this computer's broker settings.
+HERMETIC = """
+import importlib.util, sys
+sys.argv = sys.argv[1:]
+spec = importlib.util.spec_from_file_location("collector", sys.argv[0])
+collector = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(collector)
+collector.BROKER_CONFIGS = ()
+sys.exit(collector.main())
+"""
+COLLECTOR = [sys.executable, "-I", "-c", HERMETIC, str(SCRIPT)]
+
+
 class Fixture:
     def __init__(self, tmp_path):
         self.tmp = tmp_path
@@ -124,7 +137,7 @@ class Fixture:
 
     def run(self, args, **extra):
         return subprocess.run(
-            [sys.executable, "-I", str(SCRIPT), *args], env=dict(self.env, **extra),
+            [*COLLECTOR, *args], env=dict(self.env, **extra),
             stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=TIMEOUT,
             start_new_session=True,
             preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL))
@@ -139,7 +152,7 @@ class Fixture:
             fcntl.ioctl(0, termios.TIOCSCTTY, 0)
 
         proc = subprocess.Popen(
-            [sys.executable, "-I", str(SCRIPT), *args], env=dict(self.env, **extra),
+            [*COLLECTOR, *args], env=dict(self.env, **extra),
             stdin=slave, stdout=slave, stderr=slave, start_new_session=True,
             preexec_fn=controlling_terminal)
         os.close(slave)
@@ -518,7 +531,7 @@ def test_demo_rejects_an_incomplete_skill_directory(tmp_path):
     assert r.returncode == 1 and "no complete secretspec skill" in r.stdout
 
 
-# --- redaction -------------------------------------------------------------------------------
+# --- the broker's storage is never a project or SOPS destination ------------------------------
 
 @pytest.fixture(scope="module")
 def module():
@@ -526,6 +539,127 @@ def module():
     loaded = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(loaded)
     return loaded
+
+
+@pytest.fixture
+def broker(module, monkeypatch, tmp_path):
+    """A synthetic broker layout that replaces the module's real path lists."""
+    state, custom, work = (tmp_path / n for n in ("broker-state", "custom-vault", "work"))
+    for directory in (state, custom, work):
+        directory.mkdir()
+    (state / "secretspec.toml").write_text("# synthetic\n")
+    settings = tmp_path / "broker.toml"
+    settings.write_text(f'engine = "/synthetic/engine"\nvault = "{custom}"\n')
+    monkeypatch.setattr(module, "BROKER_ROOTS", (str(state),))
+    monkeypatch.setattr(module, "BROKER_CONFIGS", (str(settings),))
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
+    monkeypatch.setattr(module.shutil, "which", lambda name: name)
+    monkeypatch.setattr(module, "_query",
+                        lambda *a: pytest.fail("the engine ran against broker storage"))
+    return tmp_path
+
+
+def refused_code(module, manifest, kind="project"):
+    dest = module.Destination(kind, str(manifest), "dev", "team", True)
+    with pytest.raises(module.PreflightError) as caught:
+        module.preflight(dest, ["A"], "synthetic", False)
+    return caught.value.code
+
+
+def write_manifest(path, uri, project_extra=""):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(f'[project]\nname = "p"\n{project_extra}[providers]\nteam = "{uri}"\n')
+    return path
+
+
+@pytest.mark.parametrize("uri", [
+    "dotenv://{root}/broker-state/.env",
+    "sops://{root}/custom-vault/share.yaml",          # a custom vault named by the settings file
+    "dotenv:../broker-state/.env",                    # relative to the manifest
+    "dotenv://localhost{root}/broker-state/.env",
+    "sops://safe.yaml?config={root}/broker.toml",     # a query value naming the settings file
+    "dotenv://{root}/BROKER-STATE/.env",              # macOS volumes ignore case
+    "dotenv://{root}/broker%2Dstate/.env",
+    "sops://link/{{profile}}.yaml",                   # a template through a symlink
+    "sops://{{project}}-link/x.yaml",
+])
+def test_a_provider_uri_naming_broker_storage_is_refused(module, broker, uri):
+    work = broker / "work"
+    (work / "link").symlink_to(broker / "broker-state")
+    (work / "p-link").symlink_to(broker / "broker-state")
+    manifest = write_manifest(work / "secretspec.toml", uri.format(root=broker))
+    assert refused_code(module, manifest) == "broker_storage"
+
+
+@pytest.mark.parametrize("case", [
+    "manifest", "manifest-symlink", "directory-symlink", "store-symlink", "default-dotenv",
+    "default-sops", "extends-directory", "extends-file", "extends-chain", "user-config"])
+def test_indirect_routes_to_broker_storage_are_refused(module, broker, case):
+    work, state = broker / "work", broker / "broker-state"
+    manifest = write_manifest(work / "secretspec.toml", "dotenv://safe.env")
+    if case == "manifest":
+        manifest = state / "secretspec.toml"
+    elif case == "manifest-symlink":
+        manifest = work / "linked.toml"
+        manifest.symlink_to(state / "secretspec.toml")
+    elif case == "directory-symlink":
+        (broker / "alias").symlink_to(state)
+        manifest = broker / "alias/secretspec.toml"
+    elif case == "store-symlink":
+        (work / "safe.env").symlink_to(state / ".env")  # dangling is enough
+    elif case == "default-dotenv":
+        (work / ".env").symlink_to(state / ".env")
+    elif case == "default-sops":
+        (work / "secrets.enc.yaml").symlink_to(state / "share.yaml")
+    elif case == "extends-directory":
+        write_manifest(manifest, "dotenv://safe.env", 'extends = ["../broker-state"]\n')
+    elif case == "extends-file":
+        write_manifest(manifest, "dotenv://safe.env",
+                       'extends = ["../broker-state/secretspec.toml"]\n')
+    elif case == "extends-chain":
+        write_manifest(manifest, "dotenv://safe.env", 'extends = ["../parent/base.toml"]\n')
+        write_manifest(broker / "parent/base.toml", "dotenv:../broker-state/.env")
+    elif case == "user-config":
+        user = broker / "xdg/secretspec/config.toml"
+        user.parent.mkdir(parents=True)
+        user.write_text(f'[defaults.providers]\nteam = "dotenv://{state}/.env"\n')
+    assert refused_code(module, manifest) == "broker_storage"
+
+
+@pytest.mark.parametrize("kind", ["project", "sops"])
+def test_a_provider_the_engine_resolves_into_broker_storage_is_refused(module, broker,
+                                                                       monkeypatch, kind):
+    manifest = write_manifest(broker / "work/secretspec.toml", "dotenv://safe.env")
+    answer = json.dumps({"profile": "dev", "secrets": [{"name": "A"}],
+                         "provider": f"sops://{broker}/broker-state/dev.yaml"})
+    monkeypatch.setattr(module, "_query",
+                        lambda argv, env: subprocess.CompletedProcess(argv, 0, answer, ""))
+    assert refused_code(module, manifest, kind) == "broker_storage"
+
+
+def test_ordinary_destinations_pass_the_broker_check(module, broker):
+    work = broker / "work"
+    write_manifest(broker / "parent/secretspec.toml", "keyring://")
+    manifest = write_manifest(work / "secretspec.toml",
+                              "sops://secrets/{project}/{profile}.enc.yaml",
+                              'extends = ["../parent"]\n')
+    (work / "broker-state-notes").mkdir()  # a similar name is not the broker's
+    manifest.write_text(manifest.read_text() + 'other = "dotenv://broker-state-notes/.env"\n'
+                        f'long = "{"x" * 600}"\nroot = "/"\nhome = "~"\n')
+    module.refuse_broker_storage(module.Destination("sops", str(manifest), "dev", "team", True))
+
+
+def test_a_refused_destination_is_reported_in_the_receipt(fx):
+    fx.manifest.write_text('[providers]\nteam = "dotenv:///var/lib/sudo-secretspec/.env"\n')
+    r = fx.run(fx.sops("--secret", "A=a", "--preflight"))
+    assert r.returncode == 1
+    receipt = fx.read_receipt()
+    assert (receipt["outcome"], receipt["reason"]) == ("preflight_failed", "broker_storage")
+    assert not fx.calls()
+
+
+# --- redaction -------------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize("text", [

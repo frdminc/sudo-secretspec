@@ -205,6 +205,7 @@ process.
 | `PREFLIGHT FAILED ... destination check failed` | Wrong path, profile or alias, or your identity cannot decrypt. Run the `check --json` command without `2>/dev/null` in your own terminal. |
 | `not declared in the destination` | Ask the share or project maintainer to declare the name. |
 | `is not a sops:// store` | Wrong alias. Do not switch destination to get past it. |
+| `reaches the managed broker's storage` | The manifest, user configuration or alias points at broker files. Fix the path; broker secrets go only through `--destination managed`. |
 | `--clipboard needs pbpaste and pbcopy` | Use typed entry in your terminal. |
 | The helper does not list `--destination` | The installed skill predates 0.21.1-sudo.11. |
 

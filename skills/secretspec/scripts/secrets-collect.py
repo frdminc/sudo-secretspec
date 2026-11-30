@@ -96,6 +96,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.parse
 import warnings
 from typing import NamedTuple
 
@@ -167,6 +168,100 @@ class PreflightError(Exception):
         super().__init__(message)
         self.code = code
         self.missing = missing
+
+
+# The managed broker's storage, declarations and settings. A project or SOPS destination must never
+# reach them. A custom vault or declarations path is learned from the broker's settings file.
+BROKER_ROOTS = ("/var/db/sudo-secretspec", "/private/var/db/sudo-secretspec",
+                "/var/lib/sudo-secretspec", "/usr/local/share/sudo-secretspec/secretspec.toml",
+                "/opt/sudo-secretspec-test")
+BROKER_CONFIGS = ("/etc/sudo-secretspec.toml", "/usr/local/etc/sudo-secretspec.toml")
+_BROKER_KEY = re.compile(r"""(?m)^\s*(?:vault|vault_realpath|declarations)\s*=\s*["']([^"'\n]+)""")
+_PROJECT_NAME = re.compile(r"""(?m)^\s*name\s*=\s*["']([^"'\n]+)""")
+_QUOTED = re.compile(r""""([^"\n]*)"|'([^'\n]*)'""")
+_URI_PREFIX = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*:(?://(?:localhost(?=/))?)?")
+_PROVIDER_DEFAULTS = (".env", "secrets.enc.yaml")  # the files bare dotenv:// and sops:// mean
+
+
+def _read_settings(path: str) -> str:
+    """A small text file's content, or "" when it is absent, unreadable or not a regular file."""
+    if not os.path.isfile(path):
+        return ""
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            return f.read(1_000_000)
+    except OSError:
+        return ""
+
+
+def _forms(path: str) -> tuple[str, str]:
+    """A path as written and as its symlinks resolve; case-folded because macOS ignores case."""
+    return os.path.normpath(path).casefold(), os.path.realpath(path).casefold()
+
+
+def is_broker_path(path: str) -> bool:
+    """Whether a path, or what its symlinks resolve to, is or lies under broker material."""
+    protected = [*BROKER_ROOTS, *BROKER_CONFIGS]
+    for config in BROKER_CONFIGS:
+        protected += filter(os.path.isabs, _BROKER_KEY.findall(_read_settings(config)))
+    given = _forms(path)
+    return any(form == root or form.startswith(root + os.sep)
+               for item in protected for root in _forms(item) for form in given)
+
+
+def _named_paths(text: str, fill: dict[str, str]) -> list[str]:
+    """The local paths a string could name, as a path or a provider URI and its query values."""
+    prefix = _URI_PREFIX.match(text)
+    main, _, query = text[prefix.end() if prefix else 0:].partition("?")
+    parts = [urllib.parse.unquote(main.split("#")[0])]
+    parts += [value for _, value in urllib.parse.parse_qsl(query)]
+    found = []
+    for part in parts:
+        for key, value in fill.items():
+            part = part.replace("{" + key + "}", value)
+        part = os.path.expanduser(part.split("{")[0])  # an unfilled placeholder: check the prefix
+        if part and "\0" not in part and len(part) < 1024:
+            found.append(part)
+    return found
+
+
+def refuse_broker_storage(dest: Destination) -> None:
+    """A static check made before the engine opens anything: the manifest, what it extends, every
+    path it or the user configuration mentions, and the engine's default file names."""
+    refused = PreflightError(
+        "the destination reaches the managed broker's storage or declarations; use "
+        "--destination managed for those", "broker_storage")
+
+    def allow(path: str) -> str:
+        if is_broker_path(path):
+            raise refused
+        return path
+
+    leaf = os.path.dirname(dest.manifest)  # the engine resolves relative provider paths here
+    name = _PROJECT_NAME.search(_read_settings(allow(dest.manifest)))
+    fill = {"profile": dest.profile, **({"project": name.group(1)} if name else {})}
+    xdg = os.environ.get("XDG_CONFIG_HOME", "")
+    user_configs = [
+        os.path.join(xdg if os.path.isabs(xdg) else os.path.expanduser("~/.config"),
+                     "secretspec", "config.toml"),
+        os.path.expanduser("~/Library/Application Support/secretspec/config.toml")]
+    pending, seen = [dest.manifest, *user_configs], set()
+    while pending:
+        source = allow(pending.pop())
+        if os.path.realpath(source) in seen:
+            continue
+        seen.add(os.path.realpath(source))
+        text = _read_settings(source)
+        here = os.path.dirname(source)  # `extends` is relative to the file that names it
+        for item in [*(a or b for a, b in _QUOTED.findall(text)), *_PROVIDER_DEFAULTS]:
+            for part in _named_paths(item, fill):
+                for base in {leaf, here}:
+                    path = allow(os.path.join(base, part))
+                    if "extends" in text:
+                        parent = allow(path if path.endswith(".toml")
+                                       else os.path.join(path, "secretspec.toml"))
+                        if parent.endswith(".toml") and os.path.isfile(parent):
+                            pending.append(parent)
 
 
 class Destination(NamedTuple):
@@ -566,6 +661,7 @@ def preflight(dest: Destination, names: list[str], reason: str, declaring: bool)
                 f"the broker did not report its declared names (exit {proc.returncode}): "
                 f"{proc.stderr.strip()[:500]}", "destination_check_failed") from None
     else:
+        refuse_broker_storage(dest)
         proc = _query([client, "check", "--json", *_engine_args(dest, reason)], _engine_env())
         # Exit 1 with a report only means a required secret is missing.
         try:
@@ -581,6 +677,10 @@ def preflight(dest: Destination, names: list[str], reason: str, declaring: bool)
                 "destination_check_failed") from None
         if profile != dest.profile:
             raise PreflightError("the engine reported a different profile", "wrong_destination")
+        if any(is_broker_path(os.path.join(os.path.dirname(dest.manifest), part))
+               for part in _named_paths(str(uri), {"profile": dest.profile})):
+            raise PreflightError("the provider resolves to the managed broker's storage",
+                                 "broker_storage")
         if dest.kind == "sops" and not str(uri).startswith("sops:"):
             raise PreflightError(f"provider {dest.provider} is not a sops:// store",
                                  "wrong_destination")
