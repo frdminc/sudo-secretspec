@@ -107,6 +107,7 @@ jobs:
             test "$("$helper" --version)" = "$helper $version"
             test "$("/usr/bin/$helper" --version)" = "$helper $version"
           done
+          cmp "$GITHUB_WORKSPACE/sudo-secretspec/backup/backup.py" /usr/lib/sudo-secretspec/installer/share/sudo-secretspec/backup/backup.py
           stat -c '%s %n' /usr/bin/secretspec
           test "$(/usr/lib/sudo-secretspec/installer/libexec/sudo-secretspec --version)" = "sudo-secretspec $version"
           test ! -e /etc/sudoers.d/sudo-secretspec
