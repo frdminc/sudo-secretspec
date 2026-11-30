@@ -49,7 +49,7 @@ See [operator provisioning and integrity checks](sudo-secretspec/README.md#opera
 
 ## Install
 
-macOS, through the Homebrew tap (the bottle is built on a GitHub macOS runner):
+For the published .10 macOS release, install the Homebrew bottle:
 
 ```bash
 brew install frdminc/sudo-secretspec/sudo-secretspec
@@ -57,7 +57,7 @@ brew install frdminc/sudo-secretspec/sudo-secretspec
 
 Starting with 0.21.1-sudo.11, use the checked installer in the release checkout, `./packaging/homebrew/install-or-upgrade.sh`, for fresh installs and upgrades. It verifies the fork client and broker installer, then removes eligible older fork versions. The same command is distributed by the tap. [Homebrew installation](packaging/README.md#keep-one-installed-fork-version)
 
-Debian and Ubuntu packages for amd64 and arm64 include the `secretspec` engine and broker installer media. On NixOS, the flake exposes the engine as `#secretspec` and the broker as `#sudo-secretspec`. Enable `services.sudo-secretspec.cli.enable` to install the engine alongside a declared broker. [Debian package instructions](packaging/README.md#debian-packages-target-0211-sudo10-unreleased) · [NixOS module](nix/module.nix)
+Debian and Ubuntu packages for amd64 and arm64 include the `secretspec` engine and broker installer media. On NixOS, the flake exposes the engine as `#secretspec` and the broker as `#sudo-secretspec`. Enable `services.sudo-secretspec.cli.enable` to install the engine alongside a declared broker. [Debian package instructions](packaging/README.md#debian-packages-0211-sudo10) · [NixOS module](nix/module.nix)
 
 Linux x86_64 (Debian 12/13, Ubuntu 24.04 or newer): extract
 `sudo-secretspec-<version>-x86_64-unknown-linux-gnu.tar.gz` from the
