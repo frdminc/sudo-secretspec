@@ -50,8 +50,13 @@ if verb == "schema":
 elif verb == "check":
     if cfg("STUB_QUERY_FAIL"):
         sys.exit("parse error near line: STORED_ELSEWHERE=synthetic-stored-elsewhere")
+    uri = cfg("STUB_URI", "sops://secrets/{profile}.enc.yaml")
+    if cfg("STUB_URI_SECOND"):
+        if os.path.exists(cfg("STUB_LOG") + ".seen"):
+            uri = cfg("STUB_URI_SECOND")
+        open(cfg("STUB_LOG") + ".seen", "w").close()
     print(json.dumps({"profile": cfg("STUB_PROFILE") or flag("--profile"),
-                      "provider": cfg("STUB_URI", "sops://secrets/{profile}.enc.yaml"),
+                      "provider": uri,
                       "secrets": [{"name": n, "status": "missing_required"} for n in declared]}))
     sys.exit(1)
 elif verb == "set":
@@ -62,6 +67,8 @@ elif verb == "set":
     if name == cfg("FAIL_NAME"):
         print("provider rejected input " + data, file=sys.stderr)
         sys.exit(int(cfg("FAIL_RC", "1")))
+    if name == cfg("WARN_NAME"):
+        print("warning: synthetic cache note " + data, file=sys.stderr)
     if name == cfg("KILL_SELF_NAME"):
         os.kill(os.getpid(), signal.SIGKILL)
     if name == cfg("INT_NAME"):
@@ -299,7 +306,8 @@ def test_clipboard_to_sops_pins_the_target_and_reports_names_only(fx):
     r = fx.run(fx.sops(*clip_args()), SECRETSPEC_PROFILE="prod", SECRETSPEC_PROVIDER="keyring",
                SECRETSPEC_FILE="/elsewhere", SECRETSPEC_SCOPE="s")
     assert r.returncode == 0, r.stderr
-    check, stored = fx.calls()
+    check, recheck, stored = fx.calls()
+    assert recheck["argv"] == check["argv"]
     pinned = ["--file", str(fx.manifest), "--profile", "dev", "--provider", "team",
               "--reason", "store values supplied by the operator"]
     assert check["argv"] == ["check", "--json", *pinned] and check["stdin"] == ""
@@ -647,7 +655,7 @@ def test_ordinary_destinations_pass_the_broker_check(module, broker):
     (work / "broker-state-notes").mkdir()  # a similar name is not the broker's
     manifest.write_text(manifest.read_text() + 'other = "dotenv://broker-state-notes/.env"\n'
                         f'long = "{"x" * 600}"\nroot = "/"\nhome = "~"\n')
-    module.refuse_broker_storage(module.Destination("sops", str(manifest), "dev", "team", True))
+    module.inspect_configuration(module.Destination("sops", str(manifest), "dev", "team", True))
 
 
 def test_a_refused_destination_is_reported_in_the_receipt(fx):
@@ -657,6 +665,109 @@ def test_a_refused_destination_is_reported_in_the_receipt(fx):
     receipt = fx.read_receipt()
     assert (receipt["outcome"], receipt["reason"]) == ("preflight_failed", "broker_storage")
     assert not fx.calls()
+
+
+# --- static review findings ------------------------------------------------------------------
+
+@pytest.mark.parametrize("providers", [
+    'team = { uri = "sops://s.yaml", cache = { provider = "dotenv", max_age = "1h" } }',
+    'team = { uri = "sops://s.yaml", "cache" = { provider = "dotenv", max_age = "1h" } }',
+    'team.uri = "sops://s.yaml"\nteam.cache.provider = "dotenv"',
+    '[providers.team]\nuri = "sops://s.yaml"\n[providers.team.cache]\nprovider = "dotenv"',
+])
+@pytest.mark.parametrize("where", ["manifest", "extended", "user"])
+def test_a_cache_policy_anywhere_is_refused(module, broker, providers, where):
+    work = broker / "work"
+    work.mkdir(exist_ok=True)
+    manifest = work / "secretspec.toml"
+    manifest.write_text('[project]\nname = "p"\n')
+    target = manifest
+    if where == "extended":
+        manifest.write_text('[project]\nname = "p"\nextends = ["../parent"]\n')
+        target = broker / "parent/secretspec.toml"
+    elif where == "user":
+        target = broker / "xdg/secretspec/config.toml"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with target.open("a") as f:
+        f.write(f"[providers]\n{providers}\n")
+    assert refused_code(module, manifest, "sops") == "cached_provider"
+
+
+def test_the_word_cache_in_comments_and_text_is_allowed(module):
+    assert not module._declares_cache(
+        '# cache = off\n[providers]\nteam = "sops://cache.yaml" # cache.\n'
+        'A = { description = "Token for the build cache." }\nCACHE = { description = "x" }\n'
+        'B = { description = """a\ncache = 1""" }\n')
+
+
+@pytest.mark.parametrize("code", ["125", "126"])
+def test_broker_outcomes_without_a_known_state_are_unknown(fx, code):
+    r = fx.run(["--destination", "managed", "--receipt", str(fx.receipt), *clip_args()],
+               FAIL_NAME="A", FAIL_RC=code)
+    assert r.returncode == 1 and fx.statuses() == {"A": "unknown"}
+
+
+def test_no_write_follows_a_receipt_that_cannot_be_updated(fx):
+    rc, seen = fx.type(
+        fx.sops("--secret", "A=a", "--secret", "B=b"),
+        [("a: ", VALUES["A"].encode() + b"\n"), ("b: ", VALUES["B"].encode() + b"\n"),
+         ("Store these? [y/N] ", b"y\n")],
+        LOCK_DIR_NAME="A")
+    fx.private.chmod(0o700)
+    assert [c["argv"][1] for c in fx.calls("set")] == ["A"]
+    assert rc != 0 and "NOT storing B" in seen
+
+
+def test_a_destination_that_changes_during_entry_stores_nothing(fx):
+    r = fx.run(fx.sops(*clip_args()), STUB_URI_SECOND="sops://elsewhere.yaml")
+    assert r.returncode == 1 and not fx.calls("set")
+    assert fx.read_receipt()["reason"] == "destination_changed"
+
+
+def test_the_store_and_its_recipients_are_shown_without_credentials(fx):
+    recipient = "age1" + "q" * 58
+    (fx.tmp / ".sops.yaml").write_text(f"creation_rules:\n  - age: {recipient}\n")
+    r = fx.run(fx.sops("--secret", "A=a", "--preflight"),
+               STUB_URI="sops://user:hidden@secrets/dev.yaml?token=hidden")
+    assert r.returncode == 0, r.stderr
+    assert "Store: sops://secrets/dev.yaml" in r.stdout and recipient in r.stdout
+    assert "hidden@" not in r.stdout and "token=" not in r.stdout
+
+
+def test_an_engine_warning_after_a_write_is_recorded_without_its_text(fx):
+    r = fx.run(fx.sops(*clip_args()), WARN_NAME="A")
+    assert r.returncode == 0 and fx.read_receipt()["store_warnings"] == ["A"]
+    assert "synthetic cache note" not in r.stdout + r.stderr and VALUE not in r.stderr
+
+
+@pytest.mark.parametrize("case", ["preflight", "refusal"])
+def test_an_early_exit_says_the_clipboard_may_still_hold_the_value(fx, case):
+    extra = {"STUB_QUERY_FAIL": "1"} if case == "preflight" else {}
+    args = fx.sops(*clip_args())
+    if case == "refusal":
+        args = [a for a in args if a != "--yes"]
+    r = fx.run(args, **extra)
+    assert r.returncode in (1, 2) and "was NOT cleared" in r.stderr
+    assert fx.clip.read_text() == VALUE
+    if case == "preflight":
+        assert fx.read_receipt()["clipboard"] == "not_cleared"
+
+
+@pytest.mark.skipif(not shutil.which("secretspec"), reason="needs secretspec")
+def test_a_cached_alias_the_real_engine_accepts_is_refused(fx):
+    fx.manifest.write_text(
+        '[project]\nname = "p"\nrevision = "1.0"\n[providers]\n'
+        'copy = "dotenv://copy.txt"\n'
+        'team = { uri = "dotenv://source.txt", cache = { provider = "copy", max_age = "1h" } }\n'
+        '[profiles.dev]\nA = { description = "synthetic", required = false }\n')
+    engine = subprocess.run(
+        ["secretspec", "check", "--json", "--file", str(fx.manifest), "--profile", "dev",
+         "--provider", "team", "--reason", "synthetic"], env={**fx.env, "PATH": os.environ["PATH"]},
+        stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=TIMEOUT)
+    assert "source.txt" in json.loads(engine.stdout)["provider"]
+    r = fx.run(fx.sops("--secret", "A=a", "--preflight", kind="project"),
+               PATH=os.environ["PATH"])
+    assert r.returncode == 1 and fx.read_receipt()["reason"] == "cached_provider"
 
 
 # --- redaction -------------------------------------------------------------------------------
