@@ -218,7 +218,9 @@ jobs:
 
   macos:
     name: macos (companion crate, release helper, formula)
-    runs-on: macos-26
+    # macOS 27, the release platform (operator 2026-11-30). macOS 26 and 15
+    # coverage is pending: the hosted macos-26 and macos-15 runners are blocked.
+    runs-on: xcode-27
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
