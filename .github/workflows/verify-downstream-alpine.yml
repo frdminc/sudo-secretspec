@@ -1,0 +1,71 @@
+name: Verify patched Alpine consumers with the existing NuGet package
+on:
+  push:
+    branches: [ci/qualify-alpine-6378998d]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  smoke:
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {rid: linux-musl-x64, runner: ubuntu-latest, musl: true}
+          - {rid: linux-musl-arm64, runner: ubuntu-24.04-arm, musl: true}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          github-token: ${{ github.token }}
+          run-id: 46387783217
+          name: dotnet-nuget
+          path: artifacts
+      - name: Restore, run, and NativeAOT-publish on Alpine
+        if: matrix.musl
+        shell: bash
+        run: |
+          docker run --rm \
+            --volume "$GITHUB_WORKSPACE:/workspace" \
+            --volume "$RUNNER_TEMP:/runner" \
+            --workdir /runner \
+            mcr.microsoft.com/dotnet/sdk:8.0-alpine@sha256:4f4992f8f302150e4adb5e78c324731e968493a30c0638985ba29cb42a858cd6 \
+            sh -c '
+              set -eu
+              apk add --no-cache build-base clang zlib-dev
+              version="$(sed -n \
+                "/^\[workspace.package\]/,/^\[/s/^version = \"\(.*\)\"/\1/p" \
+                /workspace/Cargo.toml)"
+              test_root=/runner/SecretSpec.PackageSmoke
+              package_source=/workspace/artifacts
+              export NUGET_PACKAGES=/runner/nuget-packages
+              cp -R /workspace/secretspec-dotnet/tests/SecretSpec.PackageSmoke \
+                "$test_root"
+              project="$test_root/SecretSpec.PackageSmoke.csproj"
+
+              # Prime the isolated cache from the just-built package before
+              # NuGet.org is enabled for Microsoft runtime/AOT packs.
+              dotnet restore "$project" --source "$package_source" \
+                -p:Version="$version"
+              dotnet restore "$project" --runtime "${{ matrix.rid }}" \
+                --source "$package_source" \
+                --source https://api.nuget.org/v3/index.json \
+                -p:Version="$version"
+              unset SECRETSPEC_FFI_LIB
+              dotnet run --project "$project" --configuration Release \
+                --runtime "${{ matrix.rid }}" --no-restore -p:Version="$version"
+
+              publish_dir=/runner/publish-${{ matrix.rid }}
+              dotnet publish "$project" --configuration Release \
+                --runtime "${{ matrix.rid }}" --self-contained true \
+                -p:PublishAot=true -p:Version="$version" \
+                --source "$package_source" \
+                --source https://api.nuget.org/v3/index.json \
+                --output "$publish_dir"
+              cd /runner
+              unset SECRETSPEC_FFI_LIB
+              "$publish_dir/SecretSpec.PackageSmoke"
+            '
