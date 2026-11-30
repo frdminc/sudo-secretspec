@@ -1,12 +1,11 @@
 """Exercise CI overlay selection with a local receiver and no hosted workflow."""
 
 import os
-from pathlib import Path
 import shutil
 import subprocess
+from pathlib import Path
 
 import pytest
-
 
 WRAPPER = Path(__file__).resolve().parents[2] / "scripts" / "github-ci-run"
 
