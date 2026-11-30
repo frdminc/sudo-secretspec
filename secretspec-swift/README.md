@@ -41,7 +41,9 @@ swift test
 ```
 
 The checked-in `Package.swift` selects that ignored local artifact when it
-exists. Otherwise it downloads the checksummed release XCFramework.
+exists. Otherwise it downloads the checksummed XCFramework from the upstream
+SecretSpec release. To use the fork's SQLite provider in Swift, build the
+local XCFramework from the fork checkout as shown above.
 
 The SDK deliberately wraps SecretSpec's existing, versioned JSON-over-C ABI
 instead of adding UniFFI. The core already presents only four C functions and
