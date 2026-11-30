@@ -135,9 +135,12 @@ jobs:
         with:
           working-directory: secretspec-py
           sccache: true
+          # Rust 1.92 can strip a macOS dylib into a layout dyld rejects.
+          # Pass the override only to the final extension crate.
           args: >-
             --release --out ${{ github.workspace }}/wheelhouse
             ${{ matrix.freethreaded && format('--interpreter {0}', steps.python.outputs.python-path) || '' }}
+            ${{ runner.os == 'macOS' && '-- -Cstrip=none' || '' }}
       - name: Load the installed native wheel
         shell: pwsh
         env:
