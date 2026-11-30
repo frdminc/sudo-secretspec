@@ -38,6 +38,15 @@ let
   helper = "${cfg.package}/${cfg.package.passthru.backupHelper}";
   python = cfg.package.passthru.backupPython;
 
+  # The compact archive format (0.21.1-sudo.11+), selected by `compact.archive`.
+  compact = backup.compact;
+  useCompact = compact.archive != null;
+  mirrors = lib.filter (url: url != null) [
+    backup.remote
+    compact.remote
+  ];
+  localMirrors = lib.filter (lib.hasPrefix "/") mirrors;
+
   # Deletion attribution ships beside the backup helper (0.21.1-sudo.10+).
   observer = backup.observer;
   helperDir = "${observer.package}/libexec/sudo-secretspec-backup";
@@ -81,7 +90,6 @@ let
       identity = backup.identityFile;
       age = "${pkgs.age}/bin/age";
       git = "${pkgs.gitMinimal}/bin/git";
-      remote = backup.remote;
       ssh_command = sshCommand;
       health_file = "${healthDir}/status.json";
       min_free_bytes = backup.minFreeBytes;
@@ -91,6 +99,16 @@ let
         "broker-audit.sqlite3"
         "broker-history.sqlite3"
       ];
+    }
+    // optionalAttrs (backup.remote != null) { remote = backup.remote; }
+    // optionalAttrs useCompact {
+      compact_archive = compact.archive;
+      compact_remote = compact.remote;
+      compact_push_batch_bytes = compact.pushBatchBytes;
+      compact_memory_limit_bytes = compact.memoryLimitBytes;
+    }
+    // optionalAttrs (backup.minChangeIntervalSeconds != 0) {
+      min_change_interval_seconds = backup.minChangeIntervalSeconds;
     }
     // optionalAttrs (backup.auditAnchorFile != null) { audit_anchor = backup.auditAnchorFile; }
     // optionalAttrs (backup.notifyCommand != [ ]) { notify_argv = backup.notifyCommand; }
@@ -110,6 +128,51 @@ let
     assertion = hostPath path;
     message = "services.sudo-secretspec.backup.${name} must be an absolute path on the host, outside ${builtins.storeDir} and outside the vault.";
   };
+
+  # A git remote without an embedded password or token.
+  safeRemote =
+    url:
+    url != ""
+    && !(lib.hasPrefix "-" url)
+    && !(lib.hasInfix "\n" url)
+    # `scheme://user:password@host`, or any userinfo on HTTP(S).
+    && builtins.match "[A-Za-z][A-Za-z0-9+.-]*://[^/@]*:[^/]*@.*" url == null
+    && builtins.match "[Hh][Tt][Tt][Pp][Ss]?://[^/]*@.*" url == null;
+
+  # A directory of its own: durable, writable by the sandboxed service, and
+  # apart from the vault, the keys and the full-format history.
+  dedicatedArchive =
+    path:
+    let
+      inside = root: lib.hasPrefix "${root}/" "${path}/";
+      contains = other: lib.hasPrefix "${path}/" "${other}/";
+    in
+    hostPath path
+    && !(lib.hasSuffix "/" path)
+    && !(lib.hasInfix "//" path)
+    && !(lib.hasInfix "/./" "${path}/")
+    && !(lib.any contains [
+      stateDir
+      cfg.vault
+      keyDir
+      healthDir
+    ])
+    && !(lib.any inside [
+      "${stateDir}/history"
+      "${stateDir}/observer"
+      keyDir
+      "/tmp"
+      "/var/tmp"
+      "/run"
+      "/dev"
+      "/proc"
+      "/sys"
+      "/home"
+      "/root"
+      "/etc"
+      "/usr"
+      "/boot"
+    ]);
 in
 {
   options.services.sudo-secretspec.backup = {
@@ -138,10 +201,62 @@ in
       };
     };
 
+    compact = {
+      archive = mkOption {
+        type = types.nullOr types.str;
+        default = null;
+        example = "${stateDir}/compact";
+        description = ''
+          New dedicated directory for the compact archive (0.21.1-sudo.11+),
+          which stores only changed pages for each point. Recommended for a new
+          installation; set `compact.remote` too and leave `remote` unset. A
+          host with full-format history must first migrate it with
+          `compact-migrate` (see BACKUPS.md) and keep `remote`: until that
+          migration is complete no backup configuration is written. Its parent
+          must be owned by root and not writable by others.
+        '';
+      };
+
+      remote = mkOption {
+        type = types.nullOr types.str;
+        default = null;
+        example = "backup@mirror.example.net:/srv/backup/vault-compact.git";
+        description = ''
+          New, empty bare mirror for the compact archive (0.21.1-sudo.11+),
+          prepared like `remote` and never the same repository. Required with
+          `compact.archive`.
+        '';
+      };
+
+      pushBatchBytes = mkOption {
+        type = types.ints.positive;
+        default = 4194304;
+        description = "Ciphertext grouped into one compact catch-up push (0.21.1-sudo.11+).";
+      };
+
+      memoryLimitBytes = mkOption {
+        type = types.ints.positive;
+        default = 1073741824;
+        description = "Largest total file size of one compact point held in memory (0.21.1-sudo.11+).";
+      };
+    };
+
+    minChangeIntervalSeconds = mkOption {
+      type = types.ints.unsigned;
+      default = 0;
+      description = ''
+        Minimum spacing between change-triggered captures (0.21.1-sudo.11+).
+        The hourly capture is unaffected.
+      '';
+    };
+
     remote = mkOption {
-      type = types.str;
+      type = types.nullOr types.str;
+      default = null;
       example = "backup@mirror.example.net:/srv/backup/vault.git";
       description = ''
+        Mirror of the full format, required unless `compact.archive` is set
+        (0.21.1-sudo.11+).
         Git remote that receives every encrypted snapshot (0.21.1-sudo.10+):
         an SSH `user@host:/path` or `ssh://` URL, or an absolute local path.
         Create it as a bare repository beforehand, with
@@ -297,14 +412,28 @@ in
           message = "services.sudo-secretspec.backup.auditAnchorFile must be an absolute path on the host, outside ${builtins.storeDir} and outside the vault.";
         }
         {
-          assertion =
-            backup.remote != ""
-            && !(lib.hasPrefix "-" backup.remote)
-            && !(lib.hasInfix "\n" backup.remote)
-            # `scheme://user:password@host`, or any userinfo on HTTP(S).
-            && builtins.match "[A-Za-z][A-Za-z0-9+.-]*://[^/@]*:[^/]*@.*" backup.remote == null
-            && builtins.match "[Hh][Tt][Tt][Pp][Ss]?://[^/]*@.*" backup.remote == null;
+          assertion = backup.remote != null || useCompact;
+          message = "services.sudo-secretspec.backup needs compact.archive with compact.remote (recommended for a new installation), or remote.";
+        }
+        {
+          assertion = backup.remote == null || safeRemote backup.remote;
           message = "services.sudo-secretspec.backup.remote must be a git remote without an embedded password or token.";
+        }
+        {
+          assertion = compact.remote == null || safeRemote compact.remote;
+          message = "services.sudo-secretspec.backup.compact.remote must be a git remote without an embedded password or token.";
+        }
+        {
+          assertion = useCompact == (compact.remote != null);
+          message = "services.sudo-secretspec.backup.compact needs both archive and remote.";
+        }
+        {
+          assertion = compact.remote == null || compact.remote != backup.remote;
+          message = "services.sudo-secretspec.backup.compact.remote must differ from remote.";
+        }
+        {
+          assertion = !useCompact || dedicatedArchive compact.archive;
+          message = "services.sudo-secretspec.backup.compact.archive must be a dedicated, durable host directory, apart from the vault, keys and full-format history.";
         }
         {
           assertion =
@@ -369,6 +498,15 @@ in
 
           install -d -m 0700 -o root -g root ${stateDir}
           install -d -m 0755 -o root -g root ${healthDir}
+          ${lib.optionalString useCompact ''
+
+            # A rebuild never changes the format of existing history by itself.
+            archive=${lib.escapeShellArg compact.archive}
+            if [[ -e ${stateDir}/history ]]; then
+              jq -e '.complete == true' "$archive/migration.json" >/dev/null 2>&1 \
+                || fail "full-format history exists and $archive holds no completed migration of it; remove backup.compact, run compact-migrate (see BACKUPS.md), then enable it"
+            fi
+          ''}
 
           vault_uid=$(id -u ${lib.escapeShellArg cfg.serviceUser})
           vault_gid=$(getent group ${lib.escapeShellArg cfg.serviceGroup} | cut -d: -f3)
@@ -423,8 +561,8 @@ in
         }
         # A local mirror may live under a directory `ProtectHome` makes
         # read-only. `-`: an absent mirror must not stop local capture.
-        // optionalAttrs (lib.hasPrefix "/" backup.remote) {
-          ReadWritePaths = [ "-${backup.remote}" ];
+        // optionalAttrs (localMirrors != [ ]) {
+          ReadWritePaths = map (path: "-${path}") localMirrors;
         };
       };
     })

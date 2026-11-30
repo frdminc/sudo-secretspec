@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import plistlib
 import shlex
+import shutil
 import stat
 import subprocess
 import sys
@@ -15,7 +16,11 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
+import backup
 import install
+from test_backup import append_event, audit_fixture
+
+REAL_GETEUID = os.geteuid
 
 
 class RemoteSetupTests(unittest.TestCase):
@@ -92,7 +97,7 @@ class Sandbox(unittest.TestCase):
                             ('SYSTEMD_DIR', self.root / 'units'),
                             ('TMPFILES_DIR', self.root / 'tmpfiles')):
             self.patch(name, value)
-        self.patch('os.geteuid', return_value=0)
+        self.geteuid = self.patch('os.geteuid', return_value=0)
 
     def patch(self, name, *args, **kwargs):
         patcher = patch('install.' + name, *args, **kwargs)
@@ -238,7 +243,9 @@ class InstallFlowTests(Sandbox):
     """Runs main() end to end with every external effect replaced."""
 
     def prepare(self):
-        self.commands, self.writes = [], {}
+        self.commands, self.writes, self.payloads = [], {}, []
+        self.found = {'unused': True, 'recovery_key': False}
+        self.unreadable_mirror = False
 
         def command(argv, data=None, timeout=60):
             self.commands.append(argv)
@@ -254,7 +261,15 @@ class InstallFlowTests(Sandbox):
                     Path(str(key) + '.pub').write_text('ssh-ed25519 synthetic comment\n')
                 return b'ssh-ed25519 synthetic\n'
             if name == 'sudo':
-                return json.dumps({'identity': '/home/operator/key'}).encode() if data else b'remote-key'
+                if not data:
+                    return b'remote-key'
+                payload = json.loads(data)
+                self.payloads.append(payload)
+                if payload.get('check_only'):
+                    return json.dumps(self.found).encode()
+                return json.dumps({'identity': '/home/operator/key'}).encode()
+            if name == 'env' and self.unreadable_mirror:
+                raise RuntimeError('env exited 128')
             if name == 'age':
                 if argv[1] == '-r':
                     self.challenge = data
@@ -426,6 +441,367 @@ class InstallFlowTests(Sandbox):
                          str(macos.prefix / 'backup.py'), 'watch'])
         activate.assert_called_once()
         self.assertEqual(self.systemd_commands(), [])
+
+TARGET = 'operator@backup-host:/srv/history.git'
+
+
+class CompactSandbox(Sandbox):
+    """Installer runs for each supported imperative platform, entirely synthetic."""
+
+    prepare = InstallFlowTests.prepare
+    run_main = InstallFlowTests.run_main
+    systemd_commands = InstallFlowTests.systemd_commands
+
+    def route(self, platform):
+        """Return (arguments, layout) for a sandboxed Debian/Ubuntu or macOS host."""
+        self.prepare()
+        self.patch('LINUX_PROGRAMS', ())
+        self.patch('require_protected')
+        self.patch('check_linux_boundary')
+        self.patch('verify_backup_health')
+        self.patch('activate')
+        self.patch('ARCHIVE_UNSUITABLE', (self.root / 'volatile',))
+        self.patch('LAUNCHD_DIR', self.root / 'launchd')
+        (self.root / 'launchd').mkdir(exist_ok=True)
+        if platform == 'darwin':
+            self.patch('sys.platform', 'darwin')
+            layout = install.MACOS._replace(
+                prefix=self.linux.prefix, state=self.linux.state, keys=self.linux.keys,
+                config=self.linux.config, vault=self.linux.vault, health=self.linux.health)
+            self.patch('MACOS', layout)
+        else:
+            layout = self.linux
+        return ARGS + ['--age', str(self.root / 'age'),
+                       '--age-keygen', str(self.root / 'age-keygen')], layout
+
+    def forget(self):
+        self.commands.clear()
+        self.writes.clear()
+        self.payloads.clear()
+
+    def programs(self):
+        return [Path(argv[0]).name for argv in self.commands]
+
+    def installed_config(self, layout):
+        return json.loads(layout.config.read_text())
+
+    def existing(self, layout, compact=True, **changes):
+        """A configuration as an earlier installation (or migration) left it."""
+        value = dict(vault=str(layout.vault), state=str(layout.state), identity='/offline/recovery.agekey',
+                     recipient='age1original', age='/old/age', git='/usr/bin/git',
+                     remote=TARGET, ssh_command='/usr/bin/ssh -p 2222 -i /custom/key',
+                     health_file=str(layout.health), min_free_bytes=5, vault_uid=1, vault_gid=1,
+                     expected_databases=['secrets.db'], audit_anchor='/root/anchor.json',
+                     snapshot_memory_limit_bytes=12345)
+        if compact:
+            value.update(remote='operator@backup-host:/srv/original.git', compact_remote=TARGET,
+                         compact_archive=str(layout.state / 'compact'), compact_push_batch_bytes=1000,
+                         compact_memory_limit_bytes=2000, min_change_interval_seconds=1.5)
+        value.update(changes)
+        value = {key: item for key, item in value.items() if item is not None}
+        layout.config.write_text(json.dumps(value))
+        return value
+
+    def assert_refused(self, argv, pattern, allowed=()):
+        """A refusal names the reason and changes nothing, here or on the mirror."""
+        self.forget()
+        before = sorted((str(p), p.lstat().st_mtime_ns) for p in self.root.rglob('*'))
+        with self.assertRaisesRegex(RuntimeError, pattern):
+            self.run_main(argv)
+        self.assertEqual(self.writes, {})
+        self.assertEqual(sorted((str(p), p.lstat().st_mtime_ns) for p in self.root.rglob('*')), before)
+        self.assertEqual([name for name in self.programs() if name not in allowed], [])
+        self.assertTrue(all(payload.get('check_only') for payload in self.payloads))
+
+
+class FreshCompactInstallTests(CompactSandbox):
+    def test_fresh_compact_install_names_only_the_dedicated_archive_and_mirror(self):
+        for platform in ('linux', 'darwin'):
+            with self.subTest(platform=platform):
+                self.setUp()
+                argv, layout = self.route(platform)
+                archive = layout.state / 'compact'
+                result = self.run_main(argv + ['--compact-archive', str(archive) + '/', '--activate'])
+                self.assertEqual((result['format'], result['existing_installation'],
+                                  result['remote_key_decryption_verified']), ('compact', False, True))
+                config = self.installed_config(layout)
+                self.assertEqual(config['compact_archive'], str(archive))
+                self.assertEqual(config['compact_remote'], TARGET)
+                self.assertNotIn('remote', config)
+                self.assertEqual(config['recipient'], 'age1synthetic')
+                self.assertIn('StrictHostKeyChecking=yes', config['ssh_command'])
+                # The mirror is checked before anything changes, then required to be new again.
+                self.assertEqual([(p.get('check_only'), p['dedicated']) for p in self.payloads],
+                                 [(True, True), (None, True)])
+                self.assertEqual(self.programs()[0], 'sudo')
+                # The helper creates the archive; the installer does not.
+                self.assertFalse(archive.exists())
+
+    def test_install_without_the_option_keeps_the_full_format(self):
+        argv, layout = self.route('linux')
+        result = self.run_main(argv)
+        self.assertEqual(result['format'], 'full')
+        config = self.installed_config(layout)
+        self.assertEqual(config['remote'], TARGET)
+        self.assertFalse({'compact_archive', 'compact_remote'} & set(config))
+        self.assertEqual([p.get('dedicated') for p in self.payloads], [None])
+
+    def test_unsuitable_destinations_and_mirrors_are_refused_before_changes(self):
+        argv, layout = self.route('linux')
+        layout.state.mkdir(mode=0o700)
+        (self.root / 'occupied').mkdir(mode=0o700)
+        (self.root / 'occupied/file').write_text('x')
+        (self.root / 'open').mkdir()
+        os.chmod(self.root / 'open', 0o755)
+        (self.root / 'volatile').mkdir()
+        cases = (('relative/compact', 'absolute'),
+                 (str(self.root / 'a/../compact'), 'absolute'),
+                 (str(layout.state), 'own directory'),
+                 (str(self.root), 'own directory'),
+                 (str(layout.state / 'history'), 'own directory'),
+                 (str(layout.state / 'history/inner'), 'own directory'),
+                 (str(layout.state / 'status.json'), 'own directory'),
+                 (str(layout.state / 'deeper/compact'), 'own directory'),
+                 (str(layout.vault / 'compact'), 'own directory'),
+                 (str(layout.keys / 'compact'), 'own directory'),
+                 (str(layout.prefix), 'own directory'),
+                 (str(self.root / 'volatile/compact'), 'temporary or system'),
+                 (str(self.root / 'missing/compact'), 'create the parent'),
+                 (str(self.root / 'occupied'), 'empty owner-only'),
+                 (str(self.root / 'occupied/file'), 'empty owner-only'),
+                 (str(self.root / 'open'), 'empty owner-only'))
+        for path, pattern in cases:
+            with self.subTest(path=path):
+                self.assert_refused(argv + ['--compact-archive', path], pattern)
+        argv += ['--compact-archive', str(layout.state / 'compact')]
+        self.found = {'unused': False, 'recovery_key': False}
+        self.assert_refused(argv, 'new or empty bare', allowed=('sudo',))
+        self.found = {'unused': True, 'recovery_key': True}
+        self.assert_refused(argv, 'already holds a recovery key', allowed=('sudo',))
+        self.found = {'unused': True, 'recovery_key': False}
+        (layout.state / 'history').mkdir()
+        self.assert_refused(argv, 'history exists')
+
+    def test_full_install_never_replaces_a_compact_host(self):
+        argv, layout = self.route('linux')
+        layout.state.mkdir(mode=0o700)
+        (layout.state / 'status.json').write_text(json.dumps({'archive_format': 'compact'}))
+        self.assert_refused(argv, 'last wrote a compact archive')
+        self.assert_refused(argv + ['--compact-archive', str(layout.state / 'compact')], 'history exists')
+
+
+class RerunTests(CompactSandbox):
+    def check_preserved(self, platform, compact):
+        argv, layout = self.route(platform)
+        prior = self.existing(layout, compact)
+        options = [[]] + ([['--compact-archive', prior['compact_archive']]] if compact else [])
+        for extra in options:
+            self.forget()
+            result = self.run_main(argv + extra + ['--activate'])
+            self.assertEqual((result['format'], result['existing_installation'],
+                              result['remote_key_decryption_verified']),
+                             ('compact' if compact else 'full', True, False))
+            config = self.installed_config(layout)
+            refreshed = {'age', 'git', 'health_file', 'vault_uid', 'vault_gid'}
+            added = {'notify_argv'} if platform == 'darwin' else set()
+            self.assertEqual(set(config), set(prior) | added)
+            self.assertEqual({k: config[k] for k in set(prior) - refreshed},
+                             {k: prior[k] for k in set(prior) - refreshed})
+            self.assertEqual(config['age'], str(layout.prefix / 'age'))
+            # No key generation, key copy, remote provisioning or host key change.
+            self.assertFalse({'age-keygen', 'ssh-keygen', 'sudo', 'age'} & set(self.programs()))
+            self.assertFalse([p for p in self.writes if Path(p).parent == layout.keys])
+            mirrors = [c for c in self.commands if Path(c[0]).name == 'env']
+            self.assertEqual(len(mirrors), 1)
+            self.assertIn('GIT_SSH_COMMAND=' + prior['ssh_command'], mirrors[0])
+            self.assertEqual(mirrors[0][-4:], ['ls-remote', '--', TARGET, 'refs/heads/main'])
+
+    def test_linux_compact_rerun_preserves_every_setting(self):
+        self.check_preserved('linux', True)
+
+    def test_macos_compact_rerun_preserves_every_setting(self):
+        self.check_preserved('darwin', True)
+
+    def test_linux_full_rerun_preserves_historical_access(self):
+        self.check_preserved('linux', False)
+
+    def test_macos_full_rerun_preserves_historical_access(self):
+        self.check_preserved('darwin', False)
+
+    def test_ambiguous_transitions_are_refused_before_changes(self):
+        argv, layout = self.route('linux')
+        archive = str(layout.state / 'compact')
+        self.existing(layout, compact=False)
+        self.assert_refused(argv + ['--compact-archive', archive], 'never changes the format')
+        other = argv[:argv.index('--remote-repo') + 1] + ['/srv/other.git'] + argv[argv.index('--remote-repo') + 2:]
+        self.assert_refused(other, 'never changes the mirror')
+        self.existing(layout)
+        self.assert_refused(other, 'never changes the mirror')
+        self.assert_refused(argv + ['--compact-archive', str(layout.state / 'elsewhere')], 'never moves it')
+        cases = ((dict(compact_remote='operator@backup-host:/srv/new.git'), 'never changes the mirror'),
+                 (dict(remote=TARGET), 'different from remote'),
+                 (dict(compact_remote=None), 'lacks its mirror|never changes the mirror'),
+                 (dict(recipient=None), 'lacks its mirror or recipient'),
+                 (dict(state='/elsewhere/state'), 'different state'),
+                 (dict(vault='/elsewhere/vault'), 'different vault'),
+                 (dict(compact_archive=str(layout.state / 'history')), 'own directory'),
+                 (dict(compact_archive=7), 'absolute'),
+                 (dict(compact_push_batch_bytes=0), 'invalid compact_push_batch_bytes'),
+                 (dict(compact_memory_limit_bytes='1'), 'invalid compact_memory_limit_bytes'),
+                 (dict(min_change_interval_seconds=-1), 'invalid min_change_interval_seconds'),
+                 (dict(compact_archive=None), 'compact_remote without compact_archive'))
+        for changes, pattern in cases:
+            with self.subTest(changes=changes):
+                self.existing(layout, **changes)
+                self.assert_refused(argv, pattern)
+        for text in ('not json', '[]'):
+            layout.config.write_text(text)
+            self.assert_refused(argv, 'not a JSON object')
+        self.existing(layout)
+        self.unreadable_mirror = True
+        self.assert_refused(argv, 'nothing was changed', allowed=('env',))
+
+    def test_macos_rerun_without_activate_does_not_restore_a_removed_daemon(self):
+        argv, layout = self.route('darwin')
+        self.existing(layout)
+        daemon = self.root / 'launchd/com.djbclark.sudo-secretspec-backup.plist'
+        self.assertFalse(self.run_main(argv)['activated'])
+        self.assertNotIn(str(daemon), self.writes)
+        daemon.write_text('installed')
+        self.forget()
+        self.run_main(argv)
+        self.assertIn(str(daemon), self.writes)
+
+
+@unittest.skipUnless(shutil.which('age') and shutil.which('age-keygen'), 'age executables required')
+class InstalledConfigurationRestoreTests(CompactSandbox):
+    """The configuration each route writes captures, mirrors and restores real data.
+
+    Only what stands for the outside world is substituted: the programs, the
+    recovery key pair and a local bare repository in place of the SSH mirror.
+    """
+
+    def vault_fixture(self, vault):
+        vault.mkdir(mode=0o700)
+        (vault / 'secretspec.toml').write_text('[profiles.default]\nSYNTHETIC = {}\n')
+        import sqlite3
+        with contextlib.closing(sqlite3.connect(vault / 'secrets.db')) as db, db:
+            db.execute('CREATE TABLE secrets (name TEXT, value BLOB)')
+            db.execute("INSERT INTO secrets VALUES ('SYNTHETIC', x'00ff')")
+        audit_fixture(vault / 'broker-audit.sqlite3')
+        with contextlib.closing(sqlite3.connect(vault / 'broker-history.sqlite3')) as db, db:
+            db.execute('CREATE TABLE history (v)')
+
+    def usable(self, layout, mirror, identity, recipient):
+        config = self.installed_config(layout)
+        config.pop('notify_argv', None)
+        for key in ('remote', 'compact_remote'):
+            if key in config:
+                self.assertEqual(config[key], TARGET)
+                config[key] = str(mirror)
+        config.update(age=shutil.which('age'), git=shutil.which('git'), identity=str(identity),
+                      recipient=recipient, min_free_bytes=0)
+        return config
+
+    def round_trip(self, platform, compact):
+        argv, layout = self.route(platform)
+        self.root.joinpath('run').mkdir(exist_ok=True)
+        extra = ['--compact-archive', str(layout.state / 'compact')] if compact else []
+        self.run_main(argv + extra)
+        layout.health.parent.mkdir(parents=True, exist_ok=True)
+        (self.root / 'synthetic keys').mkdir(mode=0o700)
+        identity = self.root / 'synthetic keys/identity'
+        subprocess.run(['age-keygen', '-o', str(identity)], check=True, capture_output=True)
+        recipient = subprocess.check_output(['age-keygen', '-y', str(identity)]).decode().strip()
+        mirror = self.root / 'mirror.git'
+        subprocess.run(['git', 'init', '-q', '--bare', '--initial-branch=main', str(mirror)], check=True)
+        self.vault_fixture(layout.vault)
+        original = (layout.vault / 'secretspec.toml').read_bytes()
+
+        def capture():
+            self.geteuid.side_effect = REAL_GETEUID
+            try:
+                config = self.usable(layout, mirror, identity, recipient)
+                with patch.object(backup.syslog, 'syslog'), contextlib.redirect_stdout(io.StringIO()):
+                    instance = backup.Backup(config)
+                    self.assertTrue(instance.once(), instance.status)
+                self.assertEqual(instance.status['mirrored_commit'], instance.status['commit'])
+                return config, instance.status['commit']
+            finally:
+                self.geteuid.side_effect = None
+
+        _, first = capture()
+        self.assertEqual((layout.state / 'compact').is_dir(), compact)
+        self.assertEqual((layout.state / 'history').is_dir(), not compact)
+        # A rerun (a package upgrade) keeps earlier points restorable.
+        self.run_main(argv)
+        (layout.vault / 'secretspec.toml').write_text('# changed\n')
+        append_event(layout.vault / 'broker-audit.sqlite3', 'attempt', '11111111-1111-4111-8111-111111111111')
+        append_event(layout.vault / 'broker-audit.sqlite3', 'success', '11111111-1111-4111-8111-111111111111')
+        config, second = capture()
+        self.assertNotEqual(first, second)
+        self.geteuid.side_effect = REAL_GETEUID
+        for number, (commit, expected) in enumerate(((first, original), (second, b'# changed\n'))):
+            destination = self.root / ('restored %d' % number)
+            with contextlib.redirect_stdout(io.StringIO()):
+                backup.restore_revision(config, commit, destination)
+            self.assertEqual((destination / 'secretspec.toml').read_bytes(), expected)
+        self.geteuid.side_effect = None
+
+    def test_linux_compact(self):
+        self.round_trip('linux', True)
+
+    def test_macos_compact(self):
+        self.round_trip('darwin', True)
+
+    def test_linux_full(self):
+        self.round_trip('linux', False)
+
+    def test_macos_full(self):
+        self.round_trip('darwin', False)
+
+
+class DedicatedMirrorTests(unittest.TestCase):
+    def remote(self, home, repo, **fields):
+        data = json.dumps(dict(repo=str(repo), recovery_key='synthetic-recovery-key\n',
+                               ssh_public='ssh-ed25519 synthetic-public-key fixture', **fields)).encode()
+        return subprocess.run([sys.executable, '-c', install.REMOTE_SETUP], input=data,
+                              capture_output=True, env=dict(os.environ, HOME=str(home)))
+
+    def test_check_only_changes_nothing_and_history_is_never_adopted(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / 'home'
+            home.mkdir()
+            repo = Path(tmp) / 'compact mirror.git'
+
+            def check():
+                result = self.remote(home, repo, dedicated=True, check_only=True)
+                self.assertEqual(result.returncode, 0, result.stderr.decode())
+                self.assertFalse((home / '.config').exists() or (home / '.ssh').exists())
+                return json.loads(result.stdout)
+
+            self.assertEqual(check(), {'unused': True, 'recovery_key': False})
+            self.assertFalse(repo.exists())
+            repo.mkdir()
+            self.assertFalse(check()['unused'])
+            subprocess.run(['git', 'init', '-q', '--bare', str(repo)], check=True)
+            self.assertTrue(check()['unused'])
+            env = dict(os.environ, GIT_AUTHOR_NAME='f', GIT_AUTHOR_EMAIL='f@localhost',
+                       GIT_COMMITTER_NAME='f', GIT_COMMITTER_EMAIL='f@localhost')
+            git = ['git', '--git-dir', str(repo)]
+            tree = subprocess.check_output(git + ['mktree'], input=b'', env=env).strip().decode()
+            commit = subprocess.check_output(git + ['commit-tree', tree, '-m', 'old'], env=env).strip().decode()
+            subprocess.run(git + ['update-ref', 'refs/heads/main', commit], check=True)
+            self.assertFalse(check()['unused'])
+            refused = self.remote(home, repo, dedicated=True)
+            self.assertNotEqual(refused.returncode, 0)
+            self.assertIn(b'new or empty bare', refused.stderr)
+            self.assertFalse((home / '.config').exists() or (home / '.ssh').exists())
+            # An interrupted first install leaves an empty mirror which a retry accepts.
+            fresh = Path(tmp) / 'second.git'
+            for _ in range(2):
+                self.assertEqual(self.remote(home, fresh, dedicated=True).returncode, 0)
+
 
 class ForcedCommandTests(unittest.TestCase):
     NAMES = ('history.git', 'history with spaces.git', "operator's history.git", 'history!.git')

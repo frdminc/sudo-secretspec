@@ -42,15 +42,42 @@ Package installation only ships files. It never edits sudoers, creates recovery
 keys, enables services, or provisions a remote repository. Review the shipped
 installer and choose an SSH destination before running setup explicitly:
 
+**New installations should use the [compact archive](#compact-archive-0211-sudo11)
+(0.21.1-sudo.11+)**, which stores only the changed pages of each point instead of
+a full copy of the vault. Name a new local directory with `--compact-archive` and
+a new, empty repository with `--remote-repo`:
+
 ```bash
 # macOS; replace the operator, host, and remote path with your own values.
-# Backup setup requires 0.21.1-sudo.6+ and administrator authentication.
+# --compact-archive requires 0.21.1-sudo.11+; setup needs administrator authentication.
 sudo /usr/bin/python3 "$(brew --prefix sudo-secretspec)/share/sudo-secretspec/backup/install.py" \
   --operator YOUR_LOCAL_USER \
   --remote-host YOUR_BACKUP_HOST \
-  --remote-repo /absolute/path/to/sudo-secretspec-history.git \
+  --remote-repo /absolute/path/to/sudo-secretspec-compact.git \
+  --compact-archive /var/db/sudo-secretspec-backup/compact \
   --activate
 ```
+
+Without `--compact-archive` a first installation uses the full format.
+
+### Running the installer again (0.21.1-sudo.11+)
+
+Run it again with the same `--operator`, `--remote-host` and `--remote-repo` to
+upgrade the helpers. A rerun keeps the format, archive, mirror, recipient, SSH
+command and other settings in the protected configuration. It creates no keys,
+copies none to the mirror, changes nothing on the mirror or in the pinned host
+keys, and starts the service only with `--activate`. Before changing anything it
+reads the configured mirror with the installed key, and it refuses a different
+mirror, a different or newly added `--compact-archive`, other vault or state
+directories, and a damaged configuration. After a migration, pass the compact
+mirror (`compact_remote`) as `--remote-repo`. Repair a changed host key or
+mirror access yourself before rerunning.
+
+The compact archive directory must not exist yet (or be empty and owner-only),
+sit in the backup state directory or under a root-owned parent, and stay apart
+from the vault, keys, helpers, original history and temporary or system
+directories. A first compact installation refuses a mirror that already holds
+history, and a host that has history but no configuration.
 
 The operator must already be able to authenticate to the remote host using SSH,
 independently of credentials held in the vault being backed up. Verify the SSH
@@ -75,13 +102,18 @@ Installed macOS paths (0.21.1-sudo.6+):
 **Debian and Ubuntu with systemd.** Install the fork’s Debian package, provision the broker, and confirm that the backup operator can reach the mirror over SSH using a verified host key. Review the backup installer from the package. Run it explicitly to provision the encrypted history and start the backup service.
 
 ```sh
+# New installation, compact format (--compact-archive requires 0.21.1-sudo.11+).
 sudo /usr/bin/python3 -I /usr/lib/sudo-secretspec/installer/share/sudo-secretspec/backup/install.py \
   --operator YOUR_LOCAL_USER --remote-host YOUR_BACKUP_HOST \
-  --remote-repo /absolute/path/to/vault.git --activate
+  --remote-repo /absolute/path/to/vault-compact.git \
+  --compact-archive /var/lib/sudo-secretspec-backup/compact --activate
 sudo-secretspec backup status
 ```
 
-**NixOS.** Use the fork’s flake module. Provision a protected recovery identity outside the Nix store and an append-only bare Git mirror. Set `services.sudo-secretspec.backup.enable` and `services.sudo-secretspec.backup.remote`, and configure the runtime key and known-hosts paths for the chosen mirror. The module builds the protected configuration at runtime. [Module options](../nix/backup.nix)
+See [running the installer again](#running-the-installer-again-0211-sudo11)
+before an upgrade.
+
+**NixOS.** Use the fork’s flake module. Provision a protected recovery identity outside the Nix store and an append-only bare Git mirror. Set `services.sudo-secretspec.backup.enable`, and configure the runtime key and known-hosts paths for the chosen mirror. For a new installation (0.21.1-sudo.11+) set `backup.compact.archive` and `backup.compact.remote` (a new, empty mirror) and leave `backup.remote` unset; the full format uses `backup.remote` alone. The module builds the protected configuration at runtime. [Module options](../nix/backup.nix)
 
 **Mirror resource use (next downstream release after .10).** Each changed capture still appends an encrypted snapshot. The helper streams large ciphertexts, disables Git delta search and uses one pack thread. On a command timeout or service stop it kills the command’s local process group. After a failed push the running watcher continues local captures and waits five minutes before another mirror attempt. The watcher catches up one snapshot per push, verifies the remote ref, then schedules another attempt after five seconds while behind. Health continues to report the mirror as stale until it reaches the current local commit. A link too slow to deliver even one snapshot within the 60-second push timeout still needs attention. Check `mirror_error` and the last verified mirror time before relying on the remote copy.
 
@@ -137,8 +169,25 @@ per point: the file list and metadata, the original backup manifest and the
 changed 4 KiB pages of every file. A segment is one xz stream (Python's built-in
 `lzma`) encrypted with `age`. No other library or interpreter is needed.
 
-It is off until the protected configuration names it. Package setup does not set
-these keys.
+It is off until the protected configuration names it. Installing the package never
+sets these keys. A first setup does with `--compact-archive` or the NixOS
+`backup.compact` options (0.21.1-sudo.11+); an existing full-format host changes
+only through the migration below.
+
+NixOS options (0.21.1-sudo.11+), under `services.sudo-secretspec.backup`:
+
+```nix
+# 0.21.1-sudo.11+
+compact.archive = "/var/lib/sudo-secretspec-backup/compact";
+compact.remote = "backup@mirror.example.net:/srv/backup/vault-compact.git";
+# optional: compact.pushBatchBytes, compact.memoryLimitBytes, minChangeIntervalSeconds
+```
+
+On a NixOS host with full-format history, keep `remote`, run `compact-migrate`
+first (`systemctl cat sudo-secretspec-backup.service` shows the interpreter,
+helper and `--config` path to use), then add the `compact` options and rebuild.
+Without a completed migration in that directory the configuration unit fails and
+backups stay stopped until the options are removed or the migration is finished.
 
 | Key (0.21.1-sudo.11+) | Meaning | Default |
 |---|---|---|

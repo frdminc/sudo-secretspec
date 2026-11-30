@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- Backup setup can start new installations in the compact format
+  (0.21.1-sudo.11+): `install.py --compact-archive` on macOS, Debian and Ubuntu,
+  and `services.sudo-secretspec.backup.compact` on NixOS. Running the installer
+  again now keeps the existing format, keys, mirror and settings, makes no change
+  on the mirror, and refuses a different destination before changing anything.
+  On NixOS a host with full-format history must complete `compact-migrate` before
+  the compact options take effect.
 - Vault backups have an optional compact archive (downstream 0.21.1-sudo.11+).
   Each recovery point stores only the changed pages, compressed and encrypted to
   the recovery recipient. New commands migrate the existing history into a new
