@@ -44,7 +44,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends clang libbpf-dev linux-libc-dev
           python -m pip install pytest
           python -m pytest -q \
-            tests/sudo_packaging/test_release.py::test_linux_artifact_script_builds_media_for_the_current_upstream_base \
+            tests/sudo_packaging/test_release.py \
             tests/sudo_packaging/test_apt_repository.py::test_good_package \
             tests/sudo_packaging/test_apt_repository.py::test_new_package_requires_the_collectors_parser
 
