@@ -1,0 +1,94 @@
+# Throwaway qualification of the credential helper links. Never merge this file.
+name: Qualify helper links
+
+on:
+  push:
+    branches: ['ci/qualify-helper-aliases']
+
+permissions:
+  contents: read
+
+jobs:
+  brew:
+    runs-on: xcode-27
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Bottle and test the formula built from this commit
+        run: |
+          set -euo pipefail
+          export HOMEBREW_NO_AUTO_UPDATE=1
+          git archive --format=tar.gz --prefix=src/ -o "$RUNNER_TEMP/src.tar.gz" HEAD
+          sha="$(shasum -a 256 "$RUNNER_TEMP/src.tar.gz" | cut -d' ' -f1)"
+          brew tap-new qa/helpers
+          formula="$(brew --repository qa/helpers)/Formula/sudo-secretspec.rb"
+          cp packaging/homebrew/sudo-secretspec.rb "$formula"
+          python3 -I - "$formula" "$RUNNER_TEMP/src.tar.gz" "$sha" <<'PY'
+          import sys
+          from pathlib import Path
+
+          sys.path.insert(0, "packaging")
+          import release
+
+          path, archive, sha = sys.argv[1:]
+          formula = Path(path)
+          release.rewrite_formula(formula, release.parse_release("0.21.1-sudo.12"), sha)
+          lines = formula.read_text().splitlines(keepends=True)
+          lines = [f'  url "file://{archive}"\n' if line.startswith('  url "') else line for line in lines]
+          formula.write_text("".join(lines))
+          PY
+          brew install --build-bottle --verbose qa/helpers/sudo-secretspec
+          brew test qa/helpers/sudo-secretspec
+          keg="$(brew --cellar)/sudo-secretspec/0.21.1-sudo.12"
+          ls -l "$keg/bin" "$keg/libexec"
+          stat -f 'size %z %N' "$keg/bin/secretspec" "$keg/libexec/sudo-secretspec"
+          for helper in git-credential-secretspec docker-credential-secretspec; do
+            test "$(readlink "$keg/bin/$helper")" = secretspec
+            test "$("$(brew --prefix)/bin/$helper" --version)" = "$helper 0.21.1-sudo.12"
+            test "$(PATH="$(brew --prefix)/bin:$PATH" "$helper" --version)" = "$helper 0.21.1-sudo.12"
+          done
+          du -sk "$keg"
+          mkdir "$RUNNER_TEMP/bottle"
+          cd "$RUNNER_TEMP/bottle"
+          brew bottle --json qa/helpers/sudo-secretspec
+          cp "$formula" .
+          ls -l
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: helper-bottle
+          path: ${{ runner.temp }}/bottle/*
+          if-no-files-found: error
+
+  nix:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Install Nix
+        run: |
+          set -euo pipefail
+          curl --proto '=https' --tlsv1.2 -sSf -L https://install.determinate.systems/nix -o /tmp/nix-install.sh
+          sh /tmp/nix-install.sh install --no-confirm \
+            --extra-conf "experimental-features = nix-command flakes"
+          printf '%s\n' "/nix/var/nix/profiles/default/bin" >> "$GITHUB_PATH"
+      - name: Build the engine package and check its layout
+        run: |
+          set -euo pipefail
+          . /nix/var/nix/profiles/default/etc/profile.d/nix-daemon.sh
+          nix build -L '.#secretspec'
+          ls -l result/bin
+          stat -c 'size %s %n' result/bin/secretspec
+          for helper in git-credential-secretspec docker-credential-secretspec; do
+            test "$(readlink "result/bin/$helper")" = secretspec
+            test "$("result/bin/$helper" --version)" = "$helper 0.21.1-sudo.12"
+            test "$(PATH="$PWD/result/bin:$PATH" "$helper" --version)" = "$helper 0.21.1-sudo.12"
+          done
+          nix path-info -S ./result

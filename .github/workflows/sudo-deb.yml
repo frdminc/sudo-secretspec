@@ -95,6 +95,7 @@ jobs:
           SOURCE_DATE_EPOCH=$(git show -s --format=%ct HEAD)
           export SOURCE_DATE_EPOCH
           bash packaging/build-deb.sh target/release/secretspec target/release/sudo-secretspec "$version" "$RUNNER_TEMP/debs"
+          stat -c 'size %s %n' target/release/secretspec target/release/git-credential-secretspec target/release/docker-credential-secretspec
           cd "$RUNNER_TEMP/debs"
           sha256sum --check ./*.sha256
           apt-get install -y --no-install-recommends ./*.deb
