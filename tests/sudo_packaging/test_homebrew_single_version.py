@@ -386,7 +386,7 @@ def test_unsupported_installed_state_changes_nothing(
 
 @pytest.mark.skipif(os.geteuid() == 0, reason="Homebrew intentionally refuses root")
 def test_source_request_does_not_accept_an_existing_bottle(installation):
-    root, env = installation
+    _root, env = installation
     first = run(env)
     assert "(release bottle)" in first.stdout, first.stdout
     out = run(env, "--build-from-source")
