@@ -138,17 +138,17 @@ jobs:
           args: >-
             --release --out ${{ github.workspace }}/wheelhouse
             ${{ matrix.freethreaded && format('--interpreter {0}', steps.python.outputs.python-path) || '' }}
-      - name: Load the installed Windows wheel
-        if: runner.os == 'Windows'
+      - name: Load the installed native wheel
         shell: pwsh
         env:
           WHEEL_PYTHON: ${{ steps.python.outputs.python-path }}
+          FREE_THREADED: ${{ matrix.freethreaded && 'yes' || 'no' }}
         run: |
           $wheels = @(Get-ChildItem wheelhouse -Filter '*.whl')
           if ($wheels.Count -ne 1) { throw "Expected exactly one wheel" }
           & $env:WHEEL_PYTHON -m pip install --no-index --no-deps $wheels[0].FullName
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & $env:WHEEL_PYTHON -I -c "from secretspec._native import abi_version; assert abi_version()"
+          & $env:WHEEL_PYTHON -I -c "import os, sys; from importlib.metadata import version; from secretspec._native import abi_version; assert abi_version() == version('secretspec'); assert os.environ['FREE_THREADED'] != 'yes' or not sys._is_gil_enabled()"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: wheels-${{ matrix.target }}${{ matrix.freethreaded && '-freethreaded' || '' }}
