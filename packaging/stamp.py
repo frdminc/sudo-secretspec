@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import argparse
 import importlib.util
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -33,6 +34,15 @@ STAMP_SITES = {
     Path("secretspec-derive/Cargo.toml"): 1,
     Path("sudo-secretspec-cli/Cargo.toml"): 1,
 }
+
+
+PYTHON_STAMP_SITES = (
+    Path("secretspec-py/Cargo.toml"),
+    Path("secretspec-py/pyproject.toml"),
+)
+PYTHON_VERSION = re.compile(
+    r'(?m)(?<=^version = ")[0-9]+\.[0-9]+\.[0-9]+\+sudo\.[0-9]+(?="$)'
+)
 
 
 def load_release_module():
@@ -57,21 +67,29 @@ def main(argv: list[str] | None = None) -> int:
     release = load_release_module()
     target = release.parse_release(args.version).version
 
-    changed: list[str] = []
-    for relpath, expected in STAMP_SITES.items():
+    # The Python wheel and its native extension use a PEP 440 local version.
+    # Keep the upstream base and downstream serial identical in both manifests.
+    sites = [
+        (p, count, release.ANY_VERSION_RE, target) for p, count in STAMP_SITES.items()
+    ]
+    python_version = target.replace("-", "+", 1)
+    sites.extend((p, 1, PYTHON_VERSION, python_version) for p in PYTHON_STAMP_SITES)
+    changes = {}
+    for relpath, expected, pattern, version in sites:
         path = ROOT / relpath
         text = path.read_text(encoding="utf-8")
-        found = release.ANY_VERSION_RE.findall(text)
+        found = pattern.findall(text)
         if len(found) != expected:
             raise release.ReleaseError(
                 f"expected {expected} downstream version references in "
                 f"{relpath}, found {len(found)}; update STAMP_SITES if a "
                 "site was legitimately added or removed"
             )
-        if all(value == target for value in found):
-            continue
-        path.write_text(release.ANY_VERSION_RE.sub(target, text), encoding="utf-8")
-        changed.append(str(relpath))
+        if any(value != version for value in found):
+            changes[path] = pattern.sub(version, text)
+
+    for path, text in changes.items():
+        path.write_text(text, encoding="utf-8")
 
     subprocess.run(
         ["cargo", "metadata", "--format-version", "1"],
@@ -86,8 +104,9 @@ def main(argv: list[str] | None = None) -> int:
         stdout=subprocess.DEVNULL,
     )
 
-    if changed:
-        print(f"stamped {target}: {', '.join(changed)} (+ Cargo.lock)")
+    if changes:
+        changed = ", ".join(str(path.relative_to(ROOT)) for path in changes)
+        print(f"stamped {target}: {changed} (+ Cargo.lock)")
     else:
         print(f"already stamped {target}; nothing to do")
     return 0

@@ -59,6 +59,33 @@ def workspace_release(release):
     return release.parse_release(match.group(1))
 
 
+def test_python_manifests_follow_the_downstream_release_stamp(
+    tmp_path, monkeypatch, release, cut
+):
+    spec = importlib.util.spec_from_file_location(
+        "stamp", ROOT / "packaging" / "stamp.py"
+    )
+    assert spec and spec.loader
+    stamp = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(stamp)
+    for relpath in (*stamp.STAMP_SITES, *stamp.PYTHON_STAMP_SITES):
+        dest = tmp_path / relpath
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes((ROOT / relpath).read_bytes())
+    monkeypatch.setattr(stamp, "ROOT", tmp_path)
+    monkeypatch.setattr(stamp, "load_release_module", lambda: release)
+    monkeypatch.setattr(stamp.subprocess, "run", lambda *a, **kw: None)
+    for serial in (cut.serial, cut.serial + 1, cut.serial + 1):
+        version = f"{release.UPSTREAM_VERSION}-sudo.{serial}"
+        assert stamp.main(["--version", version]) == 0
+        assert f'version = "{version}"' in (tmp_path / "Cargo.toml").read_text()
+        for relpath in ("secretspec-py/Cargo.toml", "secretspec-py/pyproject.toml"):
+            assert (
+                f'version = "{release.UPSTREAM_VERSION}+sudo.{serial}"'
+                in (tmp_path / relpath).read_text()
+            )
+
+
 # The git half of a passing preflight; each test supplies its own `gh` response.
 PREFLIGHT_GIT_OUTPUTS = {
     ("git", "status", "--porcelain"): "",

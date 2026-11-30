@@ -1,10 +1,10 @@
 # sudo-secretspec downstream packaging
 
-Downstream releases are built from upstream SecretSpec `0.21.1` and stamp the
-whole workspace — including the `secretspec` crate — with a downstream version
-of the form `0.21.1-sudo.N`. `release.py` verifies both halves: that the
-upstream tag it descends from carries `version = "0.21.1"`, and that this tree's
-root `Cargo.toml` carries the downstream version being cut.
+The downstream workspace uses `0.21.1-sudo.N` for releases based on upstream
+SecretSpec `0.21.1`. The Python SDK and its native extension use the matching
+PEP 440 local version `0.21.1+sudo.N`. The release stamp updates both Python
+manifests alongside the workspace. The release driver checks the upstream tag
+and the stamped workspace version before publishing.
 
 - Tag: `v0.21.1-sudo.N`
 - Release title: `SecretSpec 0.21.1 — sudo-secretspec downstream N`
