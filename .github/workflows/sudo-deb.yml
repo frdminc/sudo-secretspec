@@ -37,14 +37,17 @@ jobs:
       - name: Install Debian build dependencies
         run: |
           apt-get update -qq
-          apt-get install -y --no-install-recommends build-essential ca-certificates clang cmake curl git apt-utils gnupg gpgv pkg-config libsqlite3-dev libssl-dev libbpf-dev linux-libc-dev python3
+          apt-get install -y --no-install-recommends build-essential ca-certificates clang cmake curl git apt-utils gnupg gpgv pkg-config libsqlite3-dev libssl-dev libbpf-dev linux-libc-dev python3 python3-pytest
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
+      - name: Check the standalone x86_64 installer media on this architecture
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          python3 -m pytest -q tests/sudo_packaging/test_release.py::test_linux_artifact_script_builds_media_for_the_current_upstream_base
       - name: Build native engine and broker
         run: |
           set -euo pipefail
-          git config --global --add safe.directory "$GITHUB_WORKSPACE"
           curl --proto '=https' --tlsv1.2 -fsSL https://sh.rustup.rs -o /tmp/install-rustup
           sh /tmp/install-rustup -y --profile minimal --default-toolchain none
           source "$HOME/.cargo/env"

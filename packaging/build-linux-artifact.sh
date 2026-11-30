@@ -1,6 +1,11 @@
 #!/usr/bin/env bash
 # Run with GNU tar inside Debian 12; the payload is installer media, not an install.
 set -euo pipefail
+# This archive includes a native observer compiled on the build host.
+if [[ $(uname -s) != Linux || $(uname -m) != x86_64 ]]; then
+    echo 'The x86_64 Linux installer archive requires an x86_64 Linux build host.' >&2
+    exit 1
+fi
 binary=$(realpath "${1:?binary}")
 version=${2:?version}
 epoch=${3:?tag commit timestamp}
@@ -10,6 +15,11 @@ out=$(realpath -m "${4:?output directory}")
 [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+-sudo\.[1-9][0-9]*$ ]]
 [[ $epoch =~ ^[0-9]+$ ]]
 root=$(git rev-parse --show-toplevel)
+header=$(LC_ALL=C readelf -h "$binary")
+if ! grep -Eq 'Machine:[[:space:]]+Advanced Micro Devices X86-64[[:space:]]*$' <<< "$header"; then
+    echo 'The broker binary must be an x86_64 ELF executable.' >&2
+    exit 1
+fi
 name="sudo-secretspec-$version-x86_64-unknown-linux-gnu"
 mkdir -p "$out"
 work=$(mktemp -d)

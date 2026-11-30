@@ -3645,47 +3645,12 @@ def test_linux_verification_is_required_independently_of_homebrew(
     assert seen == ["linux"]
 
 
-def _gnu_tool_dir(tmp_path: Path) -> Path | None:
-    """A PATH directory of GNU tools (tar, realpath, install, sha256sum).
-
-    The artifact script targets Debian's coreutils; macOS ships BSD variants
-    that lack `realpath -m`, `install -D` and `tar --sort`, whose GNU builds are
-    `g`-prefixed under Homebrew.
-    """
-    import shutil
-
-    shim = tmp_path / "gnu-bin"
-    shim.mkdir()
-    for tool in ("tar", "realpath", "install", "sha256sum"):
-        for candidate in (tool, f"g{tool}"):
-            found = shutil.which(candidate)
-            if (
-                found
-                and "GNU"
-                in subprocess.run(
-                    [found, "--version"], check=False, capture_output=True, text=True
-                ).stdout
-            ):
-                (shim / tool).symlink_to(found)
-                break
-        else:
-            return None
-    return shim
-
-
 def test_linux_artifact_script_builds_media_for_the_current_upstream_base(tmp_path):
     # The script runs only inside a tag build, so a version-shape check left on
     # an old base failed every release of a re-based fork (it pinned 0.19.1
     # after the base moved to 0.21.1) with nothing exercising it beforehand.
-    shim = _gnu_tool_dir(tmp_path)
-    if shim is None:
-        pytest.skip(
-            "needs GNU tar/realpath/install/sha256sum; the debian CI job runs the script itself"
-        )
     base = load_release().UPSTREAM_VERSION
-    binary = tmp_path / "bin"
-    binary.write_bytes(b"\x7fELF fake")
-    env = {**os.environ, "PATH": f"{shim}:{os.environ['PATH']}"}
+    binary = Path("/bin/true")  # Small native ELF fixture on Linux.
     script = ROOT / "packaging" / "build-linux-artifact.sh"
     out = tmp_path / "out"
 
@@ -3694,13 +3659,17 @@ def test_linux_artifact_script_builds_media_for_the_current_upstream_base(tmp_pa
             ["bash", str(script), str(binary), version, "1700000000", str(out)],
             check=False,
             cwd=ROOT,
-            env=env,
             capture_output=True,
             text=True,
         )
 
     # This checkout's script builds new tags, so its output is the .10+ layout.
     ok = build(f"{base}-sudo.10")
+    if sys.platform != "linux" or os.uname().machine != "x86_64":
+        assert ok.returncode != 0
+        assert "requires an x86_64 Linux build host" in ok.stderr
+        assert not out.exists()
+        return
     assert ok.returncode == 0, ok.stderr
     tarball = out / f"sudo-secretspec-{base}-sudo.10-x86_64-unknown-linux-gnu.tar.gz"
     release = load_release()
@@ -3713,6 +3682,13 @@ def test_linux_artifact_script_builds_media_for_the_current_upstream_base(tmp_pa
     assert (out / f"{tarball.name}.sha256").is_file()
     for bad in (f"{base}-sudo.0", f"{base}-sudo.01", f"{base}", "0.21.1-djbclark.1"):
         assert build(bad).returncode != 0, bad
+    binary = tmp_path / "wrong-architecture"
+    header = bytearray(Path("/bin/true").read_bytes())
+    header[18:20] = (183).to_bytes(2, "little")  # ELF e_machine = EM_AARCH64.
+    binary.write_bytes(header)
+    rejected = build(f"{base}-sudo.10")
+    assert rejected.returncode != 0
+    assert "broker binary must be an x86_64 ELF" in rejected.stderr
 
 
 def push_tag_blocks(text):
