@@ -15,6 +15,7 @@ import hashlib
 import io
 import json
 import lzma
+import marshal
 import os
 from pathlib import Path, PurePosixPath
 import resource
@@ -35,6 +36,9 @@ import zlib
 
 DATABASES = ('secrets.db', 'broker-audit.sqlite3', 'broker-history.sqlite3')
 REQUIRED = ('secretspec.toml', 'secrets.db', 'broker-audit.sqlite3')
+AUDIT_CACHE = 'audit-verified.json'
+AUDIT_CACHE_LIMIT = 16 * 1024 * 1024
+AUDIT_BLOCK_ROWS = 4096
 LINUX = sys.platform.startswith('linux')
 DEFAULT_CONFIG = ('/etc/sudo-secretspec-backup.json' if LINUX
                   else '/usr/local/etc/sudo-secretspec-backup.json')
@@ -128,6 +132,9 @@ def digest(path):
         for chunk in iter(lambda: src.read(1024 * 1024), b''):
             h.update(chunk)
     return h.hexdigest()
+
+
+SOURCE_DIGEST = digest(__file__)  # of the code as loaded, not as later replaced
 
 
 def secure_dir(path):
@@ -323,26 +330,116 @@ def load_audit_anchor(path):
     return anchor
 
 
-def verify_audit(path):
-    previous, sequence = '0' * 64, 0
+def rows_digest(blocks, remainder):
+    result = blocks.copy()
+    if remainder:
+        result.update(marshal.dumps(remainder, 2))
+    return result.hexdigest()
+
+
+def walk_audit(path, verified=None):
+    """One pass over the chain. None means the rows in verified did not match."""
+    previous, count, remainder = '0' * 64, 0, []
     with contextlib.closing(open_db(path)) as db:
-        db.row_factory = sqlite3.Row
-        for row in db.execute('SELECT * FROM events ORDER BY sequence'):
-            r = dict(row)
-            if r['previous_hash'] != previous or r['sequence'] != sequence + 1:
+        db.execute('BEGIN')
+        cursor = db.execute('SELECT * FROM events ORDER BY sequence')
+        columns = [column[0] for column in cursor.description]
+        # marshal version 2 encodes only types and values, never object identity.
+        blocks = hashlib.sha256(marshal.dumps(columns, 2))
+        if verified is not None:
+            while count < verified['rows']:
+                rows = cursor.fetchmany(min(AUDIT_BLOCK_ROWS, verified['rows'] - count))
+                if not rows:
+                    return None
+                count += len(rows)
+                last = rows[-1]
+                if len(rows) == AUDIT_BLOCK_ROWS:
+                    blocks.update(marshal.dumps(rows, 2))
+                else:
+                    remainder = rows
+            if rows_digest(blocks, remainder) != verified['digest']:
+                return None
+            if count:
+                previous = dict(zip(columns, last))['event_hash']
+        for row in cursor:
+            r = dict(zip(columns, row))
+            if r['previous_hash'] != previous or r['sequence'] != count + 1:
                 raise BackupError('AUDIT_CHAIN_INVALID')
-            event = {k: r[k] for k in ('actor', 'client', 'command_basename', 'operation',
-                     'phase', 'previous_hash', 'reason_sha256', 'result_code', 'sequence', 'timestamp_ns')}
-            event['names'] = json.loads(r['names_json'])
-            event['transaction'] = str(uuid.UUID(r['transaction_id']))
-            canonical = json.dumps(event, sort_keys=True, separators=(',', ':'), ensure_ascii=False)
+            try:
+                event = {k: r[k] for k in ('actor', 'client', 'command_basename', 'operation',
+                         'phase', 'previous_hash', 'reason_sha256', 'result_code', 'sequence',
+                         'timestamp_ns')}
+                event['names'] = json.loads(r['names_json'])
+                event['transaction'] = str(uuid.UUID(r['transaction_id']))
+                canonical = json.dumps(event, sort_keys=True, separators=(',', ':'), ensure_ascii=False)
+            except TypeError:  # a value of a type the broker never writes
+                raise BackupError('AUDIT_CHAIN_INVALID') from None
             expected = hashlib.sha256((previous + '\n' + canonical).encode()).hexdigest()
             if expected != r['event_hash']:
                 raise BackupError('AUDIT_CHAIN_INVALID')
-            previous, sequence = expected, r['sequence']
-    head = audit_state(path)['head']
-    if head != ([sequence, previous] if sequence else None):
+            previous, count = expected, count + 1
+            remainder.append(row)
+            if len(remainder) == AUDIT_BLOCK_ROWS:
+                blocks.update(marshal.dumps(remainder, 2))
+                remainder = []
+        heads = db.execute('SELECT sequence, event_hash FROM head').fetchall()
+    head = list(heads[0]) if heads else None
+    if len(heads) > 1 or head != ([count, previous] if count else None):
         raise BackupError('AUDIT_HEAD_INVALID')
+    return {'rows': count, 'digest': rows_digest(blocks, remainder)}
+
+
+def verify_audit(path, verified=None):
+    """Verify the audit chain and head; return a record of the rows verified.
+
+    verified is the record of an earlier successful call. Re-deriving the hashes
+    of its rows is skipped only when the same query returns exactly those rows,
+    with the same types and bytes, before any new ones. A matching head alone
+    proves nothing about them. Otherwise every row is verified again.
+    """
+    if verified is not None:
+        record = walk_audit(path, verified)
+        if record is not None:
+            return record
+    return walk_audit(path)
+
+
+def verification_key():
+    # A different verifier, interpreter or SQLite starts over.
+    return [SOURCE_DIGEST, sys.version, sqlite3.sqlite_version]
+
+
+def record_checksum(record):
+    return hashlib.sha256(json.dumps(record, sort_keys=True).encode()).hexdigest()
+
+
+def load_verification(path):
+    """The last successful capture verification, or None for anything doubtful."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        try:
+            info = os.fstat(fd)
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+                    or info.st_mode & 0o077 or info.st_size > AUDIT_CACHE_LIMIT):
+                return None
+            with os.fdopen(fd, 'rb', closefd=False) as source:
+                record = json.loads(source.read(AUDIT_CACHE_LIMIT))
+        finally:
+            os.close(fd)
+        if (record.pop('check') != record_checksum(record) or record['key'] != verification_key()
+                or type(record['rows']) is not int or record['rows'] < 0
+                or not {'file', 'state', 'digest'} <= record.keys()):
+            return None
+        return record
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
+        return None
+
+
+def save_verification(path, record):
+    record = dict(record, key=verification_key())
+    # Failing to remember a result only costs the next capture its time.
+    with contextlib.suppress(OSError):
+        atomic_json(path, dict(record, check=record_checksum(record)))
 
 
 def sqlite_copy(source, destination, deadline, credentials=None, memory_limit=512 * 1024 * 1024):
@@ -383,8 +480,13 @@ def sqlite_copy(source, destination, deadline, credentials=None, memory_limit=51
             raise BackupError('DATABASE_INTEGRITY_FAILED')
 
 
-def capture(vault, destination, credentials=None, memory_limit=512 * 1024 * 1024, historical_anchor=None):
-    """Stable capture across all DBs and files; interrupted operations fail closed."""
+def capture(vault, destination, credentials=None, memory_limit=512 * 1024 * 1024, historical_anchor=None,
+            verification=None):
+    """Stable capture across all DBs and files; interrupted operations fail closed.
+
+    verification names the private file remembering the last verified audit
+    database. Without it every capture verifies every audit row.
+    """
     vault, destination = Path(vault), Path(destination)
     before = inventory(vault)
     audit_before = audit_state(vault / 'broker-audit.sqlite3', credentials)
@@ -422,9 +524,15 @@ def capture(vault, destination, credentials=None, memory_limit=512 * 1024 * 1024
     if before != after or audit_before != audit_after:
         raise BackupError('VAULT_CHANGED_DURING_CAPTURE')
     # SQLite backup image must carry the same audit tip as the live stable view.
-    if audit_state(destination / 'broker-audit.sqlite3') != audit_before:
-        raise BackupError('AUDIT_SNAPSHOT_MISMATCH')
-    verify_audit(destination / 'broker-audit.sqlite3')
+    staged = records['broker-audit.sqlite3']['sha256']
+    known = load_verification(verification) if verification else None
+    verified = None
+    # Identical bytes verify identically, including their audit state.
+    if not known or known['file'] != staged or known['state'] != audit_before:
+        if audit_state(destination / 'broker-audit.sqlite3') != audit_before:
+            raise BackupError('AUDIT_SNAPSHOT_MISMATCH')
+        verified = dict(verify_audit(destination / 'broker-audit.sqlite3', known),
+                        file=staged, state=audit_before)
     check_historical_pending(destination / 'broker-audit.sqlite3', audit_before, historical_anchor)
     stable = {name: {k: v for k, v in info.items()
                      if k in ('uid', 'gid', 'mode', 'kind', 'sha256')}
@@ -438,6 +546,8 @@ def capture(vault, destination, credentials=None, memory_limit=512 * 1024 * 1024
     if historical_anchor is not None:
         manifest['historical_anchor'] = historical_anchor
     atomic_json(destination / 'backup-manifest.json', manifest)
+    if verification and verified:
+        save_verification(verification, verified)
     manifest['_source_inventory'] = before
     return manifest
 
@@ -459,7 +569,8 @@ def restricted_capture(cfg, image):
         credentials = (uid, gid)
     anchor = load_audit_anchor(cfg['audit_anchor']) if cfg.get('audit_anchor') else None
     return capture(cfg['vault'], image, credentials,
-                   cfg.get('snapshot_memory_limit_bytes', 512 * 1024 * 1024), historical_anchor=anchor)
+                   cfg.get('snapshot_memory_limit_bytes', 512 * 1024 * 1024), historical_anchor=anchor,
+                   verification=Path(cfg['state']) / AUDIT_CACHE)
 
 
 def git_environment(cfg):
@@ -1646,6 +1757,13 @@ def compact_migrate(cfg, destination, *, repo=None, tip=None, emit=emit_line):
         points = archive.points(head)
         if any(p.origin != revision for p, revision in zip(points, revisions)):
             raise BackupError('MIGRATION_SOURCE_MISMATCH')
+        # A tip older than what was migrated, or than an unfinished request,
+        # must not replace the record of it. Later captures have no origin.
+        recorded = (json.loads(archive.migration_path.read_text())['source_tip']
+                    if archive.migration_path.exists() else None)
+        if (any(p.origin is not None for p in points[len(revisions):])
+                or (recorded is not None and recorded not in revisions)):
+            raise BackupError('MIGRATION_SOURCE_OLDER')
         archive_id = archive.archive_id()
         # Resuming re-verifies everything already written before extending it.
         replay = CompactReplay(cfg)
@@ -1674,6 +1792,7 @@ def compact_migrate(cfg, destination, *, repo=None, tip=None, emit=emit_line):
             point = Point(number, None, number == 0, revision, archive_id)
             ciphertext, previous = archive.seal(members, point, replay.parent, previous, key,
                                                 origin, replay.files)
+            del members  # never hold two points' originals at once
             # Read back before publishing: decrypt, replay and compare originals.
             replay.apply(ciphertext, point)
             if replay.digests != {n: d for n, d in digests.items() if d is not None}:
@@ -1733,7 +1852,7 @@ def compact_verify(cfg, path, *, tip=None, source_repo=None, source_tip=None,
         replay.check_manifest()
         hashes += len(replay.digests)
         if point.number < len(revisions):
-            _, original = source.snapshot(point.origin)
+            original = source.snapshot(point.origin)[1]  # digests only; members are freed
             if replay.digests != {n: d for n, d in original.items() if d is not None}:
                 raise BackupError('COMPACT_FILE_HASH_MISMATCH')
             compared += len(replay.digests)
