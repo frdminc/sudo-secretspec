@@ -161,6 +161,7 @@ credential operations or make an otherwise healthy boundary fail:
 |---|---|
 | `BACKUP_NOT_CONFIGURED` | No protected health record exists; setup or the first backup has not completed. |
 | `BACKUP_UNHEALTHY` | The health record is invalid/unsafe, capture or replication failed, or no validated snapshot exists. |
+| `BACKUP_SCRUB_FAILED` | The compact archive failed its scheduled integrity check. Verify a restore from the other copy before upgrading or retiring backup media. |
 | `BACKUP_STALE` | No successful current-vault check within two hours, or timestamps are invalid/future-dated. |
 | `BACKUP_REPLICATION_STALE` | The mirror has not recently verified the current local backup commit. |
 | `BACKUP_HISTORICAL_UNRESOLVED` | Known interrupted attempts from an anchored offline recovery remain preserved; this alone does not make backup status fail. |
