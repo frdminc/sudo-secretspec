@@ -105,7 +105,6 @@ jobs:
             test "$("/usr/bin/$helper" --version)" = "$helper $version"
           done
           stat -c '%s %n' /usr/bin/secretspec
-          dpkg-query -W -f='installed-size-kib ${Installed-Size}\n' sudo-secretspec
           test "$(/usr/lib/sudo-secretspec/installer/libexec/sudo-secretspec --version)" = "sudo-secretspec $version"
           test ! -e /etc/sudoers.d/sudo-secretspec
           test ! -e /var/lib/sudo-secretspec
