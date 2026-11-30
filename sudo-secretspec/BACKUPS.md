@@ -375,7 +375,9 @@ sudo /usr/bin/python3 -I /usr/local/libexec/sudo-secretspec-backup/observer.py c
 The observer checks for closed rotations on startup and hourly when idle. It
 compresses one at a time in the background, spacing backlog work by at least
 one minute. A storage error appears as `incident_archive_error` in
-`health.json` and is retried after five minutes. The command above handles
+`health.json` and in the service log. Failed rotations retain their input
+and a small `*.archive-error.json` marker. After five minutes the observer
+resumes with other rotations and retries marked files in turn. The command above handles
 up to four closed JSON-lines files with XZ at preset 1. It
 checks the decompressed bytes against the original and syncs the archive before
 removing the uncompressed rotation. The observer can keep writing its current
