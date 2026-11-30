@@ -15,6 +15,7 @@ import hashlib
 import json
 import lzma
 import marshal
+import mmap
 import os
 from pathlib import Path, PurePosixPath
 import resource
@@ -1489,6 +1490,7 @@ COMPACT_FRAME = struct.Struct('>IQI')  # entry index, file offset, length
 COMPACT_PRESET = 4
 COMPACT_DECODER_MEMORY = 64 * 1024 * 1024
 COMPACT_CHUNK = 1024 * 1024
+COMPACT_MAPPED = 1024 * 1024  # larger file contents get their own mapping
 COMPACT_MEMORY_LIMIT = 1024 * 1024 * 1024
 COMPACT_MAX_ENTRIES = 65535
 COMPACT_PUSH_BYTES = 4 * 1024 * 1024
@@ -1512,6 +1514,36 @@ def memory_limit(cfg):
     return cfg.get('compact_memory_limit_bytes', COMPACT_MEMORY_LIMIT)
 
 
+def file_buffer(size):
+    """Writable zeroed bytes for one file's contents.
+
+    A large file gets a private anonymous mapping, returned to the system as
+    soon as it is dropped. macOS keeps a freed heap block resident when the
+    next request is slightly larger, as it is for each point of a growing
+    database, so the process would grow by one database per point.
+    """
+    if size < COMPACT_MAPPED:
+        return bytearray(size)
+    try:
+        return mmap.mmap(-1, size, flags=mmap.MAP_PRIVATE | mmap.MAP_ANON)
+    except OSError:
+        raise MemoryError from None
+
+
+def file_contents(path, size):
+    """Read one privately staged file of a known size into a file_buffer."""
+    data, at = file_buffer(size), 0
+    with open(path, 'rb', buffering=0) as source, memoryview(data) as view:
+        while at < size:
+            count = source.readinto(view[at:])
+            if not count:
+                break
+            at += count
+        if at != size or source.read(1):
+            raise BackupError('CAPTURE_IMAGE_CHANGED')
+    return data
+
+
 def check_member_name(name, seen_directories):
     if name == 'vault' and not seen_directories:
         return
@@ -1527,7 +1559,7 @@ def check_manifest(data, digests):
     digests maps each member name to its SHA-256, or None for a directory.
     """
     try:
-        manifest = json.loads(data)
+        manifest = json.loads(bytes(data))
         files = manifest['files']
         if manifest['format'] != 1:
             raise BackupError('UNKNOWN_BACKUP_FORMAT')
@@ -1743,7 +1775,12 @@ class CompactReplay:
         entries = header['entries']
         wanted = check_entries(entries, memory_limit(self.cfg))[0]
         if point.full:
-            self.files, self.digests = {}, {}
+            # Start from zeros in the buffers already held: new, slightly larger
+            # ones would leave the old ones resident on macOS.
+            self.digests = {}
+            for buffer in self.files.values():
+                for at in range(0, len(buffer), COMPACT_CHUNK):
+                    buffer[at:at + COMPACT_CHUNK] = bytes(min(COMPACT_CHUNK, len(buffer) - at))
         for name in set(self.files) - set(wanted):
             del self.files[name]
         touched = set()
@@ -2085,7 +2122,7 @@ def image_members(image, limit):
             total += info.st_size
             if total > limit:
                 raise BackupError('COMPACT_MEMORY_LIMIT')
-            data = path.read_bytes()
+            data = file_contents(path, info.st_size)
         else:
             raise BackupError('VAULT_SPECIAL_FILE')
         members.append(Member(name, data, stat.S_IMODE(info.st_mode), info.st_uid,
@@ -2148,7 +2185,7 @@ class LegacyHistory:
                             else:
                                 named = member.name == 'vault/backup-manifest.json'
                                 if keep or named:
-                                    data = bytearray(member.size)
+                                    data = file_buffer(member.size)
                                 sha = self.read_member(archive.extractfile(member),
                                                        member.size, data)
                                 if named:

@@ -35,6 +35,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   ones and ones below a directory others can replace are refused. Restore,
   verification and migration decrypt and read archives a block at a time, which
   sharply lowers their peak memory use.
+- Compact capture and `compact-migrate` no longer grow by about one database of
+  memory for every recovery point on macOS (0.21.1-sudo.11+). Peak memory now
+  depends on the size of the vault, not on how many points one process handles.
 - Vault backups have an optional compact archive (downstream 0.21.1-sudo.11+).
   Each recovery point stores only the changed pages, compressed and encrypted to
   the recovery recipient. New commands migrate the existing history into a new

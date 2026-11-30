@@ -313,6 +313,8 @@ checks, and keeps any historical audit anchor.
   `COMPACT_SEGMENT_MISSING`. `COMPACT_PUBLISH_FAILED` (often a full disk) is not
   retried until the next capture, and `COMPACT_REPACK_FAILED` means a published
   point could not yet be packed. `OUT_OF_MEMORY` reports a capture which ran out.
+  `CAPTURE_IMAGE_CHANGED` reports a staged copy which changed while it was read;
+  nothing is published.
 - Capture needs only the recipient. It keeps `writer-state.json` in the archive
   directory: keyed digests of each page, readable by root only and never pushed.
   If it is lost, the next point is a full one (`COMPACT_FULL_CHECKPOINT`
@@ -328,19 +330,21 @@ checks, and keeps any historical audit anchor.
 ### Memory use (0.21.1-sudo.11+)
 
 Restore and verification hold the files of one recovery point in memory and read
-everything else a block at a time. Migration holds the current and the previous
-point. Peak resident memory, including child commands, measured on twelve points
-of a synthetic 123 MiB database:
+everything else a block at a time. Capture and migration hold the current and, at
+most, the previous point, and give a large file's memory back after each point.
+Peak resident memory, including child commands, measured with a synthetic 123 MiB
+database (Linux on twelve recovery points, macOS on twenty-four):
 
 | Command | Linux | macOS |
 |---|---|---|
-| Compact restore | 189 MiB | 256 MiB |
-| `compact-verify`, with or without `--source-repo` and `--workdir` | 189 MiB | 258 MiB |
-| `compact-migrate` | 339 MiB | 1.7 GiB |
-| Original-format restore | 94 MiB | 138 MiB |
+| Compact restore | 189 MiB | 257 MiB |
+| `compact-verify`, with or without `--source-repo` and `--workdir` | 189 MiB | 259 MiB |
+| `compact-migrate` | 339 MiB | 454 MiB |
+| Compact capture, repeated in one process | not measured | 516 MiB |
+| Original-format restore | 94 MiB | 140 MiB |
 
-Expect these to grow with the size of a point. On macOS, allow well over ten
-times the vault size for migration.
+Expect these to grow with the size of a point, not with the number of points.
+Allow about five times the vault size for migration and capture on macOS.
 
 ## Isolated recovery (0.21.1-sudo.6+)
 

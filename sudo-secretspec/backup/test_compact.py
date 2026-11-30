@@ -3,6 +3,7 @@ import contextlib
 import hashlib
 import io
 import json
+import mmap
 import os
 from pathlib import Path
 import shutil
@@ -979,6 +980,10 @@ class BoundedMemoryTests(CompactCase):
             tracemalloc.stop()
 
     def test_verify_and_restore_hold_one_copy_of_a_point(self):
+        # tracemalloc cannot see mappings, so keep every buffer on the heap here.
+        heap = patch.object(backup, 'COMPACT_MAPPED', 1 << 62)
+        heap.start()
+        self.addCleanup(heap.stop)
         (self.vault / 'large.bin').write_bytes(os.urandom(self.SIZE))
         commits = self.legacy(2)
         self.migrate()
@@ -992,6 +997,70 @@ class BoundedMemoryTests(CompactCase):
         self.assertLess(hashed, self.ALLOWANCE)
         restored = self.peak(lambda: self.restore(commits[-1], archive=self.archive))
         self.assertLess(restored, 2 * self.SIZE + self.ALLOWANCE)
+
+
+class MappedBufferTests(CompactCase):
+    """Large file contents live in mappings, which a long process gives back."""
+    def setUp(self):
+        super().setUp()
+        mapped = patch.object(backup, 'COMPACT_MAPPED', 8192)
+        mapped.start()
+        self.addCleanup(mapped.stop)
+
+    def test_only_large_buffers_are_mapped(self):
+        self.assertIsInstance(backup.file_buffer(8192), mmap.mmap)
+        self.assertIsInstance(backup.file_buffer(8191), bytearray)
+        self.assertIsInstance(backup.file_buffer(0), bytearray)
+        with patch.object(backup.mmap, 'mmap', side_effect=OSError(12, 'no memory')):
+            with self.assertRaises(MemoryError):
+                backup.file_buffer(8192)
+
+    def test_staged_file_of_another_size_is_refused(self):
+        staged = self.root / 'staged'
+        for size in (100, 20000):
+            staged.write_bytes(b'x' * size)
+            self.assertEqual(bytes(backup.file_contents(staged, size)), b'x' * size)
+            for wrong in (size - 1, size + 1):
+                with self.assertRaisesRegex(backup.BackupError, 'CAPTURE_IMAGE_CHANGED'):
+                    backup.file_contents(staged, wrong)
+
+    def test_a_checkpoint_reuses_the_replay_buffers_from_zeros(self):
+        cfg = self.compact_cfg()
+        first = self.capture(cfg)
+        self.mutate(1)
+        self.capture(dict(cfg, compact_checkpoint_points=1))
+        points = backup.CompactArchive(cfg, self.archive).points()
+        self.assertEqual([p.full for p in points], [True, True])
+        replay = backup.CompactReplay(cfg)
+        archive = backup.CompactArchive(cfg, self.archive)
+        replay.apply(archive.blob(first), points[0])
+        name = 'vault/extra dir/large file.bin'
+        held = replay.files[name]
+        held[:5] = b'stale'
+        replay.apply(archive.blob(points[1].commit), points[1], 'all')
+        self.assertIs(replay.files[name], held)
+        self.assertEqual(bytes(held), bytes(self.blob))
+
+    def test_points_of_changing_size_round_trip(self):
+        commits = self.legacy(5)  # the large file shrinks, then grows
+        self.migrate()
+        work = self.root / 'work'
+        work.mkdir(mode=0o700)
+        backup.compact_verify(
+            self.cfg, self.archive, source_repo=self.root / 'backup state' / 'history',
+            workdir=work, check_every=1, emit=lambda _: None)
+        for commit in commits:
+            self.assertEqual(self.restore(commit, archive=self.archive), self.restore(commit))
+        cfg = self.compact_cfg()
+        large = self.vault / 'extra dir' / 'large file.bin'
+        for step, size in enumerate((len(self.blob), len(self.blob) + 70000, 20000, 90000), 5):
+            self.mutate(step)
+            del self.blob[size:]
+            self.blob.extend(os.urandom(size - len(self.blob)))
+            large.write_bytes(self.blob)
+            restored = self.restore(self.capture(cfg), cfg)
+            self.assertEqual(restored['extra dir/large file.bin'][1], bytes(self.blob))
+        backup.compact_verify(cfg, self.archive, emit=lambda _: None)
 
 
 class StreamedCommandTests(unittest.TestCase):
