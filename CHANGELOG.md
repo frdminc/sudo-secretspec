@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- Vault backups have an optional compact archive (downstream 0.21.1-sudo.11+).
+  Each recovery point stores only the changed pages, compressed and encrypted to
+  the recovery recipient. New commands migrate the existing history into a new
+  directory, verify it against the originals, and list its points. `restore`
+  accepts original and compact commit ids, and the original format keeps
+  working. Nothing switches until the backup configuration names the new
+  archive, and the original history is never changed.
+
 - Encrypted backup mirrors stream large snapshots without delta search. Timed-out or interrupted pushes terminate their Git and SSH helpers, and failed mirrors retry after five minutes while local captures continue. A recovering mirror advances one verified snapshot at a time. Newly provisioned mirrors disable automatic repacking on receipt.
 
 - Downstream 0.21.1-sudo.10 ships a `/secretspec` agent skill covering managed

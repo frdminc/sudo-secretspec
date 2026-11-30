@@ -129,6 +129,104 @@ A recent failed attempt is not successful protection. Inspect the private
 incident log and service health rather than rerunning setup over a missing
 vault. Normal backup use requires no plaintext export to the caller.
 
+## Compact archive (0.21.1-sudo.11+)
+
+The original format stores a complete encrypted copy of the vault for every
+changed point. The compact archive (0.21.1-sudo.11+) stores one immutable segment
+per point: the file list and metadata, the original backup manifest and the
+changed 4 KiB pages of every file. A segment is one xz stream (Python's built-in
+`lzma`) encrypted with `age`. No other library or interpreter is needed.
+
+It is off until the protected configuration names it. Package setup does not set
+these keys.
+
+| Key (0.21.1-sudo.11+) | Meaning | Default |
+|---|---|---|
+| `compact_archive` | New dedicated directory. Ongoing capture writes here and leaves the original history alone. | unset |
+| `compact_remote` | New bare mirror for the compact archive. It must differ from `remote`; without it there is no replication. | unset |
+| `compact_push_batch_bytes` | Ciphertext grouped into one catch-up push. A larger single segment is pushed alone. | 4 MiB |
+| `compact_memory_limit_bytes` | Largest total file size of one point held in memory. | 1 GiB |
+| `min_change_interval_seconds` | Minimum spacing between change-triggered captures, grouping frequent small writes into one point. Hourly capture is unaffected. | 0 |
+
+The directory's parent must be owned by the executing user and not writable by
+others. A directory holding anything else is refused. The mirror needs the same
+append-only settings as the original one (no deletes, no non-fast-forward
+updates, automatic maintenance off), and its SSH restriction must allow the new
+repository path.
+
+### Migrate, verify, switch (0.21.1-sudo.11+)
+
+Run as root on the recovery host with the installed helper. Migration and
+verification need the recovery identity named in the configuration.
+
+```sh
+# 0.21.1-sudo.11+. Use /usr/libexec/... and /etc/... on Linux.
+helper=/usr/local/libexec/sudo-secretspec-backup/backup.py
+sudo /usr/bin/python3 -I "$helper" compact-migrate /var/db/sudo-secretspec-backup/compact
+sudo /usr/bin/python3 -I "$helper" compact-verify \
+  --archive /var/db/sudo-secretspec-backup/compact \
+  --source-repo /var/db/sudo-secretspec-backup/history
+```
+
+`compact-migrate` reads the original history without changing it. It decrypts one
+snapshot at a time in memory, checks every file against that snapshot's manifest,
+writes the segment, then decrypts it again and compares before publishing. After
+an interruption, run the same command: it re-verifies what exists and continues.
+Run it again to pick up points captured since the last run. Capture into an
+archive is refused while its migration is incomplete.
+
+`compact-verify` replays every point. `--source-repo` decrypts each original and
+compares all file hashes. If the original history has advanced, either migrate
+again or pass the migrated commit as `--source-tip`. Database integrity and audit
+chain checks write plaintext, so they run only with `--workdir` naming a private
+directory: the latest point, plus every Nth point with `--check-every N`. The
+temporary copy is removed.
+
+To switch: stop the backup service, run `compact-migrate` once more, verify, add
+`compact_archive` (and `compact_remote`) to the configuration, then start the
+service. Keep the original history until both compact copies have passed restores
+and removal has been approved separately. Removing the two keys returns to the
+original format with a fresh snapshot. Once an archive has captured its own
+points, `compact-migrate` cannot add later original points to it. Those stay
+restorable from the original history. Migrate into a new directory to hold both.
+
+### Restore (0.21.1-sudo.11+)
+
+```sh
+# 0.21.1-sudo.11+. COMMIT is an original or a compact full commit id.
+sudo /usr/bin/python3 -I "$helper" restore COMMIT /var/db/sudo-secretspec-recovery-check \
+  --archive /var/db/sudo-secretspec-backup/compact
+```
+
+With `compact_archive` configured, `sudo-secretspec backup restore` finds the
+commit there and falls back to the original history for points never migrated.
+`--repo` accepts a recovered compact mirror. `compact-list` prints each point's
+compact and original commit ids. A restored point has the same files, modes and
+owners as an original restore, passes the same manifest, database and audit
+checks, and keeps any historical audit anchor.
+
+### Integrity and limits (0.21.1-sudo.11+)
+
+- Restore refuses damaged, missing, reordered or repeated segments. Each segment
+  names its position and the hash of the segment before it, and carries file
+  hashes. Migrated points carry the original commit object, which must hash to
+  the original commit id.
+- `age` proves a segment was not altered, not who wrote it: anyone with write
+  access to a repository and the public recipient can replace its latest
+  segments, or truncate the history. Keep the mirror append-only and record a
+  trusted commit id. `--tip COMMIT` restores from that exact history.
+- Later points depend on every earlier segment back to the last full one. One
+  damaged segment makes them unrecoverable from that copy; recover from the other.
+- Capture needs only the recipient. It keeps `writer-state.json` in the archive
+  directory: keyed digests of each page, readable by root only and never pushed.
+  If it is lost, the next point is a full one (`COMPACT_FULL_CHECKPOINT`
+  incident), which is about the size of a compressed vault. If the repository no
+  longer matches the index, capture stops with `COMPACT_ARCHIVE_DIVERGED` and
+  needs an operator.
+- Restore replays segments in order, so it takes longer for later points.
+- Capture uses the same short-lived, root-only plaintext staging as the original
+  format. Migration and verification without `--workdir` write no plaintext.
+
 ## Isolated recovery (0.21.1-sudo.6+)
 
 Find the full forty-character commit ID in the encrypted repository's Git log.
