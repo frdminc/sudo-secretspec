@@ -7,6 +7,7 @@ on:
     paths:
       - 'packaging/**'
       - 'tests/sudo_packaging/test_release.py'
+      - 'tests/sudo_packaging/test_apt_repository.py'
       - 'sudo-secretspec/**'
       - 'sudo-secretspec-cli/**'
       - 'secretspec/**'
@@ -14,6 +15,11 @@ on:
       - 'Cargo.*'
       - '.github/workflows/sudo-deb.yml'
   workflow_dispatch:
+    inputs:
+      packaging_checks_only:
+        description: Run archive and package validation without rebuilding the Rust binaries
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -37,9 +43,13 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends clang libbpf-dev linux-libc-dev
           python -m pip install pytest
-          python -m pytest -q tests/sudo_packaging/test_release.py::test_linux_artifact_script_builds_media_for_the_current_upstream_base
+          python -m pytest -q \
+            tests/sudo_packaging/test_release.py::test_linux_artifact_script_builds_media_for_the_current_upstream_base \
+            tests/sudo_packaging/test_apt_repository.py::test_good_package \
+            tests/sudo_packaging/test_apt_repository.py::test_new_package_requires_the_collectors_parser
 
   build:
+    if: github.event_name != 'workflow_dispatch' || !inputs.packaging_checks_only
     strategy:
       fail-fast: false
       matrix:
