@@ -117,6 +117,19 @@ class WatchSchedulerTests(unittest.TestCase):
         worker = self.run_scheduler(events=[1], stop_at=5, audit_window=300, succeeds=False)
         self.assertEqual(worker.captures, [0, 3])
 
+    def test_failed_captures_under_continuous_writes_use_the_normal_deadline(self):
+        worker = self.run_scheduler(events=range(1, 70), stop_at=70,
+                                    succeeds=False, audit_window=300)
+        self.assertEqual(worker.captures, [0, 31, 62])
+
+    def test_audit_batching_resumes_after_a_successful_retry(self):
+        def recover(worker):
+            worker.succeeds = len(worker.captures) >= 2
+        with patch.object(backup, 'only_audit_changed', return_value=True):
+            worker = self.run_scheduler(events=range(1, 333), stop_at=334,
+                                        on_capture=recover, audit_window=300)
+        self.assertEqual(worker.captures, [0, 31, 332])
+
     def test_only_known_audit_file_changes_can_wait(self):
         root = dict(kind='dir', device=1, inode=1, uid=1, gid=1, mode=448, mtime_ns=1)
         regular = dict(root, kind='file', inode=2, mode=384)

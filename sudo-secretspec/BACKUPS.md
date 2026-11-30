@@ -216,6 +216,8 @@ Managed reads may append to both the SQLite audit ledger and
 also reset permissions on `secrets.db` during a read. When only its change time
 moves, the watcher checks up to 1 MiB against the last capture. A larger file,
 a failed check, or different content triggers a prompt capture.
+After a failed capture, the watcher retries on new changes after two quiet seconds,
+or after 30 seconds of continuous writes. A successful capture restores audit batching.
 
 The directory's parent must be owned by the executing user and not writable by
 others, and no other user may be able to replace any directory above it. A

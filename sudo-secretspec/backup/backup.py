@@ -1226,7 +1226,9 @@ def watch(backup):
             # An optional minimum spacing groups frequent small writes into one point.
             due = (first_event is not None and now >= next_change
                    and (now - last_event >= 2 or now - first_event >= 30))
-            if first_event is not None and audit_window:
+            # A failed capture leaves no trusted inventory to classify against.
+            # Use the ordinary quiet/30-second schedule until a capture succeeds.
+            if first_event is not None and audit_window and baseline is not None:
                 if classify_pending and urgent_since is None and now >= next_classification:
                     try:
                         audit_only = only_audit_changed(baseline, inventory(backup.cfg['vault']),
