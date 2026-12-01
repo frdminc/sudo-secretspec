@@ -2,8 +2,8 @@ name: CI
 
 # Linux-capable part of .github/workflows/test.yml, run on SIPB Hyades
 # (forgejo-ci skill). GitHub ignores this directory; the macOS and Windows
-# legs of the tests matrix, and sudo-secretspec-cli itself (macOS-only: libc,
-# dscl, /private/var), stay on GitHub's runners / the release flow.
+# legs of the tests matrix, and sudo-secretspec-cli itself (macOS and Linux),
+# stay on GitHub's runners / the release flow.
 
 on:
   push:
@@ -67,8 +67,7 @@ jobs:
           gcc -shared -fPIC -O2 -pthread -o /usr/local/lib/portshim.so .forgejo/loopback-port-shim.c -ldl
           echo /usr/local/lib/portshim.so >> /etc/ld.so.preload
       # Formatting and linting are platform-independent; run them once here.
-      # sudo-secretspec-cli is excluded as in test.yml: it does not build on
-      # Linux at all (macOS-only companion).
+      # sudo-secretspec-cli is excluded as in test.yml.
       - name: Check formatting
         run: cargo fmt --all -- --check
       - name: Run Clippy

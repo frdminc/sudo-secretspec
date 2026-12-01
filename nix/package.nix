@@ -77,6 +77,10 @@ rustPlatform.buildRustPackage {
     install -D -m755 "$out/bin/sudo-secretspec" "$out/libexec/sudo-secretspec"
     install -D -m644 sudo-secretspec/backup/backup.py \
       "$out/libexec/sudo-secretspec-backup/backup.py"
+    install -D -m644 sudo-secretspec/AI-GUIDANCE.md \
+      "$out/share/sudo-secretspec/AI-GUIDANCE.md"
+    install -D -m644 sudo-secretspec/BACKUPS.md \
+      "$out/share/sudo-secretspec/BACKUPS.md"
     bash packaging/install-skills.sh "$out/share/sudo-secretspec/skills"
   '';
 

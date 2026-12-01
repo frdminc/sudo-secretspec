@@ -45,8 +45,8 @@ class SudoSecretspec < Formula
   depends_on "pkg-config" => :build
   depends_on "rust" => :build
   depends_on "age"
-  # install.rs targets /private/etc and the sudoers boundary it manages is
-  # macOS-only, so there is nothing for this formula to do on Linux.
+  # This formula builds the macOS layout only. Linux installs come from the
+  # Debian packages, the release tarball or the Nix flake.
   depends_on :macos
   depends_on SingleVersionRequirement
   # The companion builds rusqlite against the system SQLite rather than the

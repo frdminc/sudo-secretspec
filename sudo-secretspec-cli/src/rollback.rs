@@ -122,20 +122,19 @@ pub fn run(snapshot: &Path) -> Result<(), RollbackError> {
         .map(|s| s.success())
         .unwrap_or(false);
     if !combined_ok {
-        let ours = Path::new(SUDOERS_DIR).join("sudo-secretspec");
+        let ours = Path::new(platform::SUDOERS_FILE);
         let ours_ok = !ours.exists()
             || Command::new(visudo)
                 .args(["-c", "-f"])
-                .arg(&ours)
+                .arg(ours)
                 .status()
                 .map(|s| s.success())
                 .unwrap_or(false);
         if !ours_ok {
-            return Err(RollbackError::Denied(
-                "restored sudoers policy is invalid; inspect \
-                 /etc/sudoers.d/sudo-secretspec before elevating again"
-                    .into(),
-            ));
+            return Err(RollbackError::Denied(format!(
+                "restored sudoers policy is invalid; inspect {} before elevating again",
+                platform::SUDOERS_FILE
+            )));
         }
         eprintln!(
             "warning: `visudo -c` reports a problem elsewhere in the sudoers configuration;\n\
