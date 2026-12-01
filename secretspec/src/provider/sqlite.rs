@@ -27,6 +27,9 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+const HISTORY_REPAIR_TIMEOUT: Duration = Duration::from_secs(30);
+
 const URI_SHAPE_ERROR: &str =
     "sqlite provider URIs take only a database path and an optional '?history=true' parameter";
 
@@ -179,7 +182,7 @@ impl SqliteProvider {
                 self.config.path.display()
             ))
         })?;
-        conn.busy_timeout(Duration::from_secs(5)).map_err(|error| {
+        conn.busy_timeout(BUSY_TIMEOUT).map_err(|error| {
             operation_error(format!(
                 "failed to configure sqlite database '{}': {error}",
                 self.config.path.display()
@@ -589,6 +592,9 @@ fn ensure_history_objects(conn: &mut Connection) -> rusqlite::Result<()> {
     if history_objects_current(conn)? {
         return Ok(());
     }
+    // A history repair can wait for an active writer. Restore the usual limit
+    // before returning the connection to the caller. A repair error drops it.
+    conn.busy_timeout(HISTORY_REPAIR_TIMEOUT)?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     // An opener may have finished the repair while we waited for the writer.
     if !history_objects_current(&tx)? {
@@ -600,7 +606,8 @@ fn ensure_history_objects(conn: &mut Connection) -> rusqlite::Result<()> {
         tx.execute_batch(WRITE_ONCE_TRIGGER)?;
         tx.execute_batch(APPEND_ONLY_TRIGGER)?;
     }
-    tx.commit()
+    tx.commit()?;
+    conn.busy_timeout(BUSY_TIMEOUT)
 }
 
 fn sha256_hex(data: &[u8]) -> String {
@@ -1437,6 +1444,37 @@ mod tests {
         assert!(!history_objects_current(&conn).unwrap());
         drop(provider.connection().unwrap());
         assert!(history_objects_current(&conn).unwrap());
+    }
+
+    #[test]
+    fn history_open_waits_longer_only_for_schema_repair() {
+        let (_dir, path, provider) = ledger_with_three_entries();
+        let writer = Connection::open(path).unwrap();
+
+        // A clean open must finish while another connection still holds the write lock.
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let clean = provider.connection().unwrap();
+        let busy_timeout_ms = |conn: &Connection| {
+            conn.query_row("PRAGMA busy_timeout", [], |row| row.get::<_, i64>(0))
+                .unwrap()
+        };
+        assert_eq!(busy_timeout_ms(&clean), 5_000);
+        drop(clean);
+        writer.execute_batch("ROLLBACK").unwrap();
+
+        writer
+            .execute_batch("DROP TRIGGER captured_values_is_append_only; BEGIN IMMEDIATE")
+            .unwrap();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(7));
+            writer.execute_batch("ROLLBACK").unwrap();
+        });
+        let repaired = provider.connection();
+        release.join().unwrap();
+        let repaired =
+            repaired.expect("schema repair should outwait the ordinary five-second lock limit");
+        assert!(history_objects_current(&repaired).unwrap());
+        assert_eq!(busy_timeout_ms(&repaired), 5_000);
     }
 
     /// Concurrent openers of an initialized ledger must not contend for a
