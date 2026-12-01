@@ -24,8 +24,8 @@ This repository is a fork. In addition to upstream SecretSpec:
 - The root `README.md` states the upstream base (version, commit, links to upstream's README at that commit and at `main`). On every upstream merge or rebase, update its "Upstream base" table in the same change
 - AI automation contract: `sudo-secretspec/AI-GUIDANCE.md`
 - Fork-only agent notes/tricks: `FORK-AI.md` (do not upstream)
-- All downstream work goes on `sudo-main`. Commit and push directly to it — no
-  feature branches, no PRs. If asked to work on "main" or "master", that means
+- All downstream work goes on `sudo-main`, by direct commit or through a pull
+  request based on it. If asked to work on "main" or "master", that means
   `sudo-main`.
 - `main` exists only as the upstream mirror. Do not develop on it, and do not
   merge it into `sudo-main` without being asked: it carries upstream work
