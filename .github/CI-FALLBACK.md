@@ -40,8 +40,9 @@ contract come with it too.
 This repository provides nothing for a local run: no script and no fixed command
 line. The operator runs the repository's own test command for the job in a
 checkout whose `HEAD` is the exact head commit, on a named branch that tracks
-`origin` (a detached `HEAD` is refused), through `bgrun` (the operator's
-load-governed runner) with `BG_CI_JOB` set to the `fallback_job` name:
+`origin` (a detached `HEAD` is refused; tracking `origin` does not make a commit
+trusted), through `bgrun` (the operator's load-governed runner) with `BG_CI_JOB`
+set to the `fallback_job` name:
 
 ```bash
 BG_CI_PLATFORM=macos BG_CI_JOB=tests-macos bgrun COMMAND
@@ -60,8 +61,10 @@ BG_CI_PLATFORM=macos BG_CI_JOB=tests-macos bgrun COMMAND
   word on fork status; you still check the author.
 - `load-watch ci route` answers `wait denied` for a detached `HEAD`, for a
   checked-out branch named `sudo-main`, `main`, `release/*` or `release-*`, and
-  for a branch tracking another repository. A branch that tracks nothing passes,
-  so the fork rule above is yours to keep.
+  for a branch tracking another repository. These checks read only the local
+  branch name and its tracking remote, never where the commit came from: a branch
+  that tracks nothing passes, and so does a fork pull request's head on a branch
+  that tracks `origin`. The fork and author rules above are always yours to check.
 - It answers `local 16` only after two recorded `failure` or `cancelled` results
   for the job (test failures included; counted per job, not per head) or one
   `slow` mark (do not set `BG_CI_SLOW=1` for a fallback). `capacity` results
