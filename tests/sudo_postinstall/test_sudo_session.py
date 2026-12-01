@@ -16,6 +16,7 @@ import shlex
 import signal
 import subprocess
 import time
+from pathlib import Path
 
 import pytest
 from conftest import LINUX
@@ -96,17 +97,30 @@ def _in_terminal(script: str, password: str) -> tuple[str, int]:
 
 
 @pytest.mark.skipif(not LINUX, reason="uses Linux account tools")
-def test_the_client_leaves_no_credential_for_a_later_sudo(password):
+def test_the_client_leaves_no_credential_for_a_later_sudo(password, config):
     assert CLIENT, "set SUDO_SECRETSPEC_CLIENT"
-    uninstall = f"{shlex.quote(CLIENT)} uninstall --dry-run --non-interactive"
+    client = shlex.quote(CLIENT)
+    uninstall = f"{client} uninstall --dry-run --non-interactive"
+    # The broker that belongs to this client: <prefix>/libexec beside <prefix>/bin.
+    broker = Path(CLIENT).parent.parent / "libexec" / "sudo-secretspec"
+    verify = (
+        f"-u {shlex.quote(config['service_user'])} "
+        f"{shlex.quote(str(broker))} __broker audit-verify"
+    )
     steps = [
         ("authenticate", "sudo true"),
         # Control: this terminal does cache credentials.
         ("cached", "sudo -n true"),
+        # The broker path ignores that cached credential.
+        ("broker-cached", f"sudo -n {verify}"),
+        ("broker-asked", f"sudo {verify}"),
         ("forget", "sudo -k"),
         ("forgotten", "sudo -n true"),
         ("client", uninstall),
         ("after-client", "sudo -n true"),
+        # An authenticated broker verb. The name is absent, so nothing changes.
+        ("destroy", f"{client} destroy SS_SESSION_ABSENT --reason 'session test'"),
+        ("after-destroy", "sudo -n true"),
         ("forget-again", "sudo -k"),
         ("typed", f"sudo {uninstall}"),
         ("after-typed", "sudo -n true"),
@@ -122,11 +136,15 @@ def test_the_client_leaves_no_credential_for_a_later_sudo(password):
     assert set(status) == {name for name, _ in steps}, output
     assert status["authenticate"] == 0, output
     assert status["cached"] == 0, output
+    assert status["broker-cached"] != 0, output
+    assert status["broker-asked"] == 0, output
     assert status["forgotten"] != 0, output
     assert status["client"] == 0, output
     assert status["after-client"] != 0, output
-    # `sudo true`, the client's own elevation and the typed command.
-    assert answered == 3, output
+    assert status["after-destroy"] != 0, output
+    # `sudo true`, the authenticated broker call, both client elevations and the
+    # typed command.
+    assert answered == 5, output
 
     # A hand-typed `sudo` is outside the client's control. The policy's
     # `timestamp_timeout=0` covers it on classic sudo only.

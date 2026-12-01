@@ -149,7 +149,8 @@ fn parse_argv(raw: &[OsString]) -> Result<Broker, String> {
 /// because sudo-rs accepts no partial wildcard such as ` --*`, so this refuses
 /// before parsing an operation that is not first, and a first argument (also the
 /// one after a pool selector) that is missing, positional or a single-dash
-/// option. `audit-verify` takes none: its policy line has no wildcard.
+/// option. `audit-verify` takes nothing but a pool selector: its policy line has
+/// no wildcard.
 fn check_argv_shape(raw: &[OsString]) -> Result<(), &'static str> {
     let long =
         |arg: Option<&OsString>| arg.is_some_and(|a| a.as_encoded_bytes().starts_with(b"--"));
@@ -159,10 +160,14 @@ fn check_argv_shape(raw: &[OsString]) -> Result<(), &'static str> {
     if operation.as_encoded_bytes().starts_with(b"-") {
         return Err("the operation must come first");
     }
-    if operation == "audit-verify" {
-        return Ok(());
-    }
     let pooled = raw.get(1).is_some_and(|a| a == "--pool");
+    if operation == "audit-verify" {
+        return match raw.len() {
+            1 => Ok(()),
+            3 if pooled => Ok(()),
+            _ => Err("audit-verify takes only --pool <name>"),
+        };
+    }
     if !long(raw.get(1)) || (pooled && !long(raw.get(3))) {
         return Err("the first argument after the operation must be a --option");
     }
@@ -2479,6 +2484,8 @@ secrets = ["BETA"]
         assert!(!parses(&[]));
         assert!(!parses(&["audit-verify", "extra"]));
         assert!(!parses(&["audit-verify", "-x"]));
+        assert!(!parses(&["audit-verify", "--client", "claude"]));
+        assert!(!parses(&["audit-verify", "--pool", "blue", "--machine"]));
         assert!(!parses(&["--pool", "blue", "audit-verify"]));
     }
 

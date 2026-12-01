@@ -1317,7 +1317,11 @@ fn grant_lines(operator: &str, service_user: &str, broker: &str, selector: &str)
 /// does not own. Zero also means the time stamp is not *updated*, so running
 /// boundary lifecycle cannot pay for some later command either.
 ///
-/// This binds to the installed client path only. Running the Homebrew keg's
+/// The broker path carries the same setting, so `source-destroy` and
+/// `source-restore-force` cannot be paid for by a credential some other command
+/// cached. The mediated verbs are NOPASSWD and unaffected.
+///
+/// The client setting binds to the installed client path only. Running the Homebrew keg's
 /// `libexec` bootstrap directly is outside the policy — that path exists for a
 /// first install, when there is no policy yet, and `doctor`'s `CLIENT_SHADOWED`
 /// check is what keeps it from becoming the everyday entry point.
@@ -1349,7 +1353,7 @@ fn grant_lines(operator: &str, service_user: &str, broker: &str, selector: &str)
 pub fn sudoers_text(operator: &str, service_user: &str) -> String {
     let broker = format!("{PREFIX}/libexec/sudo-secretspec");
     format!(
-        "Defaults!{broker} env_reset,env_keep-=\"HOME\",secure_path={secure_path},umask=0077,always_set_home\n\
+        "Defaults!{broker} env_reset,env_keep-=\"HOME\",secure_path={secure_path},umask=0077,always_set_home,timestamp_timeout=0\n\
          Defaults!{PREFIX}/bin/sudo-secretspec timestamp_timeout=0\n\
          {grants}\
          {operator} ALL=(root) NOPASSWD: {broker} doctor\n\
@@ -1399,7 +1403,7 @@ fn linux_identity_valid(value: &str) -> bool {
 pub fn nixos_sudoers_text(operator: &str, service_user: &str) -> Result<String, String> {
     check_linux_principals(operator, service_user)?;
     Ok(format!(
-        "Defaults!{broker} env_reset,env_keep-=\"HOME\",secure_path={secure_path},umask=0077,always_set_home\n\
+        "Defaults!{broker} env_reset,env_keep-=\"HOME\",secure_path={secure_path},umask=0077,always_set_home,timestamp_timeout=0\n\
          {grants}",
         broker = platform::BROKER_PATH,
         secure_path = platform::secure_path(platform::Host::NixOs),
@@ -1421,7 +1425,7 @@ pub fn linux_sudoers_text(operator: &str, service_user: &str) -> Result<String, 
     check_linux_principals(operator, service_user)?;
     let broker = platform::DEFAULT_BROKER_PATH;
     Ok(format!(
-        "Defaults!{broker} env_reset,env_keep-=\"HOME\",secure_path={secure_path},umask=0077,always_set_home\n\
+        "Defaults!{broker} env_reset,env_keep-=\"HOME\",secure_path={secure_path},umask=0077,always_set_home,timestamp_timeout=0\n\
          Defaults!{client} timestamp_timeout=0\n\
          {grants}",
         secure_path = platform::secure_path(platform::Host::Linux),
@@ -2274,7 +2278,7 @@ mod tests {
         // Pinned from HEAD's original linux_sudoers_text: changing imperative
         // Linux must not change what the NixOS module evaluates in its sandbox.
         let expected = format!(
-            "Defaults!{broker} env_reset,env_keep-=\"HOME\",secure_path=/run/current-system/sw/bin:/run/wrappers/bin,umask=0077,always_set_home\n\
+            "Defaults!{broker} env_reset,env_keep-=\"HOME\",secure_path=/run/current-system/sw/bin:/run/wrappers/bin,umask=0077,always_set_home,timestamp_timeout=0\n\
              dann ALL=(sudo-secretspec) NOPASSWD: {broker} __broker source-add *\n\
              dann ALL=(sudo-secretspec) NOPASSWD: {broker} __broker source-set *\n\
              dann ALL=(sudo-secretspec) NOPASSWD: {broker} __broker source-delete *\n\
@@ -2491,7 +2495,7 @@ mod tests {
     #[test]
     fn nixos_policy_grants_broker_verbs_only() {
         // The declared boundary has no public client path (no Touch ID, no
-        // imperative installer), so the Linux text omits the `timestamp_timeout=0`
+        // imperative installer), so the Linux text omits the
         // client line and the macOS-only `doctor` grants, and grants exactly the
         // mediated broker verbs plus the read-only `audit-verify`. The force and
         // destroy verbs stay un-granted for the same reason as on macOS.
@@ -2512,9 +2516,10 @@ mod tests {
             )),
             "audit-verify must keep its NOPASSWD grant:\n{text}"
         );
-        assert!(
-            !text.contains("timestamp_timeout=0"),
-            "Linux has no client path to attach timestamp_timeout=0 to:\n{text}"
+        assert_eq!(
+            text.matches("timestamp_timeout=0").count(),
+            1,
+            "only the broker line carries it: there is no client path:\n{text}"
         );
         assert!(
             !text.contains(" doctor"),
