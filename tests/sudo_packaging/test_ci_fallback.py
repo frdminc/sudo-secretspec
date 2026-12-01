@@ -1,9 +1,11 @@
 """The runner-capacity fallback: dispatch guard, macOS skip list and workflow wiring."""
 
+import json
 import os
 import re
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -14,6 +16,18 @@ NEEDED = ROOT / "scripts/ci-macos-needed.sh"
 WORKFLOWS = ROOT / ".github/workflows"
 RUNNER = "warp-macos-26-arm64-6x"
 SHA = "0123456789abcdef0123456789abcdef01234567"
+BASE = "b" * 40
+MERGE = "a" * 40
+REPO = "owner/repo"
+API_VERSION = "X-GitHub-Api-Version: 2022-11-28"
+COMMIT_PATH = f"repos/{REPO}/commits/{MERGE}"
+PULLS_PATH = f"repos/{REPO}/commits/{SHA}/pulls?per_page=100"
+# Workflow file: (job that runs the guard, job that may fall back, its eligible id).
+ELIGIBLE = {
+    "test.yml": ("changes", "tests", "tests-macos"),
+    "sdks.yml": ("changes", "swift", "swift"),
+    "test-boundary.yml": ("guard", "lifecycle", "lifecycle"),
+}
 
 if not GUARD.is_file():
     pytest.skip("checkout without the CI scripts", allow_module_level=True)
@@ -26,20 +40,75 @@ FALLBACK = {
     "EXPECTED_SHA": SHA,
     "RUNNER_LABEL": RUNNER,
     "TIMEOUT_MINUTES": "25",
+    "FALLBACK_JOB": "tests-macos",
+    "ELIGIBLE_JOB": "tests-macos",
 }
 
+# Stands in for gh: logs its arguments, answers the paths it was given by running
+# the real jq filter over them, and fails like gh (path in stderr) for the rest.
+GH_STUB = """
+import json, os, subprocess, sys
+args = sys.argv[1:]
+with open(os.environ["GH_STUB_LOG"], "a") as log:
+    print(json.dumps(args), file=log)
+assert args[:2] == ["api", "-H"] and args[4] == "--jq", args
+path, query = args[3], args[5]
+responses = json.loads(os.environ["GH_STUB_RESPONSES"])
+if path not in responses:
+    sys.exit("gh: Not Found (HTTP 404) " + path)
+done = subprocess.run(["jq", "-r", query], input=json.dumps(responses[path]), text=True)
+sys.exit(done.returncode)
+"""
 
-def guard(tmp_path, **env):
+
+def guard(tmp_path, responses=None, **env):
     out = tmp_path / "out"
     out.write_text("")
+    # Always shadow gh: no test may reach the network.
+    stub = tmp_path / "bin" / "gh"
+    stub.parent.mkdir(exist_ok=True)
+    stub.write_text(f"#!{sys.executable}\n{GH_STUB}")
+    stub.chmod(0o755)
     done = subprocess.run(
         ["bash", str(GUARD)],
-        env={"PATH": os.environ["PATH"], "GITHUB_OUTPUT": str(out), **env},
+        env={
+            "PATH": f"{stub.parent}{os.pathsep}{os.environ['PATH']}",
+            "GITHUB_OUTPUT": str(out),
+            "GH_STUB_LOG": str(tmp_path / "gh.log"),
+            "GH_STUB_RESPONSES": json.dumps(responses or {}),
+            **env,
+        },
         capture_output=True,
         text=True,
         check=False,
     )
     return done, out.read_text()
+
+
+def gh_calls(tmp_path):
+    log = tmp_path / "gh.log"
+    return [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
+
+
+def commit(*parents):
+    return {"sha": MERGE, "parents": [{"sha": parent} for parent in parents]}
+
+
+def pull(**change):
+    return {
+        "state": "open",
+        "head": {"sha": SHA, "repo": {"full_name": REPO}},
+        "base": {"repo": {"full_name": REPO}},
+        "merge_commit_sha": MERGE,
+        **change,
+    }
+
+
+def source_guard(tmp_path, responses, **change):
+    if shutil.which("jq") is None:
+        pytest.skip("jq is not installed")
+    env = {**FALLBACK, "SOURCE_SHA": MERGE, "GITHUB_REPOSITORY": REPO, **change}
+    return guard(tmp_path, responses, **env)
 
 
 @pytest.mark.parametrize("event", ["pull_request", "push", "workflow_dispatch"])
@@ -54,15 +123,41 @@ def test_ordinary_run_selects_no_runner(tmp_path, event):
         EXPECTED_SHA="",
         RUNNER_LABEL="",
         TIMEOUT_MINUTES="",
+        FALLBACK_JOB="",
+        SOURCE_SHA="",
+        ELIGIBLE_JOB="tests-macos",
     )
     assert done.returncode == 0, done.stderr
-    assert out == "runner=\nminutes=\n"
+    assert out == "runner=\nminutes=\nsource=\n"
+    assert gh_calls(tmp_path) == []
 
 
 def test_accepted_fallback(tmp_path):
     done, out = guard(tmp_path, **FALLBACK)
     assert done.returncode == 0, done.stderr
-    assert out == f"runner={RUNNER}\nminutes=25\n"
+    assert out == f"runner={RUNNER}\nminutes=25\nsource=\n"
+    assert gh_calls(tmp_path) == []
+
+
+@pytest.mark.parametrize(
+    "name", ["EXPECTED_SHA", "RUNNER_LABEL", "TIMEOUT_MINUTES", "FALLBACK_JOB", "SOURCE_SHA"]
+)
+def test_one_input_alone_is_refused(tmp_path, name):
+    inputs = {**FALLBACK, "SOURCE_SHA": MERGE}
+    done, out = guard(
+        tmp_path,
+        EVENT="workflow_dispatch",
+        REF_TYPE="branch",
+        REF_NAME="fix/something",
+        RUN_SHA=SHA,
+        ELIGIBLE_JOB="tests-macos",
+        GITHUB_REPOSITORY=REPO,
+        **{name: inputs[name]},
+    )
+    assert done.returncode == 1
+    assert out == ""
+    assert "capacity fallback refused" in done.stderr
+    assert gh_calls(tmp_path) == []
 
 
 @pytest.mark.parametrize(
@@ -87,6 +182,13 @@ def test_accepted_fallback(tmp_path):
         {"TIMEOUT_MINUTES": "360"},
         {"TIMEOUT_MINUTES": "08"},
         {"TIMEOUT_MINUTES": "a[$(id)]"},
+        {"FALLBACK_JOB": ""},
+        {"FALLBACK_JOB": "swift"},
+        {"FALLBACK_JOB": "tests"},
+        {"FALLBACK_JOB": "*"},
+        {"FALLBACK_JOB": "tests-macos\nrunner=self-hosted"},
+        {"ELIGIBLE_JOB": ""},
+        {"ELIGIBLE_JOB": "", "FALLBACK_JOB": ""},
     ],
 )
 def test_refused_fallback_selects_nothing(tmp_path, change):
@@ -94,6 +196,87 @@ def test_refused_fallback_selects_nothing(tmp_path, change):
     assert done.returncode == 1
     assert out == ""
     assert "capacity fallback refused" in done.stderr
+    assert gh_calls(tmp_path) == []
+
+
+@pytest.mark.parametrize(
+    "others",
+    [[], [pull(state="closed")], [pull(merge_commit_sha=BASE), pull(head={"sha": BASE, "repo": None})]],
+)
+def test_accepted_source_commit(tmp_path, others):
+    responses = {COMMIT_PATH: commit(BASE, SHA), PULLS_PATH: [*others, pull()]}
+    done, out = source_guard(tmp_path, responses)
+    assert done.returncode == 0, done.stderr
+    assert out == f"runner={RUNNER}\nminutes=25\nsource={MERGE}\n"
+    calls = gh_calls(tmp_path)
+    assert [call[3] for call in calls] == [COMMIT_PATH, PULLS_PATH]
+    # merge_commit_sha is missing from newer REST API versions.
+    assert all(call[2] == API_VERSION for call in calls)
+
+
+@pytest.mark.parametrize(
+    "responses",
+    [
+        pytest.param({PULLS_PATH: [pull()]}, id="commit-api-fails"),
+        pytest.param({COMMIT_PATH: commit(BASE, SHA)}, id="pulls-api-fails"),
+        pytest.param({COMMIT_PATH: {"message": "no"}, PULLS_PATH: [pull()]}, id="commit-unreadable"),
+        pytest.param({COMMIT_PATH: commit(BASE, SHA), PULLS_PATH: {"message": "no"}}, id="pulls-unreadable"),
+        *[
+            pytest.param({COMMIT_PATH: commit(*parents), PULLS_PATH: [pull()]}, id=name)
+            for name, parents in [
+                ("no-parent", ()),
+                ("one-parent", (SHA,)),
+                ("three-parents", (BASE, SHA, BASE)),
+                ("head-is-first-parent", (SHA, BASE)),
+                ("other-head", (BASE, "c" * 40)),
+            ]
+        ],
+        *[
+            pytest.param({COMMIT_PATH: commit(BASE, SHA), PULLS_PATH: pulls}, id=name)
+            for name, pulls in [
+                ("no-pull-request", []),
+                ("closed", [pull(state="closed")]),
+                ("head-moved", [pull(head={"sha": BASE, "repo": {"full_name": REPO}})]),
+                ("fork-head", [pull(head={"sha": SHA, "repo": {"full_name": "other/repo"}})]),
+                ("deleted-head", [pull(head={"sha": SHA, "repo": None})]),
+                ("other-base", [pull(base={"repo": {"full_name": "upstream/repo"}})]),
+                ("other-merge", [pull(merge_commit_sha=BASE)]),
+                ("no-merge", [pull(merge_commit_sha=None)]),
+                ("split-across-two", [pull(merge_commit_sha=BASE), pull(state="closed")]),
+            ]
+        ],
+    ],
+)
+def test_refused_source_commit(tmp_path, responses):
+    done, out = source_guard(tmp_path, responses)
+    assert done.returncode == 1
+    assert out == ""
+    assert "capacity fallback refused" in done.stderr
+    assert MERGE not in done.stdout + done.stderr
+    assert SHA not in done.stdout + done.stderr
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"SOURCE_SHA": MERGE[:12]},
+        {"SOURCE_SHA": MERGE.upper()},
+        {"SOURCE_SHA": "refs/pull/1/merge"},
+        {"SOURCE_SHA": f"{MERGE}\nrunner=self-hosted"},
+        {"GITHUB_REPOSITORY": ""},
+        {"EXPECTED_SHA": ""},
+        {"FALLBACK_JOB": ""},
+        {"REF_NAME": "sudo-main"},
+        {"EVENT": "pull_request"},
+    ],
+)
+def test_source_commit_refused_before_any_api_call(tmp_path, change):
+    responses = {COMMIT_PATH: commit(BASE, SHA), PULLS_PATH: [pull()]}
+    done, out = source_guard(tmp_path, responses, **change)
+    assert done.returncode == 1
+    assert out == ""
+    assert "capacity fallback refused" in done.stderr
+    assert gh_calls(tmp_path) == []
 
 
 def git(repo, *args):
@@ -191,7 +374,43 @@ def workflow(name):
     return path.read_text()
 
 
-@pytest.mark.parametrize("name", ["test.yml", "sdks.yml", "test-boundary.yml"])
+def job_blocks(text):
+    parts = re.split(r"^  ([a-z0-9_-]+):\n", text.split("\njobs:\n", 1)[1], flags=re.MULTILINE)
+    return dict(zip(parts[1::2], parts[2::2]))
+
+
+@pytest.mark.parametrize("name", ELIGIBLE)
+def test_fallback_job_and_source_wiring(name):
+    text = workflow(name)
+    guard_job, fallback_job, job_id = ELIGIBLE[name]
+    jobs = job_blocks(text)
+    for new_input in ("fallback_job", "source_sha"):
+        assert re.search(
+            rf"^      {new_input}:\n        description: .+\n        required: false\n        type: string\n",
+            text,
+            re.MULTILINE,
+        )
+    for line in (
+        "source: ${{ steps.fallback.outputs.source }}",
+        "FALLBACK_JOB: ${{ inputs.fallback_job }}",
+        "SOURCE_SHA: ${{ inputs.source_sha }}",
+        "GH_TOKEN: ${{ github.token }}",
+    ):
+        assert line in jobs[guard_job]
+    # The eligible id is fixed by the workflow, never taken from an input.
+    assert re.findall(r"^\s*ELIGIBLE_JOB: (.+)$", text, re.MULTILINE) == [job_id]
+    assert f"ELIGIBLE_JOB: {job_id}\n" in jobs[guard_job]
+    # Only the fallback job tests the proven merge; the guard keeps the dispatched ref.
+    ref = f"ref: ${{{{ needs.{guard_job}.outputs.source || github.sha }}}}"
+    assert re.findall(r"^\s*(ref: .+)$", text, re.MULTILINE) == [ref]
+    first_step = re.split(r"\n *- ", jobs[fallback_job].split("uses: actions/checkout@", 1)[1])[0]
+    assert ref in first_step
+    # Reusable-workflow callers grant contents: read, so nothing more may be asked.
+    assert text.count("permissions:") == 1
+    assert "\npermissions:\n  contents: read\n\n" in text
+
+
+@pytest.mark.parametrize("name", ELIGIBLE)
 def test_fallback_workflows_go_through_the_guard(name):
     text = workflow(name)
     for line in (
@@ -215,7 +434,7 @@ def test_only_the_three_test_workflows_accept_a_runner():
     others = [
         path.name
         for path in sorted(WORKFLOWS.glob("*.yml"))
-        if path.name not in {"test.yml", "sdks.yml", "test-boundary.yml"}
+        if path.name not in ELIGIBLE
         and ("runner_label" in path.read_text() or "warp-" in path.read_text())
     ]
     # linux-ci.yml belongs to the ci/base overlay, not to this contract.
@@ -236,3 +455,6 @@ def test_only_pull_request_runs_are_cancelled(name):
     assert block, name
     assert "github.event_name == 'pull_request' && github.event.pull_request.number || github.run_id" in block[1]
     assert block[2] == "${{ github.event_name == 'pull_request' }}"
+    # Only the workflows with a fallback job separate their groups by it.
+    assert block[1].endswith("-${{ inputs.fallback_job }}") == (name in ELIGIBLE)
+    assert ("fallback_job" in block[1]) == (name in ELIGIBLE)

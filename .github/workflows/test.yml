@@ -9,8 +9,8 @@ on:
         type: boolean
         default: false
   workflow_dispatch:
-    # Leave empty for an ordinary run. A runner-capacity fallback sets all three
-    # (.github/CI-FALLBACK.md).
+    # Leave empty for an ordinary run. A runner-capacity fallback sets every one
+    # but the optional source_sha (.github/CI-FALLBACK.md).
     inputs:
       expected_sha:
         description: "Fallback only: exact 40-hex commit of this branch"
@@ -24,6 +24,14 @@ on:
         description: "Fallback only: job time limit, 1..25"
         required: false
         type: string
+      fallback_job:
+        description: "Fallback only: tests-macos"
+        required: false
+        type: string
+      source_sha:
+        description: "Fallback only, optional: merge commit of an open pull request for expected_sha"
+        required: false
+        type: string
   pull_request:
   push:
     branches: [ main ]
@@ -34,7 +42,7 @@ permissions:
 # Cancel only a superseded revision of the same pull request. Every other run
 # (push, tag, dispatch, release) has its own group and is never cancelled.
 concurrency:
-  group: ${{ github.workflow }}-test-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.run_id }}
+  group: ${{ github.workflow }}-test-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.run_id }}-${{ inputs.fallback_job }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
@@ -50,6 +58,7 @@ jobs:
       os: ${{ steps.matrix.outputs.os }}
       runner: ${{ steps.fallback.outputs.runner }}
       minutes: ${{ steps.fallback.outputs.minutes }}
+      source: ${{ steps.fallback.outputs.source }}
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
@@ -65,6 +74,11 @@ jobs:
         EXPECTED_SHA: ${{ inputs.expected_sha }}
         RUNNER_LABEL: ${{ inputs.runner_label }}
         TIMEOUT_MINUTES: ${{ inputs.timeout_minutes }}
+        FALLBACK_JOB: ${{ inputs.fallback_job }}
+        SOURCE_SHA: ${{ inputs.source_sha }}
+        ELIGIBLE_JOB: tests-macos
+        # Read only; used to verify source_sha.
+        GH_TOKEN: ${{ github.token }}
       run: bash scripts/ci-fallback-guard.sh
     - name: Detect code changes
       id: classify
@@ -162,6 +176,7 @@ jobs:
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
+        ref: ${{ needs.changes.outputs.source || github.sha }}
         persist-credentials: false
     - name: Download SOPS 3.13.2
       uses: robinraju/release-downloader@28fc21f50d76778e7023361aa1f863e717d3d56f # v1.13
