@@ -14,9 +14,11 @@ downstream patch, and ``preflight`` verifies the pinned base really is an
 ancestor of what is being released.
 
 ``--dry-run`` prints all mutating commands. The live path validates fork
-lineage, creates an annotated tag and GitHub Release, rewrites the formula
-version and checksum, synchronizes the tap, and performs a live Homebrew
-readback test.
+lineage, Git tag signing configuration, and repository release immutability,
+creates and verifies a signed annotated tag, opens a draft GitHub Release so
+CI workflows can attach attested assets, publishes the immutable Release once
+all assets land, rewrites the formula version and checksum, synchronizes the
+tap, and performs a live Homebrew readback test.
 """
 
 from __future__ import annotations
@@ -118,6 +120,13 @@ RESUME_TAG_ONLY_HINT = (
     f"{FORK_REPO}`, because the Release may exist even though release.py never "
     "saw it return, and it lists the steps release.py has no resume mode for."
 )
+RESUME_DRAFT_HINT = (
+    "The tag is already published and the draft Release exists, but the Release "
+    "is not yet published (not yet locked immutable) -- do not re-run `just "
+    "release`. Follow the 'no formula commit yet' rule in the justfile RESUME "
+    "RULES, including finalizing the draft with `gh release edit <tag> --repo "
+    f"{FORK_REPO} --draft=false` once every CI asset is attached."
+)
 # The release gate is GitHub CI (2026-10-18): free runners, not a cold cargo
 # build on the maintainer's Mac. Actions can take a few seconds to register a
 # push, so look for the run a few times before giving up.
@@ -146,6 +155,14 @@ LINUX_ARTIFACT = "sudo-secretspec-linux-x86_64"
 # job both depend on, and nothing from the other deliverable.
 BOTTLE_JOBS = ("packaging", "bottle", "publish-bottle")
 LINUX_JOBS = ("packaging", "linux-artifact", "publish-linux")
+DEB_WORKFLOW = "sudo-deb.yml"
+DEB_JOBS = ("installer-media", "publish")
+DEB_ARCHES = ("amd64", "arm64")
+DEB_WATCH_SECONDS = 140 * 60
+SIGNED_TAG_MARKERS = (
+    "-----BEGIN SSH SIGNATURE-----",
+    "-----BEGIN PGP SIGNATURE-----",
+)
 LINUX_TARGET = "x86_64-unknown-linux-gnu"
 # The published 0.21.1-sudo.3 through .9 archives are immutable and hold exactly
 # this set; resuming or re-verifying one of them must keep accepting it.
@@ -237,13 +254,17 @@ CI_GATE_WORKFLOW = "linux-ci.yml"
 BREW_ENV = {"HOMEBREW_NO_INSTALL_FROM_API": "1"}
 # The one place that names the escape hatch; every bottle failure repeats it.
 BOTTLE_FALLBACK_HINT = (
-    "The tag and Release are already published, so re-running release.py is "
-    "refused. If the tap still names an earlier release, finish the no-formula-commit "
-    "recovery steps in the justfile: verify the tag archive and attestations, restamp "
-    "the formula, and sync the tagged installer to the tap. Once the tap offers the "
-    "intended version, for an explicit local source build use the matching release "
-    "checkout and run packaging/homebrew/install-or-upgrade.sh --build-from-source "
-    "<release-version>. This compiles the whole crate graph locally."
+    "The tag is already published (and the Release may still be an unpublished "
+    "draft if bottle verification failed before publication), so re-running "
+    "release.py is refused. If the tap still names an earlier release, finish "
+    "the no-formula-commit recovery steps in the justfile: verify the tag "
+    "archive and attestations, finalize any draft with `gh release edit <tag> "
+    f"--repo {FORK_REPO} --draft=false` once CI assets are attached, restamp "
+    "the formula, and sync the tagged installer to the tap. Once the tap offers "
+    "the intended version, for an explicit local source build use the matching "
+    "release checkout and run packaging/homebrew/install-or-upgrade.sh "
+    "--build-from-source <release-version>. This compiles the whole crate graph "
+    "locally."
 )
 CHECKED_INSTALLER_HINT = (
     "Follow the installer's diagnostic above, then retry from the matching release "
@@ -456,6 +477,191 @@ def _require(value: bool, message: str, *, self_sufficient: bool = False) -> Non
         raise ReleaseError(message, self_sufficient=self_sufficient)
 
 
+def verify_signing_config() -> None:
+    """Require Git tag signing configuration before cutting a release.
+
+    Uses whatever signing backend Git is already configured for (SSH, matching
+    the maintainer's tap/formula commit signing, or OpenPGP/GPG). Never reads
+    or prints private keys.
+    """
+    signing_key = output(["git", "config", "--get", "user.signingkey"], check=False)
+    _require(
+        bool(signing_key),
+        "git user.signingkey is not configured; configure SSH or GPG signing "
+        "before cutting a release",
+    )
+    gpg_format = (
+        output(["git", "config", "--get", "gpg.format"], check=False) or "openpgp"
+    )
+    _require(
+        gpg_format in ("openpgp", "ssh"),
+        f"unsupported git gpg.format for signed release tags: {gpg_format!r}",
+    )
+    if gpg_format == "ssh":
+        allowed = output(
+            ["git", "config", "--get", "gpg.ssh.allowedSignersFile"], check=False
+        )
+        _require(
+            bool(allowed),
+            "git gpg.ssh.allowedSignersFile is not configured; required to "
+            "verify SSH-signed tags locally",
+        )
+        _require(
+            Path(os.path.expanduser(allowed)).is_file(),
+            f"git gpg.ssh.allowedSignersFile does not exist: {allowed}",
+        )
+
+
+def verify_immutable_releases_enabled() -> None:
+    """Require repository-level GitHub immutable releases before cutting."""
+    immutability = json.loads(
+        output(["gh", "api", f"repos/{FORK_REPO}/immutable-releases"])
+    )
+    _require(
+        isinstance(immutability, dict) and immutability.get("enabled") is True,
+        f"immutable releases are not enabled on {FORK_REPO}; enable them with: "
+        f"gh api -X PUT repos/{FORK_REPO}/immutable-releases",
+    )
+
+
+def verify_local_tag_signature(release: Release, *, dry_run: bool) -> None:
+    """Verify the newly created signed tag locally before pushing it."""
+    run(["git", "verify-tag", release.tag], dry_run=dry_run)
+
+
+def verify_signed_tag_data(
+    tag_payload: str,
+    *,
+    expected_tag: str,
+    expected_commit: str,
+    local_tag_sha: str,
+    ref_data: Any,
+    tag_data: Any,
+) -> None:
+    """Validate that a tag carries an SSH or PGP signature verified by GitHub."""
+    _require(
+        any(marker in tag_payload for marker in SIGNED_TAG_MARKERS),
+        f"tag {expected_tag} carries no SSH or PGP signature block",
+    )
+    _require(
+        COMMIT_RE.fullmatch(local_tag_sha) is not None,
+        f"local tag SHA for {expected_tag} is invalid: {local_tag_sha!r}",
+    )
+    _require(
+        isinstance(ref_data, dict)
+        and ref_data.get("ref") == f"refs/tags/{expected_tag}",
+        f"remote tag ref mismatch for {expected_tag}: "
+        f"{ref_data.get('ref') if isinstance(ref_data, dict) else ref_data!r}",
+    )
+    ref_obj = ref_data.get("object")
+    _require(
+        isinstance(ref_obj, dict)
+        and ref_obj.get("type") == "tag"
+        and ref_obj.get("sha") == local_tag_sha,
+        f"remote tag object for {expected_tag} is not the expected annotated tag "
+        f"{local_tag_sha}: {ref_obj!r}",
+    )
+    _require(
+        isinstance(tag_data, dict)
+        and tag_data.get("sha") == local_tag_sha
+        and tag_data.get("tag") == expected_tag,
+        f"GitHub tag metadata mismatch for {expected_tag}: "
+        f"sha={tag_data.get('sha') if isinstance(tag_data, dict) else None!r} "
+        f"tag={tag_data.get('tag') if isinstance(tag_data, dict) else None!r}",
+    )
+    tag_obj = tag_data.get("object")
+    _require(
+        isinstance(tag_obj, dict)
+        and tag_obj.get("type") == "commit"
+        and tag_obj.get("sha") == expected_commit,
+        f"tag {expected_tag} points to {tag_obj!r}, expected commit {expected_commit}",
+    )
+    verification = tag_data.get("verification")
+    signature = (
+        verification.get("signature") if isinstance(verification, dict) else None
+    )
+    _require(
+        isinstance(verification, dict)
+        and verification.get("verified") is True
+        and verification.get("reason") == "valid"
+        and isinstance(signature, str)
+        and signature.startswith(SIGNED_TAG_MARKERS),
+        f"tag {expected_tag} signature is not verified as SSH/PGP by GitHub: "
+        f"verified={verification.get('verified') if isinstance(verification, dict) else None!r} "
+        f"reason={verification.get('reason') if isinstance(verification, dict) else None!r}",
+    )
+
+
+def verify_ci_signed_tag(repo: str, tag: str, expected_commit: str) -> None:
+    """Verify the checked-out release tag is signed and GitHub-verified."""
+    tag_type = output(["git", "cat-file", "-t", f"refs/tags/{tag}"])
+    _require(
+        tag_type == "tag",
+        f"tag {tag} is a {tag_type!r} object, expected a signed annotated tag",
+    )
+    local_tag_sha = output(["git", "rev-parse", f"refs/tags/{tag}"])
+    local_commit = output(["git", "rev-parse", f"refs/tags/{tag}^{{commit}}"])
+    _require(
+        local_commit == expected_commit,
+        f"local tag {tag} points to commit {local_commit!r}, expected {expected_commit!r}",
+    )
+    tag_payload = output(["git", "cat-file", "-p", f"refs/tags/{tag}"])
+    ref_data = json.loads(output(["gh", "api", f"repos/{repo}/git/ref/tags/{tag}"]))
+    ref_obj = ref_data.get("object") if isinstance(ref_data, dict) else None
+    obj_sha = ref_obj.get("sha") if isinstance(ref_obj, dict) else None
+    _require(
+        isinstance(obj_sha, str) and COMMIT_RE.fullmatch(obj_sha) is not None,
+        f"remote tag {tag} returned no valid tag object SHA: {ref_obj!r}",
+    )
+    tag_data = json.loads(output(["gh", "api", f"repos/{repo}/git/tags/{obj_sha}"]))
+    verify_signed_tag_data(
+        tag_payload,
+        expected_tag=tag,
+        expected_commit=expected_commit,
+        local_tag_sha=local_tag_sha,
+        ref_data=ref_data,
+        tag_data=tag_data,
+    )
+
+
+def verify_remote_tag_signature(release: Release) -> None:
+    """Confirm GitHub recorded this exact local signed tag as verified."""
+    local_commit = output(["git", "rev-parse", f"refs/tags/{release.tag}^{{commit}}"])
+    _require(
+        COMMIT_RE.fullmatch(local_commit) is not None,
+        f"local tag {release.tag} did not resolve to a commit SHA: {local_commit!r}",
+    )
+    verify_ci_signed_tag(FORK_REPO, release.tag, local_commit)
+
+
+def verify_published_release(release: Release) -> None:
+    """Confirm the GitHub Release is published (not draft) and immutable."""
+    published = json.loads(
+        output(
+            [
+                "gh",
+                "release",
+                "view",
+                release.tag,
+                "--repo",
+                FORK_REPO,
+                "--json",
+                "tagName,name,isDraft,isImmutable",
+            ]
+        )
+    )
+    _require(
+        published
+        == {
+            "tagName": release.tag,
+            "name": release.title,
+            "isDraft": False,
+            "isImmutable": True,
+        },
+        f"release readback mismatch: {published!r}",
+    )
+
+
 def preflight(release: Release, *, allow_dirty: bool) -> None:
     status = output(["git", "status", "--porcelain"])
     _require(
@@ -527,6 +733,8 @@ def preflight(release: Release, *, allow_dirty: bool) -> None:
     _require(
         parent == UPSTREAM_REPO, f"fork parent must be {UPSTREAM_REPO}, got {parent!r}"
     )
+    verify_signing_config()
+    verify_immutable_releases_enabled()
 
 
 def find_run(branch: str, sha: str, *, workflow: str | None = None) -> int:
@@ -952,7 +1160,7 @@ def tag_tree(release: Release) -> dict[str, tuple[str, str]] | None:
 
 
 def archive_facts(
-    release: Release, *, dry_run: bool
+    release: Release, *, dry_run: bool, draft: bool = False
 ) -> tuple[str, str | None, dict[str, tuple[str, str]] | None]:
     """The tag archive's sha256, embedded commit id and tree, from one download.
 
@@ -1035,9 +1243,10 @@ def archive_facts(
             )
             time.sleep(delay)
             delay *= 2
+    hint = RESUME_DRAFT_HINT if draft else RESUME_BY_HAND_HINT
     raise ReleaseError(
         f"could not fetch {release.archive_url} after {ARCHIVE_ATTEMPTS} attempts: "
-        f"{last_error}. {RESUME_BY_HAND_HINT}",
+        f"{last_error}. {hint}",
         self_sufficient=True,
     )
 
@@ -1161,9 +1370,9 @@ def describe_tree_mismatch(
     return "; ".join(parts) or "same paths, same content -- compare the walk itself"
 
 
-def archive_sha256(release: Release, *, dry_run: bool) -> str:
+def archive_sha256(release: Release, *, dry_run: bool, draft: bool = False) -> str:
     """The sha256 of the tag's source archive, downloaded at most once."""
-    return archive_facts(release, dry_run=dry_run)[0]
+    return archive_facts(release, dry_run=dry_run, draft=draft)[0]
 
 
 def create_tag_and_release(
@@ -1171,10 +1380,23 @@ def create_tag_and_release(
 ) -> None:
     if output(["git", "tag", "--list", release.tag]) and not dry_run:
         raise ReleaseError(f"local tag already exists: {release.tag}")
-    run(["git", "tag", "-a", release.tag, "-m", release.title], dry_run=dry_run)
+    run(["git", "tag", "-s", release.tag, "-m", release.title], dry_run=dry_run)
     state.tag_created = not dry_run
+    try:
+        verify_local_tag_signature(release, dry_run=dry_run)
+    except subprocess.CalledProcessError as error:
+        if state.tag_created:
+            run(["git", "tag", "-d", release.tag], check=False)
+            state.tag_created = False
+        raise ReleaseError(
+            f"local tag signature verification failed for {release.tag}: "
+            f"{describe(error)}"
+        ) from error
     run(["git", "push", "origin", release.tag], dry_run=dry_run)
     state.tag_pushed = not dry_run
+    # Create the GitHub Release as a draft so CI publish jobs can attach
+    # attested assets before `publish_release` finalizes it under repository
+    # release immutability.
     if dry_run:
         run(
             [
@@ -1182,6 +1404,8 @@ def create_tag_and_release(
                 "release",
                 "create",
                 release.tag,
+                "--draft",
+                "--verify-tag",
                 "--repo",
                 FORK_REPO,
                 "--title",
@@ -1201,6 +1425,8 @@ def create_tag_and_release(
                 "release",
                 "create",
                 release.tag,
+                "--draft",
+                "--verify-tag",
                 "--repo",
                 FORK_REPO,
                 "--title",
@@ -1220,6 +1446,163 @@ def create_tag_and_release(
         # reaper deleting the file cannot raise at all -- an earlier version of
         # this comment named exactly that (adversary F4, ninth review).
         state.release_created = True
+
+
+def deb_asset_names(release: Release) -> list[str]:
+    deb_version = release.version.replace(
+        f"-{DOWNSTREAM_SUFFIX}.", f"+{DOWNSTREAM_SUFFIX}."
+    )
+    return [
+        f"sudo-secretspec_{deb_version}_{arch}.deb{ext}"
+        for arch in DEB_ARCHES
+        for ext in ("", ".sha256")
+    ]
+
+
+def _deb_asset_digests(release: Release, *, context: str) -> dict[str, str]:
+    expected = deb_asset_names(release)
+    published = json.loads(
+        output(
+            ["gh", "release", "view", release.tag, "-R", FORK_REPO, "--json", "assets"]
+        )
+    )
+    assets = published.get("assets") if isinstance(published, dict) else None
+    _require(isinstance(assets, list), f"unreadable asset list on {context}")
+    digests: dict[str, str] = {}
+    counts: dict[str, int] = {}
+    for asset in assets:
+        if not isinstance(asset, dict):
+            continue
+        name = asset.get("name")
+        if name in expected:
+            counts[name] = counts.get(name, 0) + 1
+            digest = asset.get("digest")
+            _require(
+                isinstance(digest, str)
+                and digest.startswith("sha256:")
+                and SHA256_RE.fullmatch(digest.removeprefix("sha256:")) is not None,
+                f"Debian asset {name} lacks a valid sha256 digest on {context}: {digest!r}",
+            )
+            digests[name] = digest
+    _require(
+        all(counts.get(name) == 1 for name in expected),
+        f"Debian assets missing or duplicated on {context}",
+    )
+    return digests
+
+
+def wait_for_deb_publish(release: Release, *, dry_run: bool) -> dict[str, str]:
+    """Wait for ``sudo-deb.yml`` to attach Debian assets to the draft release.
+
+    Immutable releases reject asset uploads once published, so every workflow
+    that attaches assets to a release tag must finish before
+    ``publish_release`` removes the draft flag. Returns the draft asset digests
+    so ``verify_published_deb_assets`` can confirm nothing changed across the
+    mutable draft window once the Release is locked immutable.
+    """
+    if dry_run:
+        log(f"[dry-run] wait for {DEB_WORKFLOW} on {release.tag}")
+        return {}
+    sha = output(["git", "rev-parse", f"{release.tag}^{{commit}}"])
+    run_id = find_run(release.tag, sha, workflow=DEB_WORKFLOW)
+    watch_jobs(
+        run_id,
+        DEB_JOBS,
+        "the Debian package release run did not pass",
+        timeout_s=DEB_WATCH_SECONDS,
+    )
+    return _deb_asset_digests(release, context="the draft release")
+
+
+def verify_published_deb_assets(
+    release: Release, expected_digests: dict[str, str], *, dry_run: bool
+) -> None:
+    """Re-verify Debian assets after ``publish_release`` locks them immutable."""
+    if dry_run:
+        log(f"[dry-run] re-verify published Debian assets on {release.tag}")
+        return
+    published_digests = _deb_asset_digests(release, context="the published release")
+    _require(
+        published_digests == expected_digests,
+        "published Debian asset digests changed between draft verification and "
+        "release publication",
+    )
+
+
+def verify_published_linux_assets(
+    release: Release, expected_digests: dict[str, str], *, dry_run: bool
+) -> None:
+    """Re-download and hash Linux assets after ``publish_release`` locks them immutable."""
+    if dry_run:
+        log(f"[dry-run] re-verify published Linux assets on {release.tag}")
+        return
+    name = linux_asset_name(release)
+    names = [name, f"{name}.sha256"]
+    _require(
+        set(expected_digests) == set(names),
+        "expected Linux asset digests do not match the release filenames",
+    )
+    published = json.loads(
+        output(
+            ["gh", "release", "view", release.tag, "-R", FORK_REPO, "--json", "assets"]
+        )
+    )
+    asset_names = [asset.get("name") for asset in published["assets"]]
+    _require(
+        all(asset_names.count(n) == 1 for n in names),
+        "Linux assets missing or duplicated on the published release",
+    )
+    with tempfile.TemporaryDirectory(prefix="sudo-secretspec-linux-locked-") as work:
+        for asset_name in names:
+            asset_dir = Path(work) / asset_name
+            asset_dir.mkdir()
+            run(
+                ["gh", "release", "download", release.tag, "-R", FORK_REPO]
+                + ["--pattern", asset_name, "-D", str(asset_dir)]
+            )
+            _require(
+                sorted(p.name for p in asset_dir.iterdir()) == [asset_name],
+                f"unexpected downloaded Linux release asset: {asset_name}",
+            )
+            landed = asset_dir / asset_name
+            _require(
+                landed.is_file()
+                and not landed.is_symlink()
+                and file_sha256(landed) == expected_digests[asset_name],
+                f"published immutable Linux asset differs from CI artifact: {asset_name}",
+            )
+
+
+def wait_for_bottle_publish(release: Release, *, dry_run: bool) -> None:
+    """Wait for ``sudo-release.yml`` bottle upload when skipping local Homebrew."""
+    if dry_run:
+        log(f"[dry-run] wait for {BOTTLE_WORKFLOW} bottle publish on {release.tag}")
+        return
+    sha = output(["git", "rev-parse", f"{release.tag}^{{commit}}"])
+    run_id = find_run(release.tag, sha, workflow=BOTTLE_WORKFLOW)
+    watch_jobs(
+        run_id,
+        BOTTLE_JOBS,
+        "the bottle publish run did not pass",
+        timeout_s=BOTTLE_WATCH_SECONDS,
+    )
+
+
+def publish_release(release: Release, state: CleanupState, *, dry_run: bool) -> None:
+    """Publish the draft GitHub Release, locking its tag and assets immutable."""
+    run(
+        [
+            "gh",
+            "release",
+            "edit",
+            release.tag,
+            "--repo",
+            FORK_REPO,
+            "--draft=false",
+        ],
+        dry_run=dry_run,
+    )
+    state.release_published = not dry_run
 
 
 def update_formula_commit(
@@ -1710,7 +2093,7 @@ def fetch_bottle(release: Release, dest: Path, *, dry_run: bool) -> list[Path]:
         verify_attestation(source, source_ref=ref, source_digest=sha)
         _require(
             source.read_text(encoding="utf-8").strip()
-            == archive_sha256(release, dry_run=False),
+            == archive_sha256(release, dry_run=False, draft=True),
             "the CI build compiled a different source archive than the one the "
             "formula will pin",
         )
@@ -1972,28 +2355,8 @@ def verify_readback(release: Release, prefix: str) -> None:
         parent_slug(repo) == UPSTREAM_REPO,
         "fork lineage readback mismatch",
     )
-    ref = json.loads(
-        output(["gh", "api", f"repos/{FORK_REPO}/git/ref/tags/{release.tag}"])
-    )
-    _require(ref.get("ref") == f"refs/tags/{release.tag}", "tag readback mismatch")
-    published = json.loads(
-        output(
-            [
-                "gh",
-                "release",
-                "view",
-                release.tag,
-                "--repo",
-                FORK_REPO,
-                "--json",
-                "tagName,name,isDraft",
-            ]
-        )
-    )
-    _require(
-        published == {"tagName": release.tag, "name": release.title, "isDraft": False},
-        "release readback mismatch",
-    )
+    verify_remote_tag_signature(release)
+    verify_published_release(release)
     version = output([str(Path(prefix) / "bin" / "secretspec"), "--version"])
     _require(
         release.version in version, f"installed engine version mismatch: {version!r}"
@@ -2007,6 +2370,7 @@ class CleanupState:
     # Set only once `gh release create` has returned, so the resume hint can
     # claim the Release exists only when it does (adversary F4, 2026-10-23).
     release_created: bool = False
+    release_published: bool = False
     formula_changed: bool = False
 
 
@@ -2137,7 +2501,12 @@ def main(argv: list[str] | None = None) -> int:
             # without the type name the operator cannot tell a ValueError from
             # an OSError (adversary F2, 2026-10-23).
             detail = f"{type(error).__name__}: {error}"
-        hint = RESUME_BY_HAND_HINT if state.release_created else RESUME_TAG_ONLY_HINT
+        if state.release_published:
+            hint = RESUME_BY_HAND_HINT
+        elif state.release_created:
+            hint = RESUME_DRAFT_HINT
+        else:
+            hint = RESUME_TAG_ONLY_HINT
         raise ReleaseError(f"{detail}. {hint}", self_sufficient=True) from error
     log(f"done: {release.title} ({release.tag})")
     return 0
@@ -2157,32 +2526,51 @@ def _release_body(
         # Linux is required even when the operator skips Homebrew or chooses
         # a local bottle fallback: neither option changes Linux publication.
         with tempfile.TemporaryDirectory(prefix="sudo-secretspec-linux-") as work:
-            fetch_linux(release, Path(work), dry_run=args.dry_run)
-        if not args.skip_homebrew:
-            with tempfile.TemporaryDirectory(prefix="sudo-secretspec-bottle-") as work:
-                # Wait for the bottle before the tap moves: a failed bottle then
-                # leaves the tap on the previous release instead of half-updated.
-                jsons = (
-                    []
-                    if args.build_from_source
-                    else fetch_bottle(release, Path(work), dry_run=args.dry_run)
-                )
-                update_formula_commit(release, dry_run=args.dry_run, state=state)
-                sync_tap(release, args.tap_path, dry_run=args.dry_run)
-                if not args.build_from_source:
-                    merge_bottle(release, args.tap_path, jsons, dry_run=args.dry_run)
-                brew_refresh(release, dry_run=args.dry_run)
-                installer = Path(work) / "install-or-upgrade.sh"
-                if not args.dry_run:
-                    write_tagged_installer(release, installer)
-                prefix = brew_install_and_test(
-                    installer=installer,
-                    version=release.version,
-                    build_from_source=args.build_from_source,
-                    dry_run=args.dry_run,
-                )
+            linux_paths = fetch_linux(release, Path(work), dry_run=args.dry_run)
+            linux_digests = (
+                {}
+                if args.dry_run
+                else {path.name: file_sha256(path) for path in linux_paths}
+            )
+        deb_digests = wait_for_deb_publish(release, dry_run=args.dry_run)
+        if args.skip_homebrew:
+            if not args.build_from_source:
+                wait_for_bottle_publish(release, dry_run=args.dry_run)
+            publish_release(release, state, dry_run=args.dry_run)
+            verify_published_linux_assets(release, linux_digests, dry_run=args.dry_run)
+            verify_published_deb_assets(release, deb_digests, dry_run=args.dry_run)
             if not args.dry_run:
-                verify_readback(release, prefix)
+                verify_remote_tag_signature(release)
+                verify_published_release(release)
+            return
+        with tempfile.TemporaryDirectory(prefix="sudo-secretspec-bottle-") as work:
+            # Wait for the bottle before finalizing the immutable draft release
+            # and before the tap moves: once published, no more assets can be
+            # uploaded, and a failed bottle leaves the tap on the previous release.
+            jsons = (
+                []
+                if args.build_from_source
+                else fetch_bottle(release, Path(work), dry_run=args.dry_run)
+            )
+            publish_release(release, state, dry_run=args.dry_run)
+            verify_published_linux_assets(release, linux_digests, dry_run=args.dry_run)
+            verify_published_deb_assets(release, deb_digests, dry_run=args.dry_run)
+            update_formula_commit(release, dry_run=args.dry_run, state=state)
+            sync_tap(release, args.tap_path, dry_run=args.dry_run)
+            if not args.build_from_source:
+                merge_bottle(release, args.tap_path, jsons, dry_run=args.dry_run)
+            brew_refresh(release, dry_run=args.dry_run)
+            installer = Path(work) / "install-or-upgrade.sh"
+            if not args.dry_run:
+                write_tagged_installer(release, installer)
+            prefix = brew_install_and_test(
+                installer=installer,
+                version=release.version,
+                build_from_source=args.build_from_source,
+                dry_run=args.dry_run,
+            )
+        if not args.dry_run:
+            verify_readback(release, prefix)
 
 
 def describe(error: subprocess.CalledProcessError) -> str:

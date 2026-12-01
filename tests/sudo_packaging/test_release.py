@@ -105,6 +105,14 @@ PREFLIGHT_GIT_OUTPUTS = {
     ("git", "rev-parse", "v0.21.1^{commit}"): "abc\n",
     ("git", "merge-base", "--is-ancestor", "v0.21.1", "HEAD"): "",
     ("git", "show", "v0.21.1:Cargo.toml"): '[workspace.package]\nversion = "0.21.1"\n',
+    ("git", "config", "--get", "user.signingkey"): "~/.ssh/git_signing_key.pub\n",
+    ("git", "config", "--get", "gpg.format"): "ssh\n",
+    ("git", "config", "--get", "gpg.ssh.allowedSignersFile"): f"{Path(__file__)}\n",
+    (
+        "gh",
+        "api",
+        "repos/frdminc/sudo-secretspec/immutable-releases",
+    ): json.dumps({"enabled": True, "enforced_by_owner": False}),
 }
 
 
@@ -215,27 +223,7 @@ def test_preflight_validates_branch_remotes_lineage_and_fork(monkeypatch, releas
         calls.append(argv)
         key = tuple(argv)
         outputs = {
-            ("git", "status", "--porcelain"): "",
-            ("git", "branch", "--show-current"): "sudo-main\n",
-            (
-                "git",
-                "remote",
-                "get-url",
-                "origin",
-            ): "https://github.com/frdminc/sudo-secretspec.git\n",
-            (
-                "git",
-                "remote",
-                "get-url",
-                "upstream",
-            ): "https://github.com/cachix/secretspec.git\n",
-            ("git", "rev-parse", "v0.21.1^{commit}"): "abc\n",
-            ("git", "merge-base", "--is-ancestor", "v0.21.1", "HEAD"): "",
-            (
-                "git",
-                "show",
-                "v0.21.1:Cargo.toml",
-            ): '[workspace.package]\nversion = "0.21.1"\n',
+            **PREFLIGHT_GIT_OUTPUTS,
             (
                 "gh",
                 "repo",
@@ -446,9 +434,14 @@ def test_dry_run_lists_remote_actions_without_running(
     monkeypatch.setattr(release, "run_tests", lambda **kwargs: None)
     assert release.main(["--version", cut.version, "--dry-run", "--skip-tests"]) == 0
     output = capsys.readouterr().out
-    assert f"git tag -a {cut.tag}" in output
+    assert f"git tag -s {cut.tag}" in output
+    assert f"git verify-tag {cut.tag}" in output
     assert f"git push origin {cut.tag}" in output
     assert "gh release create" in output
+    assert "--draft" in output
+    assert "--verify-tag" in output
+    assert f"gh release edit {cut.tag}" in output
+    assert "--draft=false" in output
     assert "Formula/sudo-secretspec.rb" in output
 
 
@@ -474,7 +467,20 @@ def test_dry_run_aborts_when_preflight_fails(monkeypatch, release, cut):
 def test_verify_readback_accepts_gh_parent_without_name_with_owner(
     monkeypatch, release, cut
 ):
+    tag_sha = "a" * 40
+    commit_sha = "b" * 40
+
     def fake_run(argv, **kwargs):
+        if argv == ["git", "cat-file", "-t", f"refs/tags/{cut.tag}"]:
+            return completed(argv, "tag\n")
+        if argv == ["git", "rev-parse", f"refs/tags/{cut.tag}"]:
+            return completed(argv, f"{tag_sha}\n")
+        if argv == ["git", "rev-parse", f"refs/tags/{cut.tag}^{{commit}}"]:
+            return completed(argv, f"{commit_sha}\n")
+        if argv == ["git", "cat-file", "-p", f"refs/tags/{cut.tag}"]:
+            return completed(
+                argv, f"object {commit_sha}\n-----BEGIN SSH SIGNATURE-----\n"
+            )
         if argv[:3] == ["gh", "repo", "view"]:
             return completed(
                 argv,
@@ -493,11 +499,40 @@ def test_verify_readback_accepts_gh_parent_without_name_with_owner(
                         "tagName": cut.tag,
                         "name": cut.title,
                         "isDraft": False,
+                        "isImmutable": True,
                     }
                 ),
             )
-        if argv[:2] == ["gh", "api"]:
-            return completed(argv, json.dumps({"ref": f"refs/tags/{cut.tag}"}))
+        if argv[:3] == [
+            "gh",
+            "api",
+            f"repos/{release.FORK_REPO}/git/ref/tags/{cut.tag}",
+        ]:
+            return completed(
+                argv,
+                json.dumps(
+                    {
+                        "ref": f"refs/tags/{cut.tag}",
+                        "object": {"type": "tag", "sha": tag_sha},
+                    }
+                ),
+            )
+        if argv[:3] == ["gh", "api", f"repos/{release.FORK_REPO}/git/tags/{tag_sha}"]:
+            return completed(
+                argv,
+                json.dumps(
+                    {
+                        "sha": tag_sha,
+                        "tag": cut.tag,
+                        "object": {"type": "commit", "sha": commit_sha},
+                        "verification": {
+                            "verified": True,
+                            "reason": "valid",
+                            "signature": "-----BEGIN SSH SIGNATURE-----\n...",
+                        },
+                    }
+                ),
+            )
         if argv[-1:] == ["--version"]:
             return completed(argv, f"secretspec {cut.version}\n")
         return completed(argv)
@@ -510,9 +545,21 @@ def test_verify_readback_checks_repo_tag_release_and_installed_version(
     monkeypatch, release, cut
 ):
     calls = []
+    tag_sha = "a" * 40
+    commit_sha = "b" * 40
 
     def fake_run(argv, **kwargs):
         calls.append(argv)
+        if argv == ["git", "cat-file", "-t", f"refs/tags/{cut.tag}"]:
+            return completed(argv, "tag\n")
+        if argv == ["git", "rev-parse", f"refs/tags/{cut.tag}"]:
+            return completed(argv, f"{tag_sha}\n")
+        if argv == ["git", "rev-parse", f"refs/tags/{cut.tag}^{{commit}}"]:
+            return completed(argv, f"{commit_sha}\n")
+        if argv == ["git", "cat-file", "-p", f"refs/tags/{cut.tag}"]:
+            return completed(
+                argv, f"object {commit_sha}\n-----BEGIN SSH SIGNATURE-----\n"
+            )
         if argv[:3] == ["gh", "repo", "view"]:
             return completed(
                 argv,
@@ -531,6 +578,7 @@ def test_verify_readback_checks_repo_tag_release_and_installed_version(
                         "tagName": cut.tag,
                         "name": cut.title,
                         "isDraft": False,
+                        "isImmutable": True,
                     }
                 ),
             )
@@ -539,7 +587,31 @@ def test_verify_readback_checks_repo_tag_release_and_installed_version(
             "api",
             f"repos/{release.FORK_REPO}/git/ref/tags/{cut.tag}",
         ]:
-            return completed(argv, json.dumps({"ref": f"refs/tags/{cut.tag}"}))
+            return completed(
+                argv,
+                json.dumps(
+                    {
+                        "ref": f"refs/tags/{cut.tag}",
+                        "object": {"type": "tag", "sha": tag_sha},
+                    }
+                ),
+            )
+        if argv[:3] == ["gh", "api", f"repos/{release.FORK_REPO}/git/tags/{tag_sha}"]:
+            return completed(
+                argv,
+                json.dumps(
+                    {
+                        "sha": tag_sha,
+                        "tag": cut.tag,
+                        "object": {"type": "commit", "sha": commit_sha},
+                        "verification": {
+                            "verified": True,
+                            "reason": "valid",
+                            "signature": "-----BEGIN SSH SIGNATURE-----\n...",
+                        },
+                    }
+                ),
+            )
         if argv[-1:] == ["--version"]:
             return completed(argv, f"secretspec {cut.version}\n")
         return completed(argv)
@@ -547,6 +619,10 @@ def test_verify_readback_checks_repo_tag_release_and_installed_version(
     monkeypatch.setattr(release, "run", fake_run)
     release.verify_readback(cut, "/opt/homebrew/opt/sudo-secretspec")
     assert any(argv[:3] == ["gh", "release", "view"] for argv in calls)
+    assert any(
+        argv[:3] == ["gh", "api", f"repos/{release.FORK_REPO}/git/tags/{tag_sha}"]
+        for argv in calls
+    )
     assert any(argv[-1:] == ["--version"] for argv in calls)
 
 
@@ -2540,24 +2616,35 @@ def test_any_post_publication_failure_names_the_resume_path(
     assert type(error).__name__ in message, message
 
 
-def _published(monkeypatch, release, *, release_created=True):
+def _published(monkeypatch, release, *, release_created=True, release_published=None):
     """Stub everything up to the post-publication path, leaving the release
     "published" exactly as far as the caller asks.
 
-    `tag_pushed` and `release_created` are set separately because
-    `create_tag_and_release` sets them at different moments -- the push, then
-    `gh release create` -- and the resume hint has to tell the two apart.
+    `tag_pushed`, `release_created`, and `release_published` are set separately
+    because `create_tag_and_release` pushes the tag and creates a draft Release
+    before `publish_release` finalizes it, and the resume hint distinguishes
+    each state.
     """
+    if release_published is None:
+        release_published = release_created
 
     def publish(_release, _notes, state, **_kwargs):
         state.tag_pushed = True
         state.release_created = release_created
+        state.release_published = release_published
 
     monkeypatch.setattr(release, "preflight", lambda _release, **kwargs: None)
     monkeypatch.setattr(release, "run", lambda argv, **kwargs: completed(argv))
     monkeypatch.setattr(release, "create_tag_and_release", publish)
     monkeypatch.setattr(release, "fetch_bottle", lambda *a, **k: [])
     monkeypatch.setattr(release, "fetch_linux", lambda *a, **k: [])
+    monkeypatch.setattr(release, "wait_for_deb_publish", lambda *a, **k: {})
+    monkeypatch.setattr(release, "wait_for_bottle_publish", lambda *a, **k: None)
+    monkeypatch.setattr(release, "publish_release", lambda *a, **k: None)
+    monkeypatch.setattr(release, "verify_published_linux_assets", lambda *a, **k: None)
+    monkeypatch.setattr(release, "verify_published_deb_assets", lambda *a, **k: None)
+    monkeypatch.setattr(release, "verify_remote_tag_signature", lambda *a, **k: None)
+    monkeypatch.setattr(release, "verify_published_release", lambda *a, **k: None)
     monkeypatch.setattr(release, "update_formula_commit", lambda *a, **k: None)
     monkeypatch.setattr(release, "sync_tap", lambda *a, **k: None)
     monkeypatch.setattr(release, "merge_bottle", lambda *a, **k: None)
@@ -3294,6 +3381,7 @@ def test_the_tag_only_hint_and_the_justfile_rule_it_points_at_stay_together(rele
         assert command.startswith("gh "), command
         assert f"--repo {fork}" in command, command
         if command.startswith("gh release create"):
+            assert "--draft" in command, command
             assert "--verify-tag" in command, command
         assert not command.startswith(("gh release upload", "gh api")), command
     # The title is read and checked in ONE chain with the create, so an empty
@@ -3301,7 +3389,7 @@ def test_the_tag_only_hint_and_the_justfile_rule_it_points_at_stay_together(rele
     # adversary F4, thirteenth review).
     chain = (
         "title=$(git tag -l --format='%(contents:subject)' <tag>) && test -n "
-        '"$title" && gh release create <tag> --verify-tag --repo '
+        '"$title" && gh release create <tag> --draft --verify-tag --repo '
         f'{fork} --title "$title" --notes-file <notes>'
     )
     # The whole span, not a substring of it: a fallback appended inside the
@@ -3311,10 +3399,14 @@ def test_the_tag_only_hint_and_the_justfile_rule_it_points_at_stay_together(rele
     # Nothing tells the operator to upload assets by hand.
     assert "Never upload assets by hand" in step3
     assert "gh release upload" not in bullet
+    assert f"`gh release edit <tag> --repo {fork} --draft=false`" in step4, step4
     # Step 4 names the checks the hand route has to reproduce, in order, and
     # the one-download condition they depend on.
     names = [
+        "fetch_linux",
+        "wait_for_deb_publish",
         "fetch_bottle",
+        "gh release edit <tag>",
         "update_formula_commit",
         "require_archive_matches_tag",
         "sync_tap",
@@ -3418,6 +3510,9 @@ def test_main_pours_the_bottle_unless_told_to_build_from_source(
     monkeypatch.setattr(
         release, "fetch_bottle", lambda *a, **k: seen.append("fetch") or []
     )
+    monkeypatch.setattr(
+        release, "publish_release", lambda *a, **k: seen.append("publish")
+    )
     monkeypatch.setattr(release, "merge_bottle", lambda *a, **k: seen.append("merge"))
     monkeypatch.setattr(release, "sync_tap", lambda *a, **k: seen.append("sync"))
     monkeypatch.setattr(
@@ -3427,10 +3522,11 @@ def test_main_pours_the_bottle_unless_told_to_build_from_source(
     )
     release.main(["--version", cut.version, "--dry-run", "--skip-tests", *flags])
     if flags:
-        assert seen == ["sync", "install source=True"]
+        assert seen == ["publish", "sync", "install source=True"]
     else:
-        # The bottle is awaited before the tap moves, merged after it.
-        assert seen == ["fetch", "sync", "merge", "install source=False"]
+        # The bottle is awaited before finalizing the draft release and before
+        # the tap moves, then merged after the tap sync.
+        assert seen == ["fetch", "publish", "sync", "merge", "install source=False"]
 
 
 # Linux release media is deliberately much narrower than a source archive.
@@ -3910,3 +4006,683 @@ def test_sync_tap_installs_matching_executable_command(
         str(release.TAP_FORMULA_REL),
         str(release.TAP_INSTALLER_REL),
     ] in commands
+
+
+def test_preflight_accepts_openpgp_signing_without_allowed_signers(
+    monkeypatch, release
+):
+    outputs = {
+        **PREFLIGHT_GIT_OUTPUTS,
+        ("git", "config", "--get", "user.signingkey"): "ABCD1234EFGH5678\n",
+        ("git", "config", "--get", "gpg.format"): "",
+        ("git", "config", "--get", "gpg.ssh.allowedSignersFile"): "",
+        (
+            "gh",
+            "repo",
+            "view",
+            "frdminc/sudo-secretspec",
+            "--json",
+            "nameWithOwner,parent,defaultBranchRef",
+        ): json.dumps(
+            {
+                "nameWithOwner": "frdminc/sudo-secretspec",
+                "parent": {"nameWithOwner": "cachix/secretspec"},
+                "defaultBranchRef": {"name": "sudo-main"},
+            }
+        ),
+    }
+    monkeypatch.setattr(
+        release,
+        "run",
+        lambda argv, **kwargs: completed(argv, outputs.get(tuple(argv), "")),
+    )
+    release.preflight(workspace_release(release), allow_dirty=False)
+
+
+@pytest.mark.parametrize(
+    ("overrides", "pattern"),
+    [
+        ({("git", "config", "--get", "user.signingkey"): ""}, "user.signingkey"),
+        (
+            {("git", "config", "--get", "gpg.format"): "x509\n"},
+            "unsupported git gpg.format",
+        ),
+        (
+            {("git", "config", "--get", "gpg.ssh.allowedSignersFile"): ""},
+            "allowedSignersFile is not configured",
+        ),
+        (
+            {
+                (
+                    "git",
+                    "config",
+                    "--get",
+                    "gpg.ssh.allowedSignersFile",
+                ): "/nonexistent/allowed_signers\n"
+            },
+            "allowedSignersFile does not exist",
+        ),
+    ],
+    ids=["no_key", "bad_format", "no_allowed_signers", "missing_allowed_signers_file"],
+)
+def test_preflight_refuses_missing_or_invalid_signing_config(
+    monkeypatch, release, overrides, pattern
+):
+    outputs = {
+        **PREFLIGHT_GIT_OUTPUTS,
+        **overrides,
+        (
+            "gh",
+            "repo",
+            "view",
+            "frdminc/sudo-secretspec",
+            "--json",
+            "nameWithOwner,parent,defaultBranchRef",
+        ): json.dumps(
+            {
+                "nameWithOwner": "frdminc/sudo-secretspec",
+                "parent": {"nameWithOwner": "cachix/secretspec"},
+                "defaultBranchRef": {"name": "sudo-main"},
+            }
+        ),
+    }
+    monkeypatch.setattr(
+        release,
+        "run",
+        lambda argv, **kwargs: completed(argv, outputs.get(tuple(argv), "")),
+    )
+    with pytest.raises(release.ReleaseError, match=pattern):
+        release.preflight(workspace_release(release), allow_dirty=False)
+
+
+def test_preflight_refuses_when_immutable_releases_are_disabled(monkeypatch, release):
+    outputs = {
+        **PREFLIGHT_GIT_OUTPUTS,
+        (
+            "gh",
+            "repo",
+            "view",
+            "frdminc/sudo-secretspec",
+            "--json",
+            "nameWithOwner,parent,defaultBranchRef",
+        ): json.dumps(
+            {
+                "nameWithOwner": "frdminc/sudo-secretspec",
+                "parent": {"nameWithOwner": "cachix/secretspec"},
+                "defaultBranchRef": {"name": "sudo-main"},
+            }
+        ),
+        (
+            "gh",
+            "api",
+            "repos/frdminc/sudo-secretspec/immutable-releases",
+        ): json.dumps({"enabled": False, "enforced_by_owner": False}),
+    }
+    monkeypatch.setattr(
+        release,
+        "run",
+        lambda argv, **kwargs: completed(argv, outputs.get(tuple(argv), "")),
+    )
+    with pytest.raises(
+        release.ReleaseError, match="immutable releases are not enabled"
+    ):
+        release.preflight(workspace_release(release), allow_dirty=False)
+
+
+def test_create_tag_and_release_signs_verifies_and_creates_draft(
+    monkeypatch, release, cut
+):
+    calls = []
+    state = release.CleanupState()
+    monkeypatch.setattr(release, "output", lambda argv, **kwargs: "")
+    monkeypatch.setattr(
+        release, "run", lambda argv, **kwargs: calls.append(argv) or completed(argv)
+    )
+    release.create_tag_and_release(cut, "notes", state, dry_run=False)
+    assert calls[0] == ["git", "tag", "-s", cut.tag, "-m", cut.title]
+    assert calls[1] == ["git", "verify-tag", cut.tag]
+    assert calls[2] == ["git", "push", "origin", cut.tag]
+    assert calls[3][:6] == [
+        "gh",
+        "release",
+        "create",
+        cut.tag,
+        "--draft",
+        "--verify-tag",
+    ]
+    assert state.tag_created is True
+    assert state.tag_pushed is True
+    assert state.release_created is True
+
+
+def test_create_tag_and_release_deletes_unpushed_tag_if_local_verify_fails(
+    monkeypatch, release, cut
+):
+    calls = []
+    state = release.CleanupState()
+    monkeypatch.setattr(release, "output", lambda argv, **kwargs: "")
+
+    def fake_run(argv, **kwargs):
+        calls.append(argv)
+        if argv == ["git", "verify-tag", cut.tag]:
+            raise subprocess.CalledProcessError(
+                1, argv, stderr="error: bad SSH signature\n"
+            )
+        return completed(argv)
+
+    monkeypatch.setattr(release, "run", fake_run)
+    with pytest.raises(release.ReleaseError, match="local tag signature verification"):
+        release.create_tag_and_release(cut, "notes", state, dry_run=False)
+    assert ["git", "tag", "-d", cut.tag] in calls
+    assert not any(argv[:2] == ["git", "push"] for argv in calls)
+    assert state.tag_created is False
+    assert state.tag_pushed is False
+    assert state.release_created is False
+
+
+@pytest.mark.parametrize(
+    "marker",
+    ["-----BEGIN SSH SIGNATURE-----", "-----BEGIN PGP SIGNATURE-----"],
+    ids=["ssh", "pgp"],
+)
+def test_verify_signed_tag_data_accepts_ssh_and_pgp_signatures(release, cut, marker):
+    tag_sha = "a" * 40
+    commit_sha = "b" * 40
+    release.verify_signed_tag_data(
+        f"object {commit_sha}\ntype commit\ntag {cut.tag}\n\n{cut.title}\n{marker}\n",
+        expected_tag=cut.tag,
+        expected_commit=commit_sha,
+        local_tag_sha=tag_sha,
+        ref_data={
+            "ref": f"refs/tags/{cut.tag}",
+            "object": {"type": "tag", "sha": tag_sha},
+        },
+        tag_data={
+            "sha": tag_sha,
+            "tag": cut.tag,
+            "object": {"type": "commit", "sha": commit_sha},
+            "verification": {
+                "verified": True,
+                "reason": "valid",
+                "signature": f"{marker}\n...",
+            },
+        },
+    )
+
+
+@pytest.mark.parametrize(
+    ("case", "pattern"),
+    [
+        ("unsigned_payload", "carries no SSH or PGP signature"),
+        ("ref_list", "remote tag ref mismatch"),
+        ("lightweight_ref", "not the expected annotated tag"),
+        ("sha_mismatch", "not the expected annotated tag"),
+        ("tag_meta_sha_mismatch", "GitHub tag metadata mismatch"),
+        ("tag_name_mismatch", "GitHub tag metadata mismatch"),
+        ("commit_mismatch", "expected commit"),
+        ("unverified", "not verified as SSH/PGP by GitHub"),
+        ("bad_reason", "not verified as SSH/PGP by GitHub"),
+        ("non_ssh_pgp_signature", "not verified as SSH/PGP by GitHub"),
+    ],
+)
+def test_verify_signed_tag_data_refuses_unsigned_or_mismatched_tags(
+    release, cut, case, pattern
+):
+    tag_sha = "a" * 40
+    commit_sha = "b" * 40
+    payload = f"object {commit_sha}\n-----BEGIN SSH SIGNATURE-----\n"
+    ref_data: object = {
+        "ref": f"refs/tags/{cut.tag}",
+        "object": {"type": "tag", "sha": tag_sha},
+    }
+    tag_data = {
+        "sha": tag_sha,
+        "tag": cut.tag,
+        "object": {"type": "commit", "sha": commit_sha},
+        "verification": {
+            "verified": True,
+            "reason": "valid",
+            "signature": "-----BEGIN SSH SIGNATURE-----\n...",
+        },
+    }
+    if case == "unsigned_payload":
+        payload = f"object {commit_sha}\nno signature here\n"
+    elif case == "ref_list":
+        ref_data = [{"ref": f"refs/tags/{cut.tag}-other"}]
+    elif case == "lightweight_ref":
+        ref_data["object"] = {"type": "commit", "sha": commit_sha}
+    elif case == "sha_mismatch":
+        ref_data["object"]["sha"] = "c" * 40
+    elif case == "tag_meta_sha_mismatch":
+        tag_data["sha"] = "c" * 40
+    elif case == "tag_name_mismatch":
+        tag_data["tag"] = "v0.21.1-sudo.999"
+    elif case == "commit_mismatch":
+        tag_data["object"]["sha"] = "d" * 40
+    elif case == "unverified":
+        tag_data["verification"] = {
+            "verified": False,
+            "reason": "unsigned",
+            "signature": None,
+        }
+    elif case == "bad_reason":
+        tag_data["verification"] = {
+            "verified": True,
+            "reason": "unknown_key",
+            "signature": "-----BEGIN SSH SIGNATURE-----\n...",
+        }
+    elif case == "non_ssh_pgp_signature":
+        tag_data["verification"] = {
+            "verified": True,
+            "reason": "valid",
+            "signature": "-----BEGIN SIGNED MESSAGE-----\n...",
+        }
+    with pytest.raises(release.ReleaseError, match=pattern):
+        release.verify_signed_tag_data(
+            payload,
+            expected_tag=cut.tag,
+            expected_commit=commit_sha,
+            local_tag_sha=tag_sha,
+            ref_data=ref_data,
+            tag_data=tag_data,
+        )
+
+
+def test_verify_ci_signed_tag_checks_git_and_github_api(monkeypatch, release, cut):
+    tag_sha = "a" * 40
+    commit_sha = "b" * 40
+    outputs = {
+        ("git", "cat-file", "-t", f"refs/tags/{cut.tag}"): "tag",
+        ("git", "rev-parse", f"refs/tags/{cut.tag}"): tag_sha,
+        ("git", "rev-parse", f"refs/tags/{cut.tag}^{{commit}}"): commit_sha,
+        ("git", "cat-file", "-p", f"refs/tags/{cut.tag}"): (
+            f"object {commit_sha}\n-----BEGIN SSH SIGNATURE-----\n"
+        ),
+        ("gh", "api", f"repos/{release.FORK_REPO}/git/ref/tags/{cut.tag}"): json.dumps(
+            {
+                "ref": f"refs/tags/{cut.tag}",
+                "object": {"type": "tag", "sha": tag_sha},
+            }
+        ),
+        ("gh", "api", f"repos/{release.FORK_REPO}/git/tags/{tag_sha}"): json.dumps(
+            {
+                "sha": tag_sha,
+                "tag": cut.tag,
+                "object": {"type": "commit", "sha": commit_sha},
+                "verification": {
+                    "verified": True,
+                    "reason": "valid",
+                    "signature": "-----BEGIN SSH SIGNATURE-----\n...",
+                },
+            }
+        ),
+    }
+    monkeypatch.setattr(release, "output", lambda argv, **kwargs: outputs[tuple(argv)])
+    release.verify_ci_signed_tag(release.FORK_REPO, cut.tag, commit_sha)
+
+    outputs[("git", "cat-file", "-t", f"refs/tags/{cut.tag}")] = "commit"
+    with pytest.raises(release.ReleaseError, match="expected a signed annotated tag"):
+        release.verify_ci_signed_tag(release.FORK_REPO, cut.tag, commit_sha)
+
+
+@pytest.mark.parametrize(
+    ("failure", "pattern"),
+    [
+        ("lightweight_tag", "not the expected annotated tag"),
+        ("swapped_remote_tag_sha", "not the expected annotated tag"),
+        ("swapped_commit_sha", "expected commit"),
+        ("ref_list_response", "returned no valid tag object SHA"),
+        ("unverified_tag", "not verified as SSH/PGP by GitHub"),
+        ("draft_release", "release readback mismatch"),
+        ("mutable_release", "release readback mismatch"),
+    ],
+)
+def test_verify_readback_refuses_unverified_tag_or_mutable_release(
+    monkeypatch, release, cut, failure, pattern
+):
+    tag_sha = "a" * 40
+    commit_sha = "b" * 40
+    remote_tag_sha = "c" * 40 if failure == "swapped_remote_tag_sha" else tag_sha
+    remote_commit = "d" * 40 if failure == "swapped_commit_sha" else commit_sha
+
+    def fake_run(argv, **kwargs):
+        if argv == ["git", "cat-file", "-t", f"refs/tags/{cut.tag}"]:
+            return completed(argv, "tag\n")
+        if argv == ["git", "rev-parse", f"refs/tags/{cut.tag}"]:
+            return completed(argv, f"{tag_sha}\n")
+        if argv == ["git", "rev-parse", f"refs/tags/{cut.tag}^{{commit}}"]:
+            return completed(argv, f"{commit_sha}\n")
+        if argv == ["git", "cat-file", "-p", f"refs/tags/{cut.tag}"]:
+            return completed(
+                argv, f"object {commit_sha}\n-----BEGIN SSH SIGNATURE-----\n"
+            )
+        if argv[:3] == ["gh", "repo", "view"]:
+            return completed(
+                argv,
+                json.dumps(
+                    {
+                        "nameWithOwner": release.FORK_REPO,
+                        "parent": {"nameWithOwner": release.UPSTREAM_REPO},
+                    }
+                ),
+            )
+        if argv[:3] == [
+            "gh",
+            "api",
+            f"repos/{release.FORK_REPO}/git/ref/tags/{cut.tag}",
+        ]:
+            if failure == "ref_list_response":
+                return completed(argv, json.dumps([{"ref": f"refs/tags/{cut.tag}.1"}]))
+            obj = (
+                {"type": "commit", "sha": commit_sha}
+                if failure == "lightweight_tag"
+                else {"type": "tag", "sha": remote_tag_sha}
+            )
+            return completed(
+                argv, json.dumps({"ref": f"refs/tags/{cut.tag}", "object": obj})
+            )
+        if argv[:2] == ["gh", "api"] and "/git/tags/" in argv[2]:
+            verification = (
+                {"verified": False, "reason": "unsigned", "signature": None}
+                if failure == "unverified_tag"
+                else {
+                    "verified": True,
+                    "reason": "valid",
+                    "signature": "-----BEGIN SSH SIGNATURE-----\n...",
+                }
+            )
+            return completed(
+                argv,
+                json.dumps(
+                    {
+                        "sha": remote_tag_sha,
+                        "tag": cut.tag,
+                        "object": {"type": "commit", "sha": remote_commit},
+                        "verification": verification,
+                    }
+                ),
+            )
+        if argv[:3] == ["gh", "release", "view"]:
+            return completed(
+                argv,
+                json.dumps(
+                    {
+                        "tagName": cut.tag,
+                        "name": cut.title,
+                        "isDraft": failure == "draft_release",
+                        "isImmutable": failure != "mutable_release",
+                    }
+                ),
+            )
+        if argv[-1:] == ["--version"]:
+            return completed(argv, f"secretspec {cut.version}\n")
+        return completed(argv)
+
+    monkeypatch.setattr(release, "run", fake_run)
+    with pytest.raises(release.ReleaseError, match=pattern):
+        release.verify_readback(cut, "/opt/homebrew/opt/sudo-secretspec")
+
+
+def test_a_draft_phase_failure_names_draft_resume_hint(monkeypatch, release, cut):
+    """Failures while the Release is still an unpublished draft must direct
+    recovery to the 'no formula commit yet' rule and `--draft=false`, never
+    claim the Release is already published."""
+    _published(monkeypatch, release, release_created=True, release_published=False)
+    monkeypatch.setattr(
+        release,
+        "wait_for_deb_publish",
+        lambda *a, **k: (_ for _ in ()).throw(
+            release.ReleaseError("the Debian package release run did not pass")
+        ),
+    )
+    with pytest.raises(release.ReleaseError) as caught:
+        release.main(["--version", cut.version, "--skip-tests"])
+    message = str(caught.value)
+    assert release.RESUME_DRAFT_HINT in message
+    assert "--draft=false" in message
+    assert release.RESUME_BY_HAND_HINT not in message
+    assert release.RESUME_TAG_ONLY_HINT not in message
+
+
+def test_wait_for_deb_publish_verifies_jobs_and_expected_assets(
+    monkeypatch, release, cut
+):
+    commit_sha = "b" * 40
+    expected = release.deb_asset_names(cut)
+    assert len(expected) == 4
+    expected_digests = {
+        name: f"sha256:{str(i) * 64}" for i, name in enumerate(expected)
+    }
+    watched = []
+
+    def fake_output(argv, **kwargs):
+        if argv == ["git", "rev-parse", f"{cut.tag}^{{commit}}"]:
+            return commit_sha
+        if argv[:3] == ["gh", "release", "view"]:
+            return json.dumps(
+                {
+                    "assets": [
+                        {"name": name, "digest": expected_digests[name]}
+                        for name in expected
+                    ]
+                }
+            )
+        raise AssertionError(argv)
+
+    def fake_find_run(branch, sha, *, workflow=None):
+        assert (branch, sha, workflow) == (cut.tag, commit_sha, release.DEB_WORKFLOW)
+        return 42
+
+    monkeypatch.setattr(release, "output", fake_output)
+    monkeypatch.setattr(release, "find_run", fake_find_run)
+    monkeypatch.setattr(
+        release,
+        "watch_jobs",
+        lambda run_id, jobs, failure, **kwargs: watched.append((run_id, jobs)) or "url",
+    )
+    digests = release.wait_for_deb_publish(cut, dry_run=False)
+    assert watched == [(42, release.DEB_JOBS)]
+    assert digests == expected_digests
+
+    monkeypatch.setattr(
+        release,
+        "output",
+        lambda argv, **kwargs: (
+            commit_sha
+            if argv[0] == "git"
+            else json.dumps(
+                {
+                    "assets": [
+                        {"name": expected[0], "digest": expected_digests[expected[0]]}
+                    ]
+                }
+            )
+        ),
+    )
+    with pytest.raises(release.ReleaseError, match="Debian assets missing"):
+        release.wait_for_deb_publish(cut, dry_run=False)
+
+
+def test_verify_published_deb_assets_refuses_draft_to_published_digest_change(
+    monkeypatch, release, cut
+):
+    expected = release.deb_asset_names(cut)
+    draft_digests = {name: f"sha256:{str(i) * 64}" for i, name in enumerate(expected)}
+    tampered = {**draft_digests, expected[0]: f"sha256:{'f' * 64}"}
+
+    monkeypatch.setattr(
+        release,
+        "output",
+        lambda argv, **kwargs: json.dumps(
+            {"assets": [{"name": n, "digest": draft_digests[n]} for n in expected]}
+        ),
+    )
+    release.verify_published_deb_assets(cut, draft_digests, dry_run=False)
+
+    monkeypatch.setattr(
+        release,
+        "output",
+        lambda argv, **kwargs: json.dumps(
+            {"assets": [{"name": n, "digest": tampered[n]} for n in expected]}
+        ),
+    )
+    with pytest.raises(
+        release.ReleaseError, match="changed between draft verification"
+    ):
+        release.verify_published_deb_assets(cut, draft_digests, dry_run=False)
+
+
+def test_verify_published_linux_assets_refuses_post_publish_tampering(
+    monkeypatch, release, cut
+):
+    name = release.linux_asset_name(cut)
+    names = [name, f"{name}.sha256"]
+    good_bytes = {name: b"tarball-bytes", f"{name}.sha256": b"checksum-bytes"}
+    expected_digests = {
+        n: hashlib.sha256(data).hexdigest() for n, data in good_bytes.items()
+    }
+    served = dict(good_bytes)
+
+    def fake_output(argv, **kwargs):
+        assert argv[:3] == ["gh", "release", "view"]
+        return json.dumps({"assets": [{"name": n} for n in names]})
+
+    def fake_run(argv, **kwargs):
+        assert argv[:3] == ["gh", "release", "download"]
+        asset_name = argv[argv.index("--pattern") + 1]
+        dest = Path(argv[argv.index("-D") + 1])
+        (dest / asset_name).write_bytes(served[asset_name])
+        return completed(argv)
+
+    monkeypatch.setattr(release, "output", fake_output)
+    monkeypatch.setattr(release, "run", fake_run)
+    release.verify_published_linux_assets(cut, expected_digests, dry_run=False)
+
+    served[name] = b"tampered-after-draft-check"
+    with pytest.raises(release.ReleaseError, match="immutable Linux asset differs"):
+        release.verify_published_linux_assets(cut, expected_digests, dry_run=False)
+
+
+@pytest.mark.parametrize("flags", [[], ["--build-from-source"], ["--skip-homebrew"]])
+def test_publish_release_runs_after_asset_workflows_and_before_tap_sync(
+    monkeypatch, release, cut, flags
+):
+    seen = []
+
+    def fake_create(_release, _notes, state, *, dry_run):
+        seen.append("create-draft")
+        state.tag_pushed = True
+        state.release_created = True
+
+    def fake_publish(_release, state, *, dry_run):
+        seen.append("publish-immutable")
+        state.release_published = True
+
+    monkeypatch.setattr(release, "preflight", lambda _release, **kwargs: None)
+    monkeypatch.setattr(release, "create_tag_and_release", fake_create)
+    monkeypatch.setattr(
+        release, "fetch_linux", lambda *a, **k: seen.append("linux") or []
+    )
+    monkeypatch.setattr(
+        release, "wait_for_deb_publish", lambda *a, **k: seen.append("deb") or {}
+    )
+    monkeypatch.setattr(
+        release, "wait_for_bottle_publish", lambda *a, **k: seen.append("bottle-wait")
+    )
+    monkeypatch.setattr(
+        release, "fetch_bottle", lambda *a, **k: seen.append("bottle") or []
+    )
+    monkeypatch.setattr(release, "publish_release", fake_publish)
+    monkeypatch.setattr(
+        release,
+        "verify_published_linux_assets",
+        lambda *a, **k: seen.append("linux-locked"),
+    )
+    monkeypatch.setattr(
+        release,
+        "verify_published_deb_assets",
+        lambda *a, **k: seen.append("deb-locked"),
+    )
+    monkeypatch.setattr(
+        release, "update_formula_commit", lambda *a, **k: seen.append("formula")
+    )
+    monkeypatch.setattr(release, "sync_tap", lambda *a, **k: seen.append("tap"))
+    monkeypatch.setattr(release, "merge_bottle", lambda *a, **k: seen.append("merge"))
+    monkeypatch.setattr(release, "brew_refresh", lambda *a, **k: Path("/tap"))
+    monkeypatch.setattr(release, "write_tagged_installer", lambda *a, **k: None)
+    monkeypatch.setattr(release, "brew_install_and_test", lambda **k: "/prefix")
+    monkeypatch.setattr(
+        release, "verify_readback", lambda *a, **k: seen.append("readback")
+    )
+    monkeypatch.setattr(
+        release, "verify_remote_tag_signature", lambda *a, **k: seen.append("sig-check")
+    )
+    monkeypatch.setattr(
+        release,
+        "verify_published_release",
+        lambda *a, **k: seen.append("immutable-check"),
+    )
+
+    assert release.main(["--version", cut.version, "--skip-tests", *flags]) == 0
+    if flags == []:
+        assert seen == [
+            "create-draft",
+            "linux",
+            "deb",
+            "bottle",
+            "publish-immutable",
+            "linux-locked",
+            "deb-locked",
+            "formula",
+            "tap",
+            "merge",
+            "readback",
+        ]
+    elif flags == ["--build-from-source"]:
+        assert seen == [
+            "create-draft",
+            "linux",
+            "deb",
+            "publish-immutable",
+            "linux-locked",
+            "deb-locked",
+            "formula",
+            "tap",
+            "readback",
+        ]
+    else:
+        assert seen == [
+            "create-draft",
+            "linux",
+            "deb",
+            "bottle-wait",
+            "publish-immutable",
+            "linux-locked",
+            "deb-locked",
+            "sig-check",
+            "immutable-check",
+        ]
+
+
+def test_release_workflows_verify_signed_tags_on_tag_push():
+    expectations = {
+        ".github/workflows/sudo-release.yml": (
+            "needs: [packaging, bottle]",
+            "needs: [packaging, linux-artifact]",
+        ),
+        ".github/workflows/sudo-deb.yml": ("needs: [build, installer-media]",),
+    }
+    for relpath, required_needs in expectations.items():
+        path = ROOT / relpath
+        if not path.is_file():
+            pytest.skip(f"{relpath} was stripped by the CI overlay")
+        text = path.read_text(encoding="utf-8")
+        assert "verify_ci_signed_tag" in text, relpath
+        assert "github.ref_type == 'tag'" in text, relpath
+        # `actions/checkout` defaults to fetch-depth: 1, which binds refs/tags/<tag>
+        # to the commit instead of the annotated tag object. Require fetch-depth: 0
+        # before the tag-verification step in each workflow.
+        verify_pos = text.index("verify_ci_signed_tag")
+        assert "fetch-depth: 0" in text[:verify_pos], relpath
+        for needs in required_needs:
+            assert needs in text, (relpath, needs)
