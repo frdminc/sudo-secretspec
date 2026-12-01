@@ -58,8 +58,9 @@ whichever rule applies), and any key setting from the provider address or
 environment that can override the rules. Other key types are not listed. A new
 file is refused (`ambiguous_configuration`) unless the rules file or a key
 setting names a key (0.21.1-sudo.13+): an age or SSH recipient, or a value for
-another SOPS key type. Empty rules, unfilled age placeholders and recipients that
-appear only in comments do not count. The helper does not check which rule
+another SOPS key type. Empty rules and values, age or SSH placeholders (an age
+recipient must have a valid checksum) and recipients that appear only in comments
+do not count. The helper does not check which rule
 applies or that a key works. Confirm what is shown with the person. The helper
 repeats the check just before writing and stores nothing if the store or its
 configuration changed (`destination_changed`).

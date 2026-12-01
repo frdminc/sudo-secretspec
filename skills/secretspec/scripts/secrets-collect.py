@@ -333,37 +333,73 @@ _KEY_SETTINGS = (("age_recipients", "SOPS_AGE_RECIPIENTS"), ("kms_arn", "SOPS_KM
                  ("pgp_fp", "SOPS_PGP_FP"), ("gcp_kms_ids", "SOPS_GCP_KMS_IDS"),
                  ("azure_keyvault_urls", "SOPS_AZURE_KEYVAULT_URLS"),
                  ("huawei_kms_ids", "SOPS_HUAWEICLOUD_KMS_IDS"), ("", "SOPS_VAULT_URIS"))
-# An age (native or plugin) or SSH recipient, as opposed to a placeholder.
-_USABLE_AGE = re.compile(
-    r"\bage1(?:[0-9a-z+._-]{0,64}1)?[0-9a-z]{20,}|\bssh-(?:ed25519|rsa) AAAA")
+# Candidates for a recipient SOPS could encrypt to: age (native or plugin) and SSH.
+_AGE_TOKEN = re.compile(r"\bage1[0-9a-z+._-]{20,}")
+_SSH_RECIPIENT = re.compile(r"\bssh-(?:ed25519|rsa) AAAA[A-Za-z0-9+/]{40}")
+_BECH32 = "qpzry9x8gf2tvdw0s3jn54khce6mua7l"
 # The other key types a SOPS rule can name, as a YAML or JSON mapping key.
 _RULE_KEY = re.compile(
     r"""(?:^[ \t-]*|[{,][ \t]*)(?P<key>["']?(?:kms|pgp|gcp_kms|azure_keyvault|hc_vault|"""
     r"""hc_vault_transit_uri|hckms)["']?[ \t]*:)""")
-_EMPTY_VALUES = ("", "[]", "{}", "''", '""', "null", "Null", "NULL", "~")
+# Values that open something written on the following lines.
+_CONTINUED = ("", "[", "|", "|-", "|+", ">", ">-", ">+")
+# How much of one value is read: enough to tell whether there is one.
+_VALUE_LIMIT = 200
+
+
+def _age_checksum_holds(token: str) -> bool:
+    """Whether an age1... token has a valid Bech32 checksum, so is not a placeholder."""
+    prefix, _, data = token.rpartition("1")
+    if len(token) > 5000 or len(data) < 6 or any(c not in _BECH32 for c in data):
+        return False
+    check = 1
+    for value in ([ord(c) >> 5 for c in prefix] + [0] + [ord(c) & 31 for c in prefix]
+                  + [_BECH32.index(c) for c in data]):
+        top = check >> 25
+        check = (check & 0x1FFFFFF) << 5 ^ value
+        for bit, generator in enumerate((0x3B6A57B2, 0x26508E6D, 0x1EA119FA,
+                                         0x3D4233DD, 0x2A1462B3)):
+            if top >> bit & 1:
+                check ^= generator
+    return check == 1
+
+
+def _names_a_recipient(text: str) -> bool:
+    return bool(_SSH_RECIPIENT.search(text)) or any(
+        _age_checksum_holds(found.group().rstrip("+._-")) for found in _AGE_TOKEN.finditer(text))
+
+
+def _says_something(value: str) -> bool:
+    """Whether a YAML or JSON value is more than punctuation, tags and null."""
+    bare = re.sub(r"!\S*", "", value).strip(" \t[]{}'\"|>+-~")
+    return bare not in ("", "null", "Null", "NULL")
 
 
 def _rules_name_a_key(text: str) -> bool:
     """Whether a SOPS rules file names any key a new file could be encrypted to.
 
     A shallow reading, not a YAML parser: it neither picks the rule that applies
-    nor checks that a key works.
+    nor checks that a key works. Its time grows linearly with the file.
     """
     lines = [line for line in (re.sub(r"(^|[ \t])#.*", "", raw).rstrip()
                                for raw in text.splitlines()) if line]
     for line, following in zip(lines, [*lines[1:], ""]):
-        if _USABLE_AGE.search(line):
+        if _names_a_recipient(line):
             return True
+        # Worked out once per line, however many keys the line holds.
+        nested = following.lstrip()
+        indent = len(following) - len(nested)
+        nested_says = _says_something(nested[:_VALUE_LIMIT])
         for match in _RULE_KEY.finditer(line):
-            value = line[match.end():].strip()
-            if value:
-                if re.split(r"[,}]", value)[0].strip() not in _EMPTY_VALUES:
-                    return True
+            rest = line[match.end():match.end() + _VALUE_LIMIT].lstrip()
+            value = re.match(r"[^,{}]*", rest).group().rstrip()
+            if _says_something(value):
+                return True
+            if re.sub(r"!\S*|[ \t]", "", value) not in _CONTINUED:
                 continue
             # A block value: indented further, or a list at the key's own column.
-            nested = following.lstrip()
-            depth = len(following) - len(nested) - match.start("key")
-            if nested not in _EMPTY_VALUES and (depth > 0 or depth == 0 and nested[0] == "-"):
+            depth = indent - match.start("key")
+            if nested_says and (depth > 0 or depth == 0 and nested.startswith("-")):
                 return True
     return False
 
@@ -551,7 +587,7 @@ def _route(dest: Destination, uri: str, fingerprint: str, project: str) -> Route
     content = _read_settings(target)
     rules, text = _sops_rules(leaf, params.get("sops_config"))
     if content is None and not (_rules_name_a_key(text) or any(
-            _USABLE_AGE.search(value) if variable == "SOPS_AGE_RECIPIENTS" else value.strip()
+            _names_a_recipient(value) if variable == "SOPS_AGE_RECIPIENTS" else value.strip()
             for variable, value in hidden)):
         raise _ambiguous("no .sops.yaml rule or key setting names a key for a new encrypted file, "
                          "so nothing says who could read it")
