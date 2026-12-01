@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 - The SQLite provider waits up to 30 seconds to repair history indexes or triggers when another connection holds a lock. Ordinary operations keep their five-second lock timeout.
+- The Node SDK reports both loader errors when the local native addon and its platform package fail to load.
 
 - Homebrew, Debian/Ubuntu and Nix packages provide `git-credential-secretspec`
   and `docker-credential-secretspec` as links to the `secretspec` binary
