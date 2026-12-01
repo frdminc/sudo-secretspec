@@ -65,18 +65,25 @@ BG_CI_PLATFORM=macos BG_CI_JOB=tests-macos bgrun COMMAND
 - It answers `local 16` only after two recorded `failure` or `cancelled` results
   for the job (test failures included; counted per job, not per head) or one
   `slow` mark (do not set `BG_CI_SLOW=1` for a fallback). `capacity` results
-  never open it. It is not a capacity verdict: use this route only after the
-  router has classified this head's hosted attempts as capacity and chosen a
-  local run.
+  never open it, so an outage recorded only as `capacity` leaves it closed. Do
+  not record a result as anything else to open it.
+- `local 16` is not a capacity verdict, and the only local run the router itself
+  chooses is an isolated VM (`run_local_isolated_vm`), which `bgrun` is not. Use
+  this route only after `decide`, run with the options above and `--dry-run`,
+  reports `hosted_capacity_attempts` of 2 or more for this head and lists nothing
+  in `local_ui_prediction.reasons` except `isolated-vm-unavailable` and
+  `missing-host-pressure`. Never pass `--vm-available` for a `bgrun` run.
 - `bgrun` takes this route only for a repository in `load-watch` CI mode, and only
   when `load-watch ci route` answers `local 16`.
 - Without `BG_CI_JOB`, `bgrun` names the job after the command text, so the
   router cannot match it.
 - The result is local evidence for that head. It is not a hosted check, and it
   does not test a `source_sha` merge.
-- `bgrun` is not an isolated VM: label its evidence `local-unisolated-host`,
-  never `local-isolated-vm`. Do not record it with `--source local_vm`, which
-  applies that label.
+- `bgrun` is not an isolated VM: where you report its result (for example in the
+  pull request), label it `local-unisolated-host`, never `local-isolated-vm`. Do
+  not record it in the router, which cannot apply that label: `--source local_vm`
+  means `local-isolated-vm`, and `load-watch ci record` with `--head` records a
+  hosted result unless told otherwise.
 - Never run `lifecycle` locally, by any route. The router refuses it
   (`local_allowed = false`), but it matches on repository and job text and is not
   a sandbox: it cannot stop a command run by hand or by another path.
