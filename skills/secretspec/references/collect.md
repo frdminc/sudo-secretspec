@@ -56,9 +56,13 @@ encrypted file, the age recipients written in an existing file, the SOPS rules
 file and the candidate age recipients written in it (comments included,
 whichever rule applies), and any key setting from the provider address or
 environment that can override the rules. Other key types are not listed. A new
-file with no rules file and no key setting is refused. Confirm what is shown with
-the person. The helper repeats the check just before writing and stores nothing
-if the store or its configuration changed (`destination_changed`).
+file is refused (`ambiguous_configuration`) unless the rules file or a key
+setting names a key (0.21.1-sudo.13+): an age or SSH recipient, or a value for
+another SOPS key type. Empty rules, unfilled age placeholders and recipients that
+appear only in comments do not count. The helper does not check which rule
+applies or that a key works. Confirm what is shown with the person. The helper
+repeats the check just before writing and stores nothing if the store or its
+configuration changed (`destination_changed`).
 
 Recipients listed in SOPS rules are only candidates. Only the resulting
 encrypted file identifies the recipients actually used: after the store, read the

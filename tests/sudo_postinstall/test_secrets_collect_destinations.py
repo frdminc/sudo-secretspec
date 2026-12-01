@@ -950,6 +950,82 @@ def test_a_new_file_with_nothing_naming_its_readers_is_refused(module, broker, m
     assert route_code(module, work, uri) == "ambiguous_configuration"
 
 
+def clear_key_settings(module, monkeypatch):
+    for _, variable in module._KEY_SETTINGS:
+        monkeypatch.delenv(variable, raising=False)
+    monkeypatch.delenv("SOPS_CONFIG", raising=False)
+
+
+@pytest.mark.parametrize("rules", [
+    "",
+    "creation_rules: []\n",
+    "creation_rules:\n  - path_regex: secrets/.*\n",
+    "creation_rules:\n  - age: AGE_RECIPIENT_PLACEHOLDER\n",
+    f"creation_rules:\n  - age: []  # {OTHER}\n",
+    f"# age: {OTHER}\ncreation_rules: []\n",
+    "creation_rules:\n  - kms: ''\n    pgp: []\n    gcp_kms:\n  - path_regex: x\n",
+    "creation_rules:\n  - key_groups:\n      - age: []\n        pgp: null\n",
+])
+def test_a_new_file_whose_rules_name_no_key_is_refused(module, broker, monkeypatch, rules):
+    uri, work = share(broker, rules=False)
+    clear_key_settings(module, monkeypatch)
+    (work / ".sops.yaml").write_text(rules)
+    assert route_code(module, work, uri) == "ambiguous_configuration"
+
+
+@pytest.mark.parametrize("rules", [
+    f"creation_rules:\n  - age: >-\n      {OTHER}\n",
+    f"creation_rules:\n  - age: age1fido2-hmac1{'q' * 40}\n",
+    "creation_rules:\n  - age: ssh-ed25519 AAAAsynthetic\n",
+    "creation_rules:\n  - kms: arn:aws:kms:synthetic\n",
+    f"creation_rules:\n  - pgp: '{'A' * 40}'\n",
+    "creation_rules:\n  - key_groups:\n    - pgp:\n      - SYNTHETIC\n",
+    "creation_rules:\n  - key_groups:\n      - gcp_kms:\n          - resource_id: synthetic\n",
+    "creation_rules:\n- azure_keyvault:\n  - https://synthetic.invalid/keys/k\n",
+    '{"creation_rules": [{"hc_vault_transit_uri": "https://synthetic.invalid/k"}]}\n',
+    "creation_rules:\n  - hckms: synthetic\n",
+])
+def test_a_new_file_whose_rules_name_a_key_is_accepted(module, broker, monkeypatch, rules):
+    uri, work = share(broker, rules=False)
+    clear_key_settings(module, monkeypatch)
+    (work / ".sops.yaml").write_text(rules)
+    assert not routed(module, work, uri).exists
+
+
+@pytest.mark.parametrize("variable, value, usable", [
+    ("SOPS_AGE_RECIPIENTS", "AGE_RECIPIENT_PLACEHOLDER", False),
+    ("SOPS_AGE_RECIPIENTS", OTHER, True),
+    ("SOPS_AGE_RECIPIENTS", "ssh-rsa AAAAsynthetic", True),
+    ("SOPS_KMS_ARN", "   ", False),
+    ("SOPS_KMS_ARN", "synthetic-arn", True),
+])
+def test_a_key_setting_counts_only_when_it_names_a_key(module, broker, monkeypatch,
+                                                       variable, value, usable):
+    uri, work = share(broker, rules=False)
+    clear_key_settings(module, monkeypatch)
+    monkeypatch.setenv(variable, value)
+    if usable:
+        assert not routed(module, work, uri).exists
+    else:
+        assert route_code(module, work, uri) == "ambiguous_configuration"
+
+
+def test_an_existing_file_keeps_its_readers_whatever_the_rules_say(module, broker, monkeypatch):
+    uri, work = share(broker, rules=False)
+    clear_key_settings(module, monkeypatch)
+    (work / ".sops.yaml").write_text("creation_rules: []\n")
+    (work / "secrets").mkdir()
+    (work / "secrets/dev.enc.yaml").write_text(f"sops:\n  age:\n    - recipient: {FILE}\n")
+    assert routed(module, work, uri).existing == (FILE,)
+
+
+def test_preflight_does_not_pass_a_new_share_nobody_can_read(fx):
+    (fx.tmp / ".sops.yaml").write_text("creation_rules: []\n")
+    r = fx.run(fx.sops("--secret", "A=a", "--preflight"))
+    assert r.returncode == 1 and "Preflight passed" not in r.stdout
+    assert not fx.calls("set")
+
+
 @pytest.mark.parametrize("uri", [
     "sops://secrets/{key}.yaml", "sops://secrets/%64ev.yaml", "sops://secrets/dev.yaml#x",
     "sops://~/dev.yaml", "sops://dev.yaml?format=yaml&format=json", "sops://dev.yaml?broken",

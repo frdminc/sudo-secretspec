@@ -333,6 +333,39 @@ _KEY_SETTINGS = (("age_recipients", "SOPS_AGE_RECIPIENTS"), ("kms_arn", "SOPS_KM
                  ("pgp_fp", "SOPS_PGP_FP"), ("gcp_kms_ids", "SOPS_GCP_KMS_IDS"),
                  ("azure_keyvault_urls", "SOPS_AZURE_KEYVAULT_URLS"),
                  ("huawei_kms_ids", "SOPS_HUAWEICLOUD_KMS_IDS"), ("", "SOPS_VAULT_URIS"))
+# An age (native or plugin) or SSH recipient, as opposed to a placeholder.
+_USABLE_AGE = re.compile(
+    r"\bage1(?:[0-9a-z+._-]{0,64}1)?[0-9a-z]{20,}|\bssh-(?:ed25519|rsa) AAAA")
+# The other key types a SOPS rule can name, as a YAML or JSON mapping key.
+_RULE_KEY = re.compile(
+    r"""(?:^[ \t-]*|[{,][ \t]*)(?P<key>["']?(?:kms|pgp|gcp_kms|azure_keyvault|hc_vault|"""
+    r"""hc_vault_transit_uri|hckms)["']?[ \t]*:)""")
+_EMPTY_VALUES = ("", "[]", "{}", "''", '""', "null", "Null", "NULL", "~")
+
+
+def _rules_name_a_key(text: str) -> bool:
+    """Whether a SOPS rules file names any key a new file could be encrypted to.
+
+    A shallow reading, not a YAML parser: it neither picks the rule that applies
+    nor checks that a key works.
+    """
+    lines = [line for line in (re.sub(r"(^|[ \t])#.*", "", raw).rstrip()
+                               for raw in text.splitlines()) if line]
+    for line, following in zip(lines, [*lines[1:], ""]):
+        if _USABLE_AGE.search(line):
+            return True
+        for match in _RULE_KEY.finditer(line):
+            value = line[match.end():].strip()
+            if value:
+                if re.split(r"[,}]", value)[0].strip() not in _EMPTY_VALUES:
+                    return True
+                continue
+            # A block value: indented further, or a list at the key's own column.
+            nested = following.lstrip()
+            depth = len(following) - len(nested) - match.start("key")
+            if nested not in _EMPTY_VALUES and (depth > 0 or depth == 0 and nested[0] == "-"):
+                return True
+    return False
 
 
 def _declares_cache(document: dict) -> bool:
@@ -517,9 +550,11 @@ def _route(dest: Destination, uri: str, fingerprint: str, project: str) -> Route
         raise _broker_refused("the encrypted file")
     content = _read_settings(target)
     rules, text = _sops_rules(leaf, params.get("sops_config"))
-    if content is None and not rules and not overrides:
-        raise _ambiguous("no .sops.yaml or key setting says who a new encrypted file would be "
-                         "readable by")
+    if content is None and not (_rules_name_a_key(text) or any(
+            _USABLE_AGE.search(value) if variable == "SOPS_AGE_RECIPIENTS" else value.strip()
+            for variable, value in hidden)):
+        raise _ambiguous("no .sops.yaml rule or key setting names a key for a new encrypted file, "
+                         "so nothing says who could read it")
     digest = hashlib.sha256(repr(
         (fingerprint, rules, os.path.realpath(rules) if rules else "", text, target,
          os.path.realpath(target), hidden)).encode("utf-8", "replace")).hexdigest()
