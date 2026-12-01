@@ -135,7 +135,9 @@ jobs:
         echo "os=$os" >> "$GITHUB_OUTPUT"
 
   docs:
-    name: Documentation
+    # A skipped job reports success. With an expression in its name it never
+    # does so under its ordinary check name, in a fallback run included.
+    name: Documentation${{ inputs.runner_label && ' [warp fallback]' || '' }}
     if: >-
       !inputs.runner_label &&
       (inputs.pre_release ||
@@ -250,6 +252,7 @@ jobs:
   # A provider that forgets to add itself to such a gate only breaks for the
   # user who builds it standalone, which is precisely who `--features` is for.
   features:
+    name: features${{ inputs.runner_label && ' [warp fallback]' || '' }}
     needs: changes
     if: needs.changes.outputs.code == 'true' && !needs.changes.outputs.runner
     runs-on: ubuntu-latest
@@ -271,6 +274,7 @@ jobs:
         done
 
   package:
+    name: package${{ inputs.runner_label && ' [warp fallback]' || '' }}
     needs: changes
     if: needs.changes.outputs.code == 'true' && !needs.changes.outputs.runner
     runs-on: ubuntu-latest
@@ -294,6 +298,7 @@ jobs:
   # regressions (e.g. config discovery and relative `-f` paths, issue #59), which
   # the Ubuntu/macOS Rust job above can never observe.
   windows:
+    name: windows${{ inputs.runner_label && ' [warp fallback]' || '' }}
     needs: changes
     if: needs.changes.outputs.code == 'true' && !needs.changes.outputs.runner
     runs-on: windows-latest

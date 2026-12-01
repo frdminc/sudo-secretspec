@@ -2,27 +2,54 @@
 
 GitHub-hosted runners are the default for every job. This page covers the one
 exception: GitHub cannot supply a macOS runner, so a job is cancelled with no
-steps and the annotation "The job was not acquired by Runner of type hosted",
-or it stays queued past the router's threshold
+steps and the annotation "The job was not acquired by Runner of type hosted"
 ([actions/runner-images#15291](https://github.com/actions/runner-images/issues/15291)).
-A test failure is never a reason to switch runners.
+A job that is only still queued does not count, and a test failure is never a
+reason to switch runners.
 
-`gh run rerun` keeps the original `runs-on`, so a fallback is a new
+`gh run rerun` keeps the original `runs-on`, so a WarpBuild fallback is a new
 `workflow_dispatch` run. The shared router in `djbclark/djbclark-ade`
-(`bin/ci-capacity-fallback`, `docs/ci-runners.md`) decides when to retry, run
-locally or use WarpBuild, and it holds the spend approval and budget.
+(`bin/ci-capacity-fallback`; contract `ade-ci-fallback-dispatch/v1` in
+`docs/ci-runners.md` section G) decides where one job on one head commit runs,
+and it holds the spend approval and budget. Its order is: two hosted attempts; a
+local run, when the job allows one and the router admits it; after a cooldown,
+one more hosted attempt; then WarpBuild.
 
 ## Eligible jobs
 
 | Workflow | Job that runs in a fallback | `fallback_job` | Local run on a developer Mac |
 |---|---|---|---|
-| `test.yml` | `tests (macos-latest)` only | `tests-macos` | router decides |
-| `sdks.yml` | `Swift SDK` only | `swift` | router decides |
+| `test.yml` | `tests (macos-latest)` only | `tests-macos` | allowed, see [Local leg](#local-leg) |
+| `sdks.yml` | `Swift SDK` only | `swift` | allowed, see [Local leg](#local-leg) |
 | `test-boundary.yml` | install-to-purge lifecycle | `lifecycle` | never: it installs and purges a real boundary |
 
 Release, signing, publishing and attestation jobs always stay on GitHub-hosted
 runners. So does any job with a secret, a deployment environment or a write
-permission.
+permission, and every job on `sudo-main`, `main` or a release branch. None of
+these has a local or WarpBuild fallback.
+
+## Local leg
+
+This repository provides nothing for a local run: no script and no fixed command
+line. The operator runs the repository's own test command for the job in a
+checkout of the exact head commit, through `bgrun` (the operator's
+load-governed runner) with `BG_CI_JOB` set to the `fallback_job` name:
+
+```bash
+BG_CI_PLATFORM=macos BG_CI_JOB=tests-macos bgrun COMMAND
+```
+
+- Without `BG_CI_JOB`, `bgrun` names the job after the command text, so the
+  router cannot match it.
+- This route applies only to a repository in `load-watch` CI mode, and only when
+  `load-watch ci route` answers `local 16`.
+- The result is local evidence for that head. It is not a hosted check, and it
+  does not test a `source_sha` merge.
+- The operator applies the branch rule above: the router does not see the branch
+  when it admits a local run.
+- Never run `lifecycle` locally, by any route. The router refuses it
+  (`local_allowed = false`), but it matches on repository and job text and is not
+  a sandbox: it cannot stop a command run by hand or by another path.
 
 ## Dispatch
 
@@ -102,6 +129,16 @@ Also:
 
 - The check name ends in `[warp fallback]`. It does not turn the cancelled
   hosted check green; link the fallback run from the pull request.
+- A fallback run skips every job except the guard job and the fallback job.
+  GitHub reports a skipped job as successful, even for a required check, on the
+  same commit as the hosted run. Read the pull request's required checks from the
+  hosted run, never from a fallback run.
+- So that a skipped job does not carry its ordinary check name, every job name
+  except a guard job's holds an expression. GitHub shows a skipped job's name as
+  the raw expression text, also in ordinary runs that skip it (a docs-only or
+  `Release ` pull request), so a required check named after such a job would stay
+  pending there. The guard jobs (`Classify changes`, `Choose Swift runner`,
+  `Choose runner`) keep their names.
 - The branch must already contain these inputs. Merge or rebase `sudo-main`
   into an older branch first, which gives it a new head.
 - Fallback runs do not write the Rust build cache.

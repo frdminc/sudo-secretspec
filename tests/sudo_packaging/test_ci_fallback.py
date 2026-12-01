@@ -430,6 +430,19 @@ def test_fallback_workflows_go_through_the_guard(name):
     assert not re.search(r"^\s*[a-z-]+: write$", text, re.MULTILINE)
 
 
+@pytest.mark.parametrize("name", ELIGIBLE)
+def test_skipped_jobs_do_not_report_under_their_ordinary_names(name):
+    # A skipped job reports success on the dispatched head. GitHub leaves a skipped
+    # job's name unevaluated, so an expression in it keeps it off the ordinary check.
+    guard_job = ELIGIBLE[name][0]
+    for job, block in job_blocks(workflow(name)).items():
+        if job == guard_job:
+            continue
+        found = re.search(r"^    name: (.+)$", block, re.MULTILINE)
+        assert found, job
+        assert re.search(r"\$\{\{ [^}]+ && ' \[warp fallback\]' \|\| '' \}\}$", found[1]), job
+
+
 def test_only_the_three_test_workflows_accept_a_runner():
     others = [
         path.name

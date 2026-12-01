@@ -110,6 +110,9 @@ jobs:
           echo "needed=$needed" >> "$GITHUB_OUTPUT"
 
   sdks:
+    # A skipped job reports success. With an expression in its name it never
+    # does so under its ordinary check name, in a fallback run included.
+    name: sdks${{ inputs.runner_label && ' [warp fallback]' || '' }}
     if: >-
       !inputs.runner_label &&
       (inputs.pre_release ||
