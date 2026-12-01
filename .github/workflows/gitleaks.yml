@@ -8,10 +8,9 @@ on:
   workflow_dispatch:
 
 # No paths-ignore exclusions: Markdown and docs changes are scanned too.
-# Trusted same-repo runs fail closed on gitleaks/gitleaks-action with GITLEAKS_LICENSE
+# Pushes, manual runs and ordinary same-repo PRs fail closed on gitleaks/gitleaks-action with GITLEAKS_LICENSE
 # (no silent runtime fallback that could mask real findings or unknown scanner errors).
-# Untrusted fork PRs (where org secrets are withheld) run pinned SHA256-verified gitleaks
-# CLI over exact PR_BASE..PR_HEAD and fail closed if either commit cannot be resolved.
+# Fork and Dependabot PRs use the SHA256-verified CLI over PR_BASE..PR_HEAD.
 permissions:
   contents: read
   pull-requests: read
@@ -29,18 +28,25 @@ jobs:
     name: Gitleaks
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    env:
+      # Check both identities: a maintainer can update a PR opened by Dependabot.
+      USE_GITLEAKS_CLI: >-
+        ${{ github.event_name == 'pull_request' &&
+            (github.event.pull_request.head.repo.full_name != github.repository ||
+             github.actor == 'dependabot[bot]' ||
+             github.event.pull_request.user.login == 'dependabot[bot]') }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
       - name: Gitleaks (licensed org action on trusted same-repo runs)
-        if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+        if: env.USE_GITLEAKS_CLI != 'true'
         uses: gitleaks/gitleaks-action@ff98106e4c7b2bc287b24eaf42907196329070c7 # v2
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GITLEAKS_LICENSE: ${{ secrets.GITLEAKS_LICENSE }}
-      - name: Gitleaks CLI (untrusted fork PRs without org secrets)
-        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository
+      - name: Gitleaks CLI (fork and Dependabot PRs)
+        if: env.USE_GITLEAKS_CLI == 'true'
         env:
           PR_BASE: ${{ github.event.pull_request.base.sha }}
           PR_HEAD: ${{ github.event.pull_request.head.sha }}
