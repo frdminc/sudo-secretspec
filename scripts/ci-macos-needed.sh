@@ -24,6 +24,8 @@ while IFS= read -r -d '' path; do
   count=$((count + 1))
   case "$path" in
     docs/public/schema/*) echo true; exit 0 ;;
+    # Tests read these directories whole, Markdown included.
+    conformance/* | */fixtures/* | schema/*) echo true; exit 0 ;;
     docs/* | *.md | *.mdx) ;;
     # The downstream companion and its packaging have their own macOS jobs
     # (test-boundary.yml, sudo-release.yml).

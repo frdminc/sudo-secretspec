@@ -38,9 +38,21 @@ gh workflow run test.yml --repo frdminc/sudo-secretspec --ref BRANCH \
 Take the command from `ci-capacity-fallback dispatch-plan`, after the router has
 allowed the spend. `scripts/ci-fallback-guard.sh` refuses the run unless the
 branch still points at `expected_sha`, the label is the approved one and the
-time limit is 1 to 25 minutes. Tags and `release/*` branches are refused.
+time limit is 1 to 25 minutes. Tags, `sudo-main`, `main` and release branches
+are refused.
 
 With all three inputs empty, a manual run behaves as an ordinary hosted run.
+
+## Repository and organization settings
+
+The guard only covers dispatched runs. A pull request from a fork brings its own
+workflow files and can name any runner label the repository can reach, so the
+settings are what keep the paid runners from outside contributors:
+
+- Actions, fork pull request workflows: require approval for **all external
+  contributors**. Read a fork pull request's `.github/` diff before approving it.
+- Limit WarpBuild's runner group to the repositories that need it, and set a
+  spend and concurrency cap in the WarpBuild console.
 
 ## What the result proves
 

@@ -26,6 +26,9 @@ fi
 [[ "${EVENT:-}" == workflow_dispatch ]] || refuse "only workflow_dispatch may choose a runner"
 [[ "${REF_TYPE:-}" == branch ]] || refuse "tags stay on GitHub-hosted runners"
 case "${REF_NAME:-}" in
+  # A job holds a cache token. On a default branch what it writes is restored by
+  # every other run, tag builds included, so a third-party runner never gets one.
+  sudo-main | main) refuse "default branches stay on GitHub-hosted runners" ;;
   release/* | release-*) refuse "release branches stay on GitHub-hosted runners" ;;
 esac
 [[ "${EXPECTED_SHA:-}" =~ ^[0-9a-f]{40}$ ]] || refuse "expected_sha must be a full commit SHA"
