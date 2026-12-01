@@ -25,14 +25,22 @@ one more hosted attempt; then WarpBuild.
 
 Release, signing, publishing and attestation jobs always stay on GitHub-hosted
 runners. So does any job with a secret, a deployment environment or a write
-permission, and every job on `sudo-main`, `main` or a release branch. None of
-these has a local or WarpBuild fallback.
+permission, any `pull_request_target` job, and every job on `sudo-main`, `main`,
+a release branch or a tag. None of these has a local or WarpBuild fallback.
 
 ## Local leg
 
+**Do not take the local leg until
+[djbclark-ade PR 1168](https://github.com/djbclark/djbclark-ade/pull/1168) is
+deployed on the machine that would run it.** The router and `load-watch` checks
+described here come with that pull request (unmerged when this was written), and
+a router without it does not enforce them. `dispatch-plan` and the section G
+contract come with it too.
+
 This repository provides nothing for a local run: no script and no fixed command
 line. The operator runs the repository's own test command for the job in a
-checkout of the exact head commit, through `bgrun` (the operator's
+checkout whose `HEAD` is the exact head commit, on a named branch that tracks
+`origin` (a detached `HEAD` is refused), through `bgrun` (the operator's
 load-governed runner) with `BG_CI_JOB` set to the `fallback_job` name:
 
 ```bash
@@ -43,17 +51,32 @@ BG_CI_PLATFORM=macos BG_CI_JOB=tests-macos bgrun COMMAND
   `frdminc/sudo-secretspec`, written by someone trusted with the repository.
   Never run the head of a fork pull request. `bgrun` is not isolated: the command
   and its build scripts run on the operator's Mac, under the operator's account.
-- The operator applies that rule and the branch rule above. The router sees
-  neither the branch nor the author when it admits a local run.
-- Take this route only after the router has classified the hosted attempts as
-  capacity and chosen a local run. `load-watch ci route` alone is not enough: it
-  also answers `local 16` after one recorded failure, a test failure included.
+- Pass the router what it cannot see:
+  `ci-capacity-fallback decide ... --branch BRANCH --event pull_request
+  --attested-not-fork --attested-no-secrets --attested-no-environment
+  --attested-read-only` (use the real event). It refuses a local run for a head
+  not attested as not a fork, for `pull_request_target`, and for a hosted-only
+  branch. It checks the branch and event only when you pass them and takes your
+  word on fork status; you still check the author.
+- `load-watch ci route` answers `wait denied` for a detached `HEAD`, for a
+  checked-out branch named `sudo-main`, `main`, `release/*` or `release-*`, and
+  for a branch tracking another repository. A branch that tracks nothing passes,
+  so the fork rule above is yours to keep.
+- It answers `local 16` only after two recorded `failure` or `cancelled` results
+  for the job (test failures included; counted per job, not per head) or one
+  `slow` mark (do not set `BG_CI_SLOW=1` for a fallback). `capacity` results
+  never open it. It is not a capacity verdict: use this route only after the
+  router has classified this head's hosted attempts as capacity and chosen a
+  local run.
 - `bgrun` takes this route only for a repository in `load-watch` CI mode, and only
   when `load-watch ci route` answers `local 16`.
 - Without `BG_CI_JOB`, `bgrun` names the job after the command text, so the
   router cannot match it.
 - The result is local evidence for that head. It is not a hosted check, and it
   does not test a `source_sha` merge.
+- `bgrun` is not an isolated VM: label its evidence `local-unisolated-host`,
+  never `local-isolated-vm`. Do not record it with `--source local_vm`, which
+  applies that label.
 - Never run `lifecycle` locally, by any route. The router refuses it
   (`local_allowed = false`), but it matches on repository and job text and is not
   a sandbox: it cannot stop a command run by hand or by another path.
@@ -64,9 +87,13 @@ BG_CI_PLATFORM=macos BG_CI_JOB=tests-macos bgrun COMMAND
 |---|---|---|
 | `expected_sha` | required | full 40-hex head of the dispatched branch |
 | `runner_label` | required | `warp-macos-26-arm64-6x` |
-| `timeout_minutes` | required | 1 to 25 |
+| `timeout_minutes` | required | 1 to 25; use at most 24 and no more than the router's `recommended_timeout_minutes` |
 | `fallback_job` | required | the workflow's one eligible job, from the table above |
 | `source_sha` | optional | full 40-hex merge commit of an open pull request for `expected_sha` |
+
+Pass `--duration-min` to `decide` with the limit you will dispatch; without it
+the router recommends its default of 10. WarpBuild rounds minutes up, so 24
+leaves one minute of setup margin under the single-job cost cap.
 
 Dispatch on the branch whose head needs the check:
 
@@ -74,7 +101,7 @@ Dispatch on the branch whose head needs the check:
 gh workflow run test.yml --repo frdminc/sudo-secretspec --ref BRANCH \
   -f expected_sha=FULL_40_CHARACTER_SHA \
   -f runner_label=warp-macos-26-arm64-6x \
-  -f timeout_minutes=25 \
+  -f timeout_minutes=24 \
   -f fallback_job=tests-macos
 ```
 
@@ -88,8 +115,14 @@ gh api -H 'X-GitHub-Api-Version: 2022-11-28' \
 
 Take the command from `ci-capacity-fallback dispatch-plan` (its `--job` sets
 `fallback_job`, and `--source-sha` sets `source_sha`), after the router has
-allowed the spend. `scripts/ci-fallback-guard.sh` refuses the run unless the
-branch still points at
+allowed the spend.
+
+Neither `decide` nor `dispatch-plan` checks that the branch has these inputs, so
+check that first. A `decide` without `--dry-run` that allows the spend claims the
+dispatch even if the branch lacks them. When GitHub then rejects the dispatch,
+the claim and its estimated cost stay for that head and job.
+
+`scripts/ci-fallback-guard.sh` refuses the run unless the branch still points at
 `expected_sha`, the label is the approved one, the time limit is 1 to 25 minutes,
 `fallback_job` names this workflow's eligible job and any `source_sha` passes the
 check below. Tags, `sudo-main`, `main` and release branches are refused.
