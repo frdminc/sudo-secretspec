@@ -63,12 +63,23 @@ jobs:
           "$client" template-check --reason "lifecycle test"
           "$client" audit-verify
           "$client" doctor
-          sudo "$bootstrap" install --non-interactive --declarations "$spec" --operator "$USER" > "$RUNNER_TEMP/upgrade.log"
+          {
+            sudo "$bootstrap" install --non-interactive --declarations "$spec" --operator "$USER"
+          } > "$RUNNER_TEMP/upgrade.log"
           snapshot=$(awk -F= '$1=="rollback_snapshot" {print $2}' "$RUNNER_TEMP/upgrade.log")
           [[ "$snapshot" == "$prefix"/libexec/sudo-secretspec-rollback-* ]]
           sudo "$client" rollback "$snapshot"
           test "$("$client" get TEST_TOKEN --reason "after rollback")" = synthetic-value
           sudo "$client" uninstall --non-interactive --purge-vault --remove-service-user
+          # Empty directories may remain. Any other entry or a failed walk fails CI.
+          test -x "${prefix%/*}"
+          if [[ -e "$prefix" || -L "$prefix" ]]; then
+            leftover=$(sudo find "$prefix" ! -type d -print)
+            if [[ -n "$leftover" ]]; then
+              printf 'Unexpected entries after uninstall:\n%s\n' "$leftover" >&2
+              exit 1
+            fi
+          fi
           test ! -e "$client"
           test ! -e "$prefix/sudo-secretspec"
           test ! -e /usr/local/bin/sudo-secretspec
