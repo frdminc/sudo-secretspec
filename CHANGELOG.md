@@ -10,6 +10,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The collection helper's preflight now refuses a new SOPS file when neither the
   rules file nor a key setting names a key, such as empty rules or an unfilled
   age placeholder. It reported success before (0.21.1-sudo.13+).
+- `sudo-secretspec check` prints its report on standard output again, so it can
+  be piped; it had moved to standard error (0.21.1-sudo.13+).
 - The Nix package installs `AI-GUIDANCE.md` and `BACKUPS.md` in
   `share/sudo-secretspec`, as the Debian package already does (0.21.1-sudo.13+).
 - A rollback that finds an invalid sudo configuration names the policy file for
