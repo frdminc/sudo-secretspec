@@ -103,6 +103,23 @@ sys.exit(collector.main())
 COLLECTOR = [sys.executable, "-I", "-c", HERMETIC, str(SCRIPT)]
 
 
+def synthetic_recipient(fill, prefix="age", length=52):
+    """A well-formed (Bech32 checksummed) recipient that belongs to no one."""
+    alphabet = "qpzry9x8gf2tvdw0s3jn54khce6mua7l"
+    data = [alphabet.index(fill)] * length
+    check = 1
+    for value in ([ord(c) >> 5 for c in prefix] + [0] + [ord(c) & 31 for c in prefix]
+                  + data + [0] * 6):
+        top = check >> 25
+        check = (check & 0x1FFFFFF) << 5 ^ value
+        for bit, generator in enumerate((0x3B6A57B2, 0x26508E6D, 0x1EA119FA,
+                                         0x3D4233DD, 0x2A1462B3)):
+            check ^= generator if top >> bit & 1 else 0
+    check ^= 1
+    data += [check >> 5 * (5 - i) & 31 for i in range(6)]
+    return prefix + "1" + "".join(alphabet[value] for value in data)
+
+
 class Fixture:
     def __init__(self, tmp_path):
         self.tmp = tmp_path
@@ -117,7 +134,8 @@ class Fixture:
         self.log = tmp_path / "calls.jsonl"
         self.manifest = tmp_path / "secretspec.toml"
         self.manifest.write_text("# stubbed\n")
-        (tmp_path / ".sops.yaml").write_text(f"creation_rules:\n  - age: age1{'p' * 58}\n")
+        (tmp_path / ".sops.yaml").write_text(
+            f"creation_rules:\n  - age: {synthetic_recipient('p')}\n")
         self.private = tmp_path / "private"
         self.private.mkdir(mode=0o700)
         self.receipt = self.private / "receipt.json"
@@ -735,7 +753,7 @@ def test_a_destination_that_changes_during_entry_stores_nothing(fx):
 
 
 def test_the_store_and_its_recipients_are_shown_without_credentials(fx):
-    recipient = "age1" + "q" * 58
+    recipient = synthetic_recipient("q")
     (fx.tmp / ".sops.yaml").write_text(f"creation_rules:\n  - age: {recipient}\n")
     r = fx.run(fx.sops("--secret", "A=a", "--preflight"),
                STUB_URI="sops://user:hidden@secrets/dev.yaml?token=hidden")
@@ -891,9 +909,9 @@ def test_the_bundled_parser_leaves_the_skill_unchanged(fx):
 
 # --- who a share is encrypted to ---------------------------------------------------------------
 
-RULES = "age1" + "r" * 58
-FILE = "age1" + "f" * 58
-OTHER = "age1" + "v" * 58
+RULES = synthetic_recipient("r")
+FILE = synthetic_recipient("f")
+OTHER = synthetic_recipient("v")
 
 
 def share(broker, uri="sops://secrets/{profile}.enc.yaml", rules=True):
@@ -948,6 +966,121 @@ def test_a_new_file_with_nothing_naming_its_readers_is_refused(module, broker, m
         monkeypatch.delenv(variable, raising=False)
     monkeypatch.delenv("SOPS_CONFIG", raising=False)
     assert route_code(module, work, uri) == "ambiguous_configuration"
+
+
+def clear_key_settings(module, monkeypatch):
+    for _, variable in module._KEY_SETTINGS:
+        monkeypatch.delenv(variable, raising=False)
+    monkeypatch.delenv("SOPS_CONFIG", raising=False)
+
+
+@pytest.mark.parametrize("rules", [
+    "",
+    "creation_rules: []\n",
+    "creation_rules:\n  - path_regex: secrets/.*\n",
+    "creation_rules:\n  - age: AGE_RECIPIENT_PLACEHOLDER\n",
+    f"creation_rules:\n  - age: []  # {OTHER}\n",
+    f"# age: {OTHER}\ncreation_rules: []\n",
+    "creation_rules:\n  - kms: ''\n    pgp: []\n    gcp_kms:\n  - path_regex: x\n",
+    "creation_rules:\n  - key_groups:\n      - age: []\n        pgp: null\n",
+    "creation_rules:\n  - age: age1replacewithyourpublickeyfromagekeygen\n",
+    f"creation_rules:\n  - age: age1{'x' * 58}\n",
+    "creation_rules:\n  - age: ssh-ed25519 AAAA...\n",
+    "creation_rules:\n  - kms: [ ]\n",
+    '{"creation_rules": [{"kms": [ ], "pgp": ""}]}\n',
+    "creation_rules:\n  - kms: ['']\n",
+    "creation_rules:\n  - kms: |\n  - path_regex: x\n",
+    "creation_rules:\n  - kms: !!null\n    pgp: !!str\n",
+    "creation_rules:\n  - pgp: ' '\n",
+    "creation_rules:\n  - pgp:\n      - ''\n",
+    "creation_rules:\n  - kms: [{arn: ''}]\n",
+    '{"creation_rules":[{"gcp_kms":[{"resource_id":""}]}]}\n',
+    '{\n  "kms": [\n    {\n      "arn": "",\n      "role": ""\n    }\n  ]\n}\n',
+])
+def test_a_new_file_whose_rules_name_no_key_is_refused(module, broker, monkeypatch, rules):
+    uri, work = share(broker, rules=False)
+    clear_key_settings(module, monkeypatch)
+    (work / ".sops.yaml").write_text(rules)
+    assert route_code(module, work, uri) == "ambiguous_configuration"
+
+
+@pytest.mark.parametrize("rules", [
+    f"creation_rules:\n  - age: >-\n      {OTHER}\n",
+    f"creation_rules:\n  - age: {synthetic_recipient('q', 'age1fido2-hmac', 40)}\n",
+    # the example recipient from age's own documentation
+    "creation_rules:\n  - age: age1ql3z7hjy54pw3hyww5ayyfg7zqgvc7w3j2elw8zmrj2kg5sfn9aqmcac8p\n",
+    f"creation_rules:\n  - age: ssh-ed25519 AAAA{'C' * 64}\n",
+    "creation_rules:\n  - kms: |\n      arn:aws:kms:synthetic\n",
+    '{\n  "creation_rules": [\n    {\n      "kms": [\n        "synthetic"\n      ]\n'
+    '    }\n  ]\n}\n',
+    "creation_rules:\n  - kms: arn:aws:kms:synthetic\n",
+    '{\n  "kms": [\n    {\n      "arn": "arn:aws:kms:synthetic"\n    }\n  ]\n}\n',
+    "creation_rules:\n  - kms:\n      -\n        arn: synthetic\n",
+    "creation_rules:\n  - kms: [{arn: 'arn:aws:kms:synthetic'}]\n",
+    '{"creation_rules":[{"key_groups":[{"gcp_kms":[{"resource_id":"projects/p/x"}]}]}]}\n',
+    "creation_rules:\n  - azure_keyvault: [{vaultUrl: 'https://v.invalid', key: k, version: v}]\n",
+    f"creation_rules:\n  - pgp: '{'A' * 40}'\n",
+    "creation_rules:\n  - key_groups:\n    - pgp:\n      - SYNTHETIC\n",
+    "creation_rules:\n  - key_groups:\n      - gcp_kms:\n          - resource_id: synthetic\n",
+    "creation_rules:\n- azure_keyvault:\n  - https://synthetic.invalid/keys/k\n",
+    '{"creation_rules": [{"hc_vault_transit_uri": "https://synthetic.invalid/k"}]}\n',
+    "creation_rules:\n  - hckms: synthetic\n",
+])
+def test_a_new_file_whose_rules_name_a_key_is_accepted(module, broker, monkeypatch, rules):
+    uri, work = share(broker, rules=False)
+    clear_key_settings(module, monkeypatch)
+    (work / ".sops.yaml").write_text(rules)
+    assert not routed(module, work, uri).exists
+
+
+@pytest.mark.parametrize("variable, value, usable", [
+    ("SOPS_AGE_RECIPIENTS", "AGE_RECIPIENT_PLACEHOLDER", False),
+    ("SOPS_AGE_RECIPIENTS", OTHER, True),
+    ("SOPS_AGE_RECIPIENTS", f"ssh-rsa AAAA{'B' * 64}", True),
+    ("SOPS_KMS_ARN", "   ", False),
+    ("SOPS_KMS_ARN", "synthetic-arn", True),
+])
+def test_a_key_setting_counts_only_when_it_names_a_key(module, broker, monkeypatch,
+                                                       variable, value, usable):
+    uri, work = share(broker, rules=False)
+    clear_key_settings(module, monkeypatch)
+    monkeypatch.setenv(variable, value)
+    if usable:
+        assert not routed(module, work, uri).exists
+    else:
+        assert route_code(module, work, uri) == "ambiguous_configuration"
+
+
+@pytest.mark.parametrize("rules", [
+    ",kms:" * 200_000,
+    ",kms:[{" * 140_000,
+    "kms: [\n" * 100_000 + "x" * 1_000_000,
+    "{kms:" * 200_000,
+    ",kms:[" * 170_000 + "\n" + " " * 1_000_000 + "x",
+    ",kms:" + " " * 1_000_000,
+    "age1-" * 200_000,
+    ("age1" + "q" * 20 + " ") * 40_000,
+], ids=["commas", "flow mappings", "opener lines", "braces", "open lists", "spaces", "hyphens", "bad recipients"])
+def test_a_large_rules_file_is_judged_quickly(module, rules):
+    started = time.monotonic()
+    module._rules_name_a_key(rules)
+    assert time.monotonic() - started < 20
+
+
+def test_an_existing_file_keeps_its_readers_whatever_the_rules_say(module, broker, monkeypatch):
+    uri, work = share(broker, rules=False)
+    clear_key_settings(module, monkeypatch)
+    (work / ".sops.yaml").write_text("creation_rules: []\n")
+    (work / "secrets").mkdir()
+    (work / "secrets/dev.enc.yaml").write_text(f"sops:\n  age:\n    - recipient: {FILE}\n")
+    assert routed(module, work, uri).existing == (FILE,)
+
+
+def test_preflight_does_not_pass_a_new_share_nobody_can_read(fx):
+    (fx.tmp / ".sops.yaml").write_text("creation_rules: []\n")
+    r = fx.run(fx.sops("--secret", "A=a", "--preflight"))
+    assert r.returncode == 1 and "Preflight passed" not in r.stdout
+    assert not fx.calls("set")
 
 
 @pytest.mark.parametrize("uri", [

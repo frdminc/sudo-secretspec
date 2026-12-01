@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- The collection helper's preflight now refuses a new SOPS file when neither the
+  rules file nor a key setting names a key, such as empty rules or an unfilled
+  age placeholder. It reported success before (0.21.1-sudo.13+).
 - The SQLite provider waits up to 30 seconds to repair history indexes or triggers when another connection holds a lock. Ordinary operations keep their five-second lock timeout.
 - The Node SDK reports both loader errors when the local native addon and its platform package fail to load.
 
