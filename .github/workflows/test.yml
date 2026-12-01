@@ -9,6 +9,21 @@ on:
         type: boolean
         default: false
   workflow_dispatch:
+    # Leave empty for an ordinary run. A runner-capacity fallback sets all three
+    # (.github/CI-FALLBACK.md).
+    inputs:
+      expected_sha:
+        description: "Fallback only: exact 40-hex commit of this branch"
+        required: false
+        type: string
+      runner_label:
+        description: "Fallback only: warp-macos-26-arm64-6x"
+        required: false
+        type: string
+      timeout_minutes:
+        description: "Fallback only: job time limit, 1..25"
+        required: false
+        type: string
   pull_request:
   push:
     branches: [ main ]
@@ -16,10 +31,11 @@ on:
 permissions:
   contents: read
 
-# Do not let superseded revisions occupy the limited macOS runner pool.
+# Cancel only a superseded revision of the same pull request. Every other run
+# (push, tag, dispatch, release) has its own group and is never cancelled.
 concurrency:
-  group: ${{ github.workflow }}-test-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-test-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   changes:
@@ -31,12 +47,25 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       code: ${{ steps.classify.outputs.code }}
+      os: ${{ steps.matrix.outputs.os }}
+      runner: ${{ steps.fallback.outputs.runner }}
+      minutes: ${{ steps.fallback.outputs.minutes }}
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      if: github.event_name == 'pull_request' || github.event_name == 'push'
       with:
         fetch-depth: 0
         persist-credentials: false
+    - name: Validate a capacity fallback
+      id: fallback
+      env:
+        EVENT: ${{ github.event_name }}
+        REF_TYPE: ${{ github.ref_type }}
+        REF_NAME: ${{ github.ref_name }}
+        RUN_SHA: ${{ github.sha }}
+        EXPECTED_SHA: ${{ inputs.expected_sha }}
+        RUNNER_LABEL: ${{ inputs.runner_label }}
+        TIMEOUT_MINUTES: ${{ inputs.timeout_minutes }}
+      run: bash scripts/ci-fallback-guard.sh
     - name: Detect code changes
       id: classify
       shell: bash
@@ -69,13 +98,35 @@ jobs:
           esac
         done < <(git diff --name-only "$range")
         echo "code=$code" >> "$GITHUB_OUTPUT"
+    # A pull request that cannot affect the macOS build skips that leg. The
+    # pre-release suite, pushes and manual runs always include it.
+    - name: Choose test runners
+      id: matrix
+      shell: bash
+      env:
+        FALLBACK: ${{ steps.fallback.outputs.runner }}
+        EVENT_NAME: ${{ github.event_name }}
+        PRE_RELEASE: ${{ inputs.pre_release }}
+        BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+      run: |
+        os='["ubuntu-latest","macos-latest"]'
+        if [[ -n "$FALLBACK" ]]; then
+          os='["macos-latest"]'
+        elif [[ "$EVENT_NAME" == pull_request && "$PRE_RELEASE" != true ]]; then
+          if [[ "$(bash scripts/ci-macos-needed.sh "$BASE_SHA" "$HEAD_SHA")" == false ]]; then
+            os='["ubuntu-latest"]'
+          fi
+        fi
+        echo "os=$os" >> "$GITHUB_OUTPUT"
 
   docs:
     name: Documentation
     if: >-
-      inputs.pre_release ||
+      !inputs.runner_label &&
+      (inputs.pre_release ||
       github.event_name != 'pull_request' ||
-      !startsWith(github.event.pull_request.title, 'Release ')
+      !startsWith(github.event.pull_request.title, 'Release '))
     runs-on: ubuntu-latest
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -99,11 +150,14 @@ jobs:
   tests:
     needs: changes
     if: needs.changes.outputs.code == 'true'
+    name: tests (${{ matrix.os }})${{ needs.changes.outputs.runner && ' [warp fallback]' || '' }}
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
+        os: ${{ fromJSON(needs.changes.outputs.os) }}
+    # A capacity fallback runs only the macOS row, on the approved runner.
+    runs-on: ${{ needs.changes.outputs.runner || matrix.os }}
+    timeout-minutes: ${{ fromJSON(needs.changes.outputs.minutes || '360') }}
 
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -129,6 +183,7 @@ jobs:
       uses: Swatinem/rust-cache@c8037a86dde8214a8310e9f54a8fc61ab362aa31 # v2
       with:
         key: ${{ matrix.os }}
+        save-if: ${{ !needs.changes.outputs.runner }}
     # libsecretspec-resolver takes yyjson from the system rather than vendoring
     # it, and this job has no Nix to supply it. The Rust conformance package
     # compiles the same C sources, so this has to precede every cargo step too.
@@ -181,7 +236,7 @@ jobs:
   # user who builds it standalone, which is precisely who `--features` is for.
   features:
     needs: changes
-    if: needs.changes.outputs.code == 'true'
+    if: needs.changes.outputs.code == 'true' && !needs.changes.outputs.runner
     runs-on: ubuntu-latest
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -202,7 +257,7 @@ jobs:
 
   package:
     needs: changes
-    if: needs.changes.outputs.code == 'true'
+    if: needs.changes.outputs.code == 'true' && !needs.changes.outputs.runner
     runs-on: ubuntu-latest
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -225,7 +280,7 @@ jobs:
   # the Ubuntu/macOS Rust job above can never observe.
   windows:
     needs: changes
-    if: needs.changes.outputs.code == 'true'
+    if: needs.changes.outputs.code == 'true' && !needs.changes.outputs.runner
     runs-on: windows-latest
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

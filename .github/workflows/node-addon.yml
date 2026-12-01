@@ -61,6 +61,12 @@ on:
 permissions:
   contents: read
 
+# Cancel only a superseded revision of the same pull request. Every other run
+# (push, tag, dispatch, release) has its own group and is never cancelled.
+concurrency:
+  group: ${{ github.workflow }}-node-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   addon:
     name: ${{ matrix.target }}
