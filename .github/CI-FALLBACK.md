@@ -28,6 +28,13 @@ runners. So does any job with a secret, a deployment environment or a write
 permission, any `pull_request_target` job, and every job on `sudo-main`, `main`,
 a release branch or a tag. None of these has a local or WarpBuild fallback.
 
+GitHub-hosted Intel macOS (`macos-15-intel`, `macos-26-intel`) is not a
+substitute or a fallback tier: the evidence these jobs need is arm64. The router
+keys its records on repository, head commit and job, and ignores the runner label
+of a job's own records when it decides about that job, so an Intel result
+recorded under the same job could be read as the arm64 one. Do not record an
+Intel run under these job names.
+
 ## Local leg
 
 **Do not take the local leg until
