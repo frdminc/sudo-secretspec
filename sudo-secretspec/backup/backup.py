@@ -40,20 +40,24 @@ AUDIT_CACHE = 'audit-verified.json'
 AUDIT_CACHE_LIMIT = 16 * 1024 * 1024
 AUDIT_BLOCK_ROWS = 4096
 # Capture errors which a retry inside the same capture cannot change: the audit
-# ledger itself (an unfinished attempt, a broken chain or head, an unusable
-# recovery anchor) or the vault's shape. Repeating the capture three times only
-# burns CPU, so these end the capture at once. A change seen while a capture is
-# running (VAULT_CHANGED_DURING_CAPTURE, AUDIT_SNAPSHOT_MISMATCH) is not here:
-# the next try can succeed.
+# ledger itself (a broken chain or head, an unusable recovery anchor) or the
+# vault's shape. Repeating the capture only burns CPU, so these end it at once.
+# A change seen while a capture is running (VAULT_CHANGED_DURING_CAPTURE,
+# AUDIT_SNAPSHOT_MISMATCH) is not here: the next try can succeed.
 PERSISTENT_CAPTURE_ERRORS = frozenset((
     'VAULT_MISSING', 'VAULT_INCOMPLETE', 'COMPACT_PUBLISH_FAILED',
     'COMPACT_MIGRATION_STALE', 'COMPACT_MIGRATION_REQUIRED',
-    'AUDIT_UNFINISHED_OPERATION', 'AUDIT_NEW_UNFINISHED_OPERATION',
     'AUDIT_CHAIN_INVALID', 'AUDIT_HEAD_INVALID'))
-# A watcher which sees the same capture error again waits before the next
+# An unfinished attempt may only be a broker operation still running when the
+# capture started, so one retry a second later is kept. If the ledger still
+# holds the unfinished attempt then, the capture ends.
+IN_FLIGHT_CAPTURE_ERRORS = frozenset((
+    'AUDIT_UNFINISHED_OPERATION', 'AUDIT_NEW_UNFINISHED_OPERATION'))
+# A watcher which sees the same audit ledger error again waits before the next
 # change-triggered capture: nothing after the first failure, then 60 s, doubling
-# to 30 min. The hourly capture is unaffected, and any success or a different
-# error starts over.
+# to 30 min. Only the ledger's own conditions wait: they need an operator and stay
+# the same however often the capture is tried. The hourly capture is unaffected;
+# a success, a different error or a replaced anchor file starts over.
 CAPTURE_BACKOFF_SECONDS = 60
 CAPTURE_BACKOFF_CAP_SECONDS = 1800
 
@@ -62,11 +66,28 @@ def persistent_capture_error(code):
     return code in PERSISTENT_CAPTURE_ERRORS or code.startswith('AUDIT_ANCHOR_')
 
 
+def ledger_capture_error(code):
+    """An audit ledger condition which repeating the capture cannot clear."""
+    return (code in IN_FLIGHT_CAPTURE_ERRORS or code in ('AUDIT_CHAIN_INVALID', 'AUDIT_HEAD_INVALID')
+            or code.startswith('AUDIT_ANCHOR_'))
+
+
+def anchor_stamp(cfg):
+    """Identity of the configured anchor file, to notice that an operator replaced it."""
+    try:
+        info = os.stat(cfg['audit_anchor'])
+    except (KeyError, OSError):
+        return None
+    return info.st_ino, info.st_mtime_ns, info.st_size
+
+
 def capture_backoff(streak):
     """Seconds to hold off change-triggered captures after streak identical failures."""
     if streak < 2:
         return 0
     return min(CAPTURE_BACKOFF_SECONDS * 2 ** min(streak - 2, 16), CAPTURE_BACKOFF_CAP_SECONDS)
+
+
 LINUX = sys.platform.startswith('linux')
 DEFAULT_CONFIG = ('/etc/sudo-secretspec-backup.json' if LINUX
                   else '/usr/local/etc/sudo-secretspec-backup.json')
@@ -678,6 +699,7 @@ class Backup:
     # Set by once(), read by watch(); see once().
     capture_attempted = False
     capture_failure = None
+    capture_replicated = True
 
     def __init__(self, cfg):
         self.cfg = cfg
@@ -926,6 +948,7 @@ class Backup:
         # Nothing was attempted if another process holds the lock.
         self.capture_attempted = False
         self.capture_failure = None
+        self.capture_replicated = True
         lock = open(self.state / 'backup.lock', 'a')
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -977,7 +1000,9 @@ class Backup:
                         break
                 except (BackupError, sqlite3.Error, OSError) as exc:
                     last_error = exc
-                    if isinstance(exc, BackupError) and persistent_capture_error(str(exc)):
+                    if isinstance(exc, BackupError) and (
+                            persistent_capture_error(str(exc))
+                            or (delay and str(exc) in IN_FLIGHT_CAPTURE_ERRORS)):
                         break
             if last_error:
                 raise last_error
@@ -996,6 +1021,8 @@ class Backup:
             # Checking it here cost a git and ssh process on every failed capture.
             if self.status.get('commit') != self.status.get('mirrored_commit'):
                 self._replicate_locked()
+            else:
+                self.capture_replicated = False
             return False
         finally:
             lock.close()
@@ -1256,6 +1283,7 @@ def watch(backup):
     next_mirror = 0.0
     next_change = 0.0
     failure_code, failure_streak = None, 0
+    anchor_seen = anchor_stamp(backup.cfg)
     first_event = last_event = None
     urgent_since = None
     next_classification = 0.0
@@ -1283,18 +1311,25 @@ def watch(backup):
                 due = (now >= next_change
                        and (now >= first_event + audit_window
                             or (urgent_since is not None and now >= urgent_since + 2)))
+            if failure_streak and anchor_stamp(backup.cfg) != anchor_seen:
+                failure_code, failure_streak = None, 0
+                next_change = 0.0
+                if first_event is None:
+                    first_event = last_event = now
             if now >= next_hour or due:
+                anchor_seen = anchor_stamp(backup.cfg)  # replaced during or after: wait ends
                 success = backup.once()
                 # The same capture error again and again is a condition, not a
                 # transient: hold off further change-triggered captures, longer
                 # each time. Success or a different error starts over.
                 if backup.capture_attempted:
-                    if backup.capture_failure is None:
+                    code = backup.capture_failure
+                    if code is None or not ledger_capture_error(code):
                         failure_code, failure_streak = None, 0
-                    elif backup.capture_failure == failure_code:
+                    elif code == failure_code:
                         failure_streak += 1
                     else:
-                        failure_code, failure_streak = backup.capture_failure, 1
+                        failure_code, failure_streak = code, 1
                 baseline = backup.capture_inventory if success and audit_window else None
                 secret_digest = (small_secret_db_digest(backup.cfg, baseline.get('secrets.db'))
                                  if baseline else None)
@@ -1310,7 +1345,8 @@ def watch(backup):
                 next_hour = time.monotonic() + 3600
                 next_change = time.monotonic() + max(
                     backup.cfg.get('min_change_interval_seconds', 0), capture_backoff(failure_streak))
-                next_mirror = time.monotonic() + backup.mirror_interval
+                if backup.capture_replicated or not next_mirror:
+                    next_mirror = time.monotonic() + backup.mirror_interval
                 classify_pending = dirty
                 first_event = last_event = time.monotonic() if dirty else None
             elif now >= next_mirror:

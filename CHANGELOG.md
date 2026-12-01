@@ -7,17 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-- A backup that cannot succeed no longer burns CPU retrying (0.21.1-sudo.13+).
-  A capture refused for an unfinished audit attempt (`AUDIT_UNFINISHED_OPERATION`,
-  `AUDIT_NEW_UNFINISHED_OPERATION`), a broken audit chain or head, or an unusable
-  recovery anchor is not repeated three times inside one capture. When the same
-  capture error repeats, the watcher waits 60 seconds before the next
-  change-triggered capture, doubling up to 30 minutes; the hourly capture, a
-  success or a different error starts over. A failed capture no longer contacts
-  the mirror unless the mirror lacks a snapshot. Earlier versions retried every
-  change-triggered capture within two seconds of quiet and ran `git ls-remote`
-  each time. The health file and `backup status` are unchanged: the failure is
-  still reported until an operator resolves the attempt.
+- A backup refused for an audit ledger condition no longer keeps hammering
+  (0.21.1-sudo.13+). When the same audit error repeats (an unfinished audit
+  attempt, a broken chain or head, an unusable anchor), the watcher waits 60
+  seconds before the next change-triggered capture, doubling up to 30 minutes.
+  The hourly capture still runs, and a success, a different error or a replaced
+  anchor file ends the wait. An unfinished attempt is retried once a second later
+  instead of twice more, and a broken chain, head or anchor is not retried inside
+  the capture at all. A failed capture contacts the mirror only to deliver a
+  snapshot it lacks; before, every failed capture ran `git ls-remote`. Health and
+  `backup status` are unchanged: the failure is still reported until an operator
+  resolves the attempt.
 
 - The collection helper's preflight now refuses a new SOPS file when neither the
   rules file nor a key setting names a key, such as empty rules or an unfilled

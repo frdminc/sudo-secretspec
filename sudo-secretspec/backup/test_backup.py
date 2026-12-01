@@ -332,16 +332,24 @@ class CaptureTests(unittest.TestCase):
 
 class CaptureFailurePolicyTests(unittest.TestCase):
     def test_audit_ledger_errors_are_persistent(self):
-        for code in ('AUDIT_UNFINISHED_OPERATION', 'AUDIT_NEW_UNFINISHED_OPERATION',
-                     'AUDIT_CHAIN_INVALID', 'AUDIT_HEAD_INVALID', 'AUDIT_ANCHOR_INVALID',
+        for code in ('AUDIT_CHAIN_INVALID', 'AUDIT_HEAD_INVALID', 'AUDIT_ANCHOR_INVALID',
                      'AUDIT_ANCHOR_PREFIX_MISMATCH', 'AUDIT_ANCHOR_PARENT_UNPROTECTED',
                      'AUDIT_ANCHOR_TOO_LARGE', 'VAULT_MISSING', 'VAULT_INCOMPLETE'):
             self.assertTrue(backup.persistent_capture_error(code), code)
 
     def test_changes_during_a_capture_are_transient(self):
         for code in ('VAULT_CHANGED_DURING_CAPTURE', 'AUDIT_SNAPSHOT_MISMATCH',
-                     'CAPTURE_IMAGE_CHANGED', 'OperationalError', 'OUT_OF_MEMORY'):
+                     'CAPTURE_IMAGE_CHANGED', 'OperationalError', 'OUT_OF_MEMORY',
+                     'AUDIT_UNFINISHED_OPERATION', 'AUDIT_NEW_UNFINISHED_OPERATION'):
             self.assertFalse(backup.persistent_capture_error(code), code)
+
+    def test_only_ledger_conditions_back_off(self):
+        for code in ('AUDIT_UNFINISHED_OPERATION', 'AUDIT_NEW_UNFINISHED_OPERATION',
+                     'AUDIT_CHAIN_INVALID', 'AUDIT_HEAD_INVALID', 'AUDIT_ANCHOR_INVALID'):
+            self.assertTrue(backup.ledger_capture_error(code), code)
+        for code in ('VAULT_CHANGED_DURING_CAPTURE', 'AUDIT_SNAPSHOT_MISMATCH', 'LOW_DISK_SPACE',
+                     'VAULT_MISSING', 'OperationalError', 'OUT_OF_MEMORY'):
+            self.assertFalse(backup.ledger_capture_error(code), code)
 
     def test_every_audit_code_raised_by_capture_is_classified_on_purpose(self):
         source = Path(backup.__file__).read_text()
@@ -349,7 +357,8 @@ class CaptureFailurePolicyTests(unittest.TestCase):
         # Not raised by capture: a transient mismatch, and the offline recovery tool.
         other = {'AUDIT_SNAPSHOT_MISMATCH', 'AUDIT_CHANGED_DURING_ANCHOR'}
         for code in raised - other:
-            self.assertTrue(backup.persistent_capture_error(code), code)
+            self.assertTrue(backup.persistent_capture_error(code)
+                            or code in backup.IN_FLIGHT_CAPTURE_ERRORS, code)
 
     def test_backoff_starts_at_the_second_identical_failure_and_is_capped(self):
         self.assertEqual([backup.capture_backoff(n) for n in range(0, 9)],
@@ -478,17 +487,28 @@ class EncryptionHistoryTests(CaptureTests):
         self.assertEqual(self.b.mirror_head(), other_root)
         self.assertEqual(self.b.status['commit'], local_head)
 
-    def test_unfinished_audit_attempt_is_not_retried_within_a_capture(self):
+    def test_unfinished_audit_attempt_is_retried_once_within_a_capture(self):
         self.assertTrue(self.b.once())
         append_event(self.vault / 'broker-audit.sqlite3', 'attempt', str(uuid.uuid4()))
         with patch.object(backup, 'restricted_capture', wraps=backup.restricted_capture) as capture, \
                 patch.object(backup.time, 'sleep') as sleep:
             self.assertFalse(self.b.once())
-        self.assertEqual(capture.call_count, 1)
-        sleep.assert_not_called()
+        self.assertEqual(capture.call_count, 2)
+        sleep.assert_called_once_with(1)
         self.assertTrue(self.b.capture_attempted)
         self.assertEqual(self.b.capture_failure, 'AUDIT_UNFINISHED_OPERATION')
         self.assertEqual(self.b.status['capture_error'], 'AUDIT_UNFINISHED_OPERATION')
+
+    def test_operation_finishing_during_the_retry_delay_is_not_a_failure(self):
+        self.assertTrue(self.b.once())
+        ledger = self.vault / 'broker-audit.sqlite3'
+        in_flight = str(uuid.uuid4())
+        append_event(ledger, 'attempt', in_flight)
+        with patch.object(backup.time, 'sleep',
+                          side_effect=lambda seconds: append_event(ledger, 'success', in_flight)):
+            self.assertTrue(self.b.once())
+        self.assertIsNone(self.b.capture_failure)
+        self.assertIsNone(self.b.status['capture_error'])
 
     def test_change_during_capture_is_still_retried(self):
         error = backup.BackupError('VAULT_CHANGED_DURING_CAPTURE')

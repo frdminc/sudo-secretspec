@@ -238,13 +238,14 @@ moves, the watcher checks up to 1 MiB against the last capture. A larger file,
 a failed check, or different content triggers a prompt capture.
 After a failed capture, the watcher retries on new changes after two quiet seconds,
 or after 30 seconds of continuous writes. A successful capture restores audit batching.
-If the same capture error comes back (0.21.1-sudo.13+), further change-triggered
-captures wait 60 seconds, then 120, doubling up to 30 minutes, and the hourly
-capture still runs. A success, or a different error, ends the wait. Errors which
-a retry cannot change (an unfinished audit attempt, a broken audit chain or head,
-an unusable anchor, a missing or incomplete vault) end the capture at once instead
-of being tried three times, and a failed capture contacts the mirror only to
-deliver a snapshot it lacks.
+If the same audit ledger error comes back (0.21.1-sudo.13+: an unfinished attempt,
+a broken chain or head, or an unusable anchor), further change-triggered captures
+wait 60 seconds, then 120, doubling up to 30 minutes. The hourly capture still runs.
+A success, a different error, or a replaced anchor file ends the wait; other errors
+keep the schedule above. An unfinished attempt is retried once, a second later, in
+case its operation was still running; a broken chain, head or anchor is not
+retried inside the capture. A failed capture contacts the mirror only to deliver
+a snapshot it lacks.
 
 The directory's parent must be owned by the executing user and not writable by
 others, and no other user may be able to replace any directory above it. A
