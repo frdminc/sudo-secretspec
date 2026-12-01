@@ -49,8 +49,12 @@ def _root(*argv: str, stdin: str | None = None) -> None:
 def password():
     """A user who may run anything through sudo, but only with this password."""
     value = secrets.token_urlsafe(24)
-    _root("useradd", "--create-home", "--shell", "/bin/bash", USER)
+    # An empty home: a hosted runner keeps whole toolchains in /etc/skel, and
+    # copying them outlasts the timeout.
+    _root("useradd", "--no-create-home", "--shell", "/bin/bash", USER)
     try:
+        home = f"/home/{USER}"
+        _root("install", "-d", "-m", "0700", "-o", USER, "-g", USER, home)
         _root("chpasswd", stdin=f"{USER}:{value}\n")
         _root(
             "sh",
