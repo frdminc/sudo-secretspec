@@ -993,6 +993,8 @@ def clear_key_settings(module, monkeypatch):
     "creation_rules:\n  - kms: !!null\n    pgp: !!str\n",
     "creation_rules:\n  - pgp: ' '\n",
     "creation_rules:\n  - pgp:\n      - ''\n",
+    "creation_rules:\n  - kms: [{arn: ''}]\n",
+    '{"creation_rules":[{"gcp_kms":[{"resource_id":""}]}]}\n',
 ])
 def test_a_new_file_whose_rules_name_no_key_is_refused(module, broker, monkeypatch, rules):
     uri, work = share(broker, rules=False)
@@ -1011,6 +1013,9 @@ def test_a_new_file_whose_rules_name_no_key_is_refused(module, broker, monkeypat
     '{\n  "creation_rules": [\n    {\n      "kms": [\n        "synthetic"\n      ]\n'
     '    }\n  ]\n}\n',
     "creation_rules:\n  - kms: arn:aws:kms:synthetic\n",
+    "creation_rules:\n  - kms: [{arn: 'arn:aws:kms:synthetic'}]\n",
+    '{"creation_rules":[{"key_groups":[{"gcp_kms":[{"resource_id":"projects/p/x"}]}]}]}\n',
+    "creation_rules:\n  - azure_keyvault: [{vaultUrl: 'https://v.invalid', key: k, version: v}]\n",
     f"creation_rules:\n  - pgp: '{'A' * 40}'\n",
     "creation_rules:\n  - key_groups:\n    - pgp:\n      - SYNTHETIC\n",
     "creation_rules:\n  - key_groups:\n      - gcp_kms:\n          - resource_id: synthetic\n",
@@ -1045,12 +1050,13 @@ def test_a_key_setting_counts_only_when_it_names_a_key(module, broker, monkeypat
 
 @pytest.mark.parametrize("rules", [
     ",kms:" * 200_000,
+    ",kms:[{" * 140_000,
     "{kms:" * 200_000,
     ",kms:[" * 170_000 + "\n" + " " * 1_000_000 + "x",
     ",kms:" + " " * 1_000_000,
     "age1-" * 200_000,
     ("age1" + "q" * 20 + " ") * 40_000,
-], ids=["commas", "braces", "open lists", "spaces", "hyphens", "bad recipients"])
+], ids=["commas", "flow mappings", "braces", "open lists", "spaces", "hyphens", "bad recipients"])
 def test_a_large_rules_file_is_judged_quickly(module, rules):
     started = time.monotonic()
     module._rules_name_a_key(rules)

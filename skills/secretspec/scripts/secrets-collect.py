@@ -375,6 +375,13 @@ def _says_something(value: str) -> bool:
     return bare not in ("", "null", "Null", "NULL")
 
 
+def _flow_mapping_says_something(rest: str) -> bool:
+    """Whether `{...}` or `[{...}` opening a value gives any entry a value."""
+    opened = re.match(r"[\[ \t]*\{([^{}]*)", rest)
+    return bool(opened) and any(_says_something(entry.partition(":")[2])
+                                for entry in opened.group(1).split(","))
+
+
 def _rules_name_a_key(text: str) -> bool:
     """Whether a SOPS rules file names any key a new file could be encrypted to.
 
@@ -393,7 +400,7 @@ def _rules_name_a_key(text: str) -> bool:
         for match in _RULE_KEY.finditer(line):
             rest = line[match.end():match.end() + _VALUE_LIMIT].lstrip()
             value = re.match(r"[^,{}]*", rest).group().rstrip()
-            if _says_something(value):
+            if _says_something(value) or _flow_mapping_says_something(rest):
                 return True
             if re.sub(r"!\S*|[ \t]", "", value) not in _CONTINUED:
                 continue
