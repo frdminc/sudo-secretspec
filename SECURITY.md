@@ -19,5 +19,7 @@ vulnerability. Never include real secret values or credentials in a report.
   [private vulnerability reporting](https://github.com/frdminc/sudo-secretspec/security/advisories/new).
 - **Unchanged upstream code**: follow
   [upstream's security policy](https://github.com/cachix/secretspec/blob/main/SECURITY.md).
+  It does not cover forks, so first reproduce the issue on an upstream release;
+  if you cannot, report it here.
 
 If you are not sure which applies, report it here privately.
