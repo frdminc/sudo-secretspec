@@ -70,7 +70,7 @@ jobs:
           python-version: "3.13"
       - name: Install focused test dependencies
         run: |
-          python -m pip install pytest ruff
+          python -m pip install --require-hashes --no-deps --only-binary :all: -r packaging/requirements-ci.txt
           brew install sqlite
       # macOS companion coverage complements the Debian overlay job.
       # Use Homebrew's SQLite rather than rusqlite's

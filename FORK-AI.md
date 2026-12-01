@@ -12,8 +12,8 @@ This file is **downstream-only**. Do not port it upstream to `cachix/secretspec`
 | `skills/secretspec/` | Distributable AI skill |
 | `skills/sudo-secretspec/` | Compatibility entry for the old skill name and helper path |
 
-All downstream work commits directly to `sudo-main`; there are no feature
-branches and no PRs. "main" and "master" both mean `sudo-main`. `main` itself
+Downstream work lands on `sudo-main`, by direct commit or through a pull request
+based on it. "main" and "master" both mean `sudo-main`. `main` itself
 is only the upstream mirror — do not develop on it, and do not merge it into
 `sudo-main` unasked, since it carries post-0.19.1 upstream work held for a
 future release. The downstream version scheme lives in `CLAUDE.md`, which is
