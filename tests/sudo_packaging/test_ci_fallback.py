@@ -449,6 +449,37 @@ def test_skipped_jobs_do_not_report_under_their_ordinary_names(name):
         assert re.search(suffix, found[1]), job
 
 
+def test_only_the_three_eligible_jobs_can_take_the_guards_runner():
+    takers = set()
+    for name in ELIGIBLE:
+        for job, block in job_blocks(workflow(name)).items():
+            runs_on = re.findall(r"^    runs-on:(.*)$", block, re.MULTILINE)
+            assert len(runs_on) == 1, (name, job)
+            # Anything but a plain hosted label counts, so an unfamiliar spelling fails.
+            if runs_on[0].strip() not in ("ubuntu-latest", "windows-latest"):
+                takers.add((name, job))
+    assert takers == {(name, jobs[1]) for name, jobs in ELIGIBLE.items()}
+
+
+@pytest.mark.parametrize("name", ELIGIBLE)
+def test_fallback_job_has_one_repository_wide_slot(name):
+    # At most one running job per group: a fixed name per eligible job caps the
+    # fallbacks at three. Any other run must get a group no other job can share.
+    guard_job, fallback_job, job_id = ELIGIBLE[name]
+    text = workflow(name)
+    block = job_blocks(text)[fallback_job]
+    runner = f"needs.{guard_job}.outputs.runner"
+    assert re.search(rf"^    runs-on: \$\{{\{{ {re.escape(runner)} \|\| [^}}]+\}}\}}$", block, re.MULTILINE)
+    found = re.findall(r"^    concurrency:\n((?:      .*\n)+)", block, re.MULTILINE)
+    fixed = f"'warp-macos-fallback-{job_id}'"
+    own = f"format('hosted-{job_id}-{{0}}-{{1}}', github.run_id, strategy.job-index)"
+    group = f"      group: ${{{{ {runner} && {fixed} || {own} }}}}\n"
+    # single, the default queue, would cancel an older pending fallback.
+    assert found == [group + "      cancel-in-progress: false\n      queue: max\n"]
+    # Nothing else in the file may join, and so hold or cancel, the slot.
+    assert text.count("warp-macos-fallback-") == 1
+
+
 def test_job_blocks_finds_every_job_key():
     text = 'on: push\njobs:\n  a:\n    x: 1\n  Lint:\n    y: 2\n  b-c: # note\n  # comment:\n  "d":\n    z: 3\n'
     assert list(job_blocks(text)) == ["a", "Lint", "b-c", '"d"']

@@ -1,0 +1,14 @@
+# actionlint 1.7.12 does not know `concurrency.queue`, which GitHub added on
+# 2026-05-07 (https://github.com/rhysd/actionlint/issues/657). Only that message,
+# and only in the three workflows that use it (.github/CI-FALLBACK.md). Remove
+# this file when an actionlint release accepts the key.
+paths:
+  .github/workflows/test.yml:
+    ignore:
+      - '^unexpected key "queue" for "concurrency" section\.'
+  .github/workflows/sdks.yml:
+    ignore:
+      - '^unexpected key "queue" for "concurrency" section\.'
+  .github/workflows/test-boundary.yml:
+    ignore:
+      - '^unexpected key "queue" for "concurrency" section\.'

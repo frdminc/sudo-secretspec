@@ -154,6 +154,12 @@ jobs:
     if: needs.changes.outputs.macos == 'true'
     runs-on: ${{ needs.changes.outputs.runner || 'macos-latest' }}
     timeout-minutes: ${{ fromJSON(needs.changes.outputs.minutes || '360') }}
+    # One fallback of this job at a time in this repository; later ones wait.
+    # Every other run has a group of its own (.github/CI-FALLBACK.md).
+    concurrency:
+      group: ${{ needs.changes.outputs.runner && 'warp-macos-fallback-swift' || format('hosted-swift-{0}-{1}', github.run_id, strategy.job-index) }}
+      cancel-in-progress: false
+      queue: max
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

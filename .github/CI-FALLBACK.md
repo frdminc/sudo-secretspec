@@ -97,6 +97,41 @@ check below. Tags, `sudo-main`, `main` and release branches are refused.
 With every input empty, a manual run behaves as an ordinary hosted run. Setting
 only some of the required inputs, or `source_sha` without them, fails the run.
 
+## Concurrency limit
+
+At most three macOS fallback jobs run on WarpBuild at once from this
+repository's workflows: one for each eligible job. Each of the three has a
+job-level `concurrency` group that, when the guard has accepted a fallback, is
+one fixed name for the whole repository (`warp-macos-fallback-<fallback_job>`).
+Every other run gets a group of its own, so the limit never makes ordinary runs
+wait for or cancel each other.
+
+A second fallback of the same job waits as pending. With `queue: max` and
+`cancel-in-progress: false`, GitHub lets up to 100 wait, starts them in the
+order they began waiting (it does not guarantee that order) and cancels any
+beyond 100. Without `queue: max`, a newer one would cancel the one already
+waiting. A waiting job keeps the commit the guard accepted, even if the branch
+or pull request moves meanwhile, so cancel a run that is no longer wanted.
+Expect a job that holds the slot to keep it while it waits for a runner, which
+`timeout-minutes` does not limit; cancel a stuck run to free the slot.
+
+What the limit does not cover:
+
+- It allows one job of each type, not three of one type: two `swift` fallbacks
+  never run together, even when nothing else is running.
+- Other repositories in the same WarpBuild runner group, or on the same
+  WarpBuild account. A concurrency group covers one repository.
+- Branches without this change. A dispatched run, or a rerun of one, uses the
+  workflow files of its own commit.
+- Fork pull requests, which bring their own workflow files, and workflows edited
+  on a branch. Either can name the runner without the group, or use the group's
+  name to hold a slot or to cancel the job that has it.
+- The WarpBuild account itself: the limit lives only in these workflow files.
+
+actionlint 1.7.12 rejects `queue`
+([rhysd/actionlint#657](https://github.com/rhysd/actionlint/issues/657));
+`.github/actionlint.yaml` ignores that one message in these three files.
+
 ## Repository and organization settings
 
 The guard only covers dispatched runs. A pull request from a fork brings its own
@@ -106,7 +141,8 @@ settings are what keep the paid runners from outside contributors:
 - Actions, fork pull request workflows: require approval for **all external
   contributors**. Read a fork pull request's `.github/` diff before approving it.
 - Limit WarpBuild's runner group to the repositories that need it, and set a
-  spend and concurrency cap in the WarpBuild console.
+  spend cap, and a concurrency cap where WarpBuild offers one, in the WarpBuild
+  console.
 
 ## What the result proves
 

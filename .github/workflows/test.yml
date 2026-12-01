@@ -174,6 +174,13 @@ jobs:
     # A capacity fallback runs only the macOS row, on the approved runner.
     runs-on: ${{ needs.changes.outputs.runner || matrix.os }}
     timeout-minutes: ${{ fromJSON(needs.changes.outputs.minutes || '360') }}
+    # One fallback of this job at a time in this repository; later ones wait.
+    # Every other run of a matrix row has a group of its own
+    # (.github/CI-FALLBACK.md).
+    concurrency:
+      group: ${{ needs.changes.outputs.runner && 'warp-macos-fallback-tests-macos' || format('hosted-tests-macos-{0}-{1}', github.run_id, strategy.job-index) }}
+      cancel-in-progress: false
+      queue: max
 
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

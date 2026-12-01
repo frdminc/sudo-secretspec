@@ -130,6 +130,12 @@ jobs:
         include: ${{ fromJSON(needs.guard.outputs.rows) }}
     runs-on: ${{ needs.guard.outputs.runner || matrix.runner }}
     timeout-minutes: ${{ fromJSON(needs.guard.outputs.minutes || '45') }}
+    # One fallback of this job at a time in this repository; later ones wait.
+    # Every other run has a group of its own (.github/CI-FALLBACK.md).
+    concurrency:
+      group: ${{ needs.guard.outputs.runner && 'warp-macos-fallback-lifecycle' || format('hosted-lifecycle-{0}-{1}', github.run_id, strategy.job-index) }}
+      cancel-in-progress: false
+      queue: max
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
