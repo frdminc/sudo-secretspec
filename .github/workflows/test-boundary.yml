@@ -30,6 +30,7 @@ jobs:
         include:
           - os: macos
             runner: macos-latest
+            service_account: _sudo_secretspec_test
             sudoers: /private/etc/sudoers.d/sudo-secretspec-test
             production: >-
               /usr/local/bin/sudo-secretspec
@@ -37,6 +38,8 @@ jobs:
           # Pinned: classic sudo, which the installed policy is written for.
           - os: linux
             runner: ubuntu-24.04
+            # DEFAULT_USER and DEFAULT_GROUP of the test-boundary layout.
+            service_account: _sudo_secretspec_test
             sudoers: /etc/sudoers.d/sudo-secretspec-test
             production: >-
               /usr/bin/sudo-secretspec
@@ -50,13 +53,21 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # The runner image is pinned; apt versions are not, because the archive
+      # drops old ones. The log records what this run got.
       - name: Install Linux build and test dependencies
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq --no-install-recommends libsqlite3-dev pkg-config python3-venv
+          dpkg-query -W libsqlite3-dev pkg-config python3-venv sudo
+      - name: Install pinned test dependencies
+        run: |
+          sudo --version
+          python3 --version
           python3 -m venv "$RUNNER_TEMP/venv"
-          "$RUNNER_TEMP/venv/bin/pip" install --quiet pytest
+          "$RUNNER_TEMP/venv/bin/pip" install --quiet --require-hashes --no-deps \
+            -r tests/sudo_postinstall/requirements-ci.txt
       - uses: Swatinem/rust-cache@c8037a86dde8214a8310e9f54a8fc61ab362aa31 # v2
       - name: Build the test-boundary binary
         run: cargo build --release --locked -p sudo-secretspec-cli --features test-boundary
@@ -76,6 +87,7 @@ jobs:
         env:
           SUDOERS_FILE: ${{ matrix.sudoers }}
           PRODUCTION_PATHS: ${{ matrix.production }}
+          SERVICE_ACCOUNT: ${{ matrix.service_account }}
         run: |
           set -euo pipefail
           prefix=/opt/sudo-secretspec-test
@@ -102,6 +114,11 @@ jobs:
             # The installer must refuse that before changing anything. Then
             # restore the distribution modes on this throwaway machine.
             sudo chmod 0755 /usr/share
+            # The runner's own sudo drop-in has a mode visudo rejects, and the
+            # installer validates the whole configuration.
+            if sudo test -e /etc/sudoers.d/runner; then
+              sudo chmod 0440 /etc/sudoers.d/runner
+            fi
             sudo chmod 0777 /opt
             # The log belongs to the runner user, so the unprivileged redirect is intended.
             # shellcheck disable=SC2024
@@ -122,10 +139,22 @@ jobs:
           "$client" template-check --reason "lifecycle test"
           "$client" audit-verify
           "$client" doctor
+          export SUDO_SECRETSPEC_CLIENT="$client"
+          export SUDO_SECRETSPEC_CONFIG="$prefix/etc/sudo-secretspec.toml"
+          account_test() {
+            SUDO_SECRETSPEC_EXPECT_SERVICE_USER="$1" \
+            SUDO_SECRETSPEC_EXPECT_SERVICE_GROUP="$SERVICE_ACCOUNT" \
+              "$RUNNER_TEMP/venv/bin/pytest" tests/sudo_postinstall/test_service_account.py -q -rs
+          }
+          account_test "$SERVICE_ACCOUNT" | tee "$RUNNER_TEMP/account.log"
+          if grep -E '[0-9]+ skipped' "$RUNNER_TEMP/account.log"; then exit 1; fi
+          # A wrong expected name must fail the tests (exit 1), not skip them.
+          rc=0
+          account_test _sudo_secretspec_wrong > "$RUNNER_TEMP/account-wrong.log" 2>&1 || rc=$?
+          cat "$RUNNER_TEMP/account-wrong.log"
+          test "$rc" -eq 1
           if [[ "$RUNNER_OS" == Linux ]]; then
-            SUDO_SECRETSPEC_CLIENT="$client" \
-            SUDO_SECRETSPEC_CONFIG="$prefix/etc/sudo-secretspec.toml" \
-              "$RUNNER_TEMP/venv/bin/pytest" tests/sudo_postinstall/test_postinstall.py -q -rs |
+            "$RUNNER_TEMP/venv/bin/pytest" tests/sudo_postinstall/test_postinstall.py -q -rs |
               tee "$RUNNER_TEMP/postinstall.log"
             # An inert suite skips every test; that must not pass here.
             if grep -F 'needs a live boundary' "$RUNNER_TEMP/postinstall.log"; then exit 1; fi

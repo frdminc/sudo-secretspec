@@ -17,3 +17,10 @@ updates:
       - ".github/workflows/v-release.yml"
     cooldown:
       default-days: 7
+
+  - package-ecosystem: "pip"
+    directory: "/tests/sudo_postinstall"
+    schedule:
+      interval: "weekly"
+    cooldown:
+      default-days: 7
