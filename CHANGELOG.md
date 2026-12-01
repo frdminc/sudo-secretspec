@@ -14,7 +14,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `sudo-secretspec install` after upgrading to update the policy
   (0.21.1-sudo.13+).
 - Commands that need your password now ask every time and leave no cached sudo
-  credential behind, including `restore --force` and `destroy` (0.21.1-sudo.13+).
+  credential behind, including `restore --force` and `destroy`. The installed
+  policy also stops those two from reusing a credential cached by another
+  command (0.21.1-sudo.13+).
 - `sudo-secretspec check` prints its report on standard output again, so it can
   be piped; it had moved to standard error (0.21.1-sudo.13+).
 - The Nix package installs `AI-GUIDANCE.md` and `BACKUPS.md` in
