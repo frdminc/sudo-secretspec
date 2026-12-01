@@ -13,14 +13,7 @@ wait=1
 if [ "${1:-}" = "--no-wait" ]; then wait=0; shift; fi
 ref="${1:-HEAD}"
 
-# Anchor to this script's own repo, never the caller's cwd: running this
-# script from another checkout used to resolve $top (and the push remote)
-# to that other repo.
-top=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
-git -C "$top" rev-parse --show-toplevel >/dev/null 2>&1 || {
-  echo "github-ci-run: $top is not a git work tree" >&2
-  exit 2
-}
+top=$(git rev-parse --show-toplevel)
 cd "$top"
 
 remote="${GITHUB_CI_REMOTE:-origin}"
@@ -85,7 +78,16 @@ fi
 mkdir -p "$GIT_WORK_TREE/.github/workflows"
 (
   cd "$GIT_WORK_TREE"
-  python3 - <<'PYN'
+  # PyYAML decides which workflows would fire on a ci/run push; without it every
+  # non-CI workflow is deleted. Borrow it through uv when the interpreter lacks it.
+  if python3 -c 'import yaml' 2>/dev/null; then
+    py=(python3)
+  elif command -v uv >/dev/null 2>&1; then
+    py=(uv run --quiet --no-project --with pyyaml python3)
+  else
+    py=(python3)
+  fi
+  "${py[@]}" - <<'PYN'
 import pathlib, sys
 try:
     import yaml
