@@ -37,7 +37,13 @@ CONFIG = Path(
 )
 
 _TEST_PREFIX = "/opt/sudo-secretspec-test"
-TEST_BOUNDARY = str(CONFIG).startswith(_TEST_PREFIX + "/")
+TEST_BOUNDARY = os.path.realpath(CONFIG).startswith(_TEST_PREFIX + "/")
+if os.path.realpath(CLIENT).startswith(_TEST_PREFIX + "/") != TEST_BOUNDARY:
+    # Judging one boundary's config while driving the other's client would
+    # point test assertions, and writes, at the wrong vault.
+    raise RuntimeError(
+        "SUDO_SECRETSPEC_CLIENT and SUDO_SECRETSPEC_CONFIG name different boundaries"
+    )
 
 #: Required prefixes of the configured `vault` and `vault_realpath`.
 if TEST_BOUNDARY:

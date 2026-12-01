@@ -918,11 +918,14 @@ fn validate_protected_ancestors(host: platform::Host) -> Result<(), InstallError
         // A minimal FHS system need not have these yet. Their existing parents
         // are checked here; the live install creates and validates them before
         // delivering any files. A dangling symlink is never "missing".
+        // The same holds for an isolated layout's own prefix, which must be
+        // judged here, before an account or vault is created, when it exists.
         let optional = host == platform::Host::Linux
-            && matches!(
-                dir,
-                "/etc/sudoers.d" | "/usr/libexec" | "/usr/share/sudo-secretspec"
-            );
+            && ((dir == platform::PREFIX && extra.contains(&dir))
+                || matches!(
+                    dir,
+                    "/etc/sudoers.d" | "/usr/libexec" | "/usr/share/sudo-secretspec"
+                ));
         if optional
             && fs::symlink_metadata(path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
         {

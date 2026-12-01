@@ -181,8 +181,9 @@ mod layout {
         "/opt/sudo-secretspec-test/share",
         "/etc/sudoers.d",
     ];
-    /// Whoever can write `/opt` can rename the whole test prefix.
-    pub const LINUX_EXTRA_PROTECTED_ANCESTORS: &[&str] = &["/opt"];
+    /// Whoever can write `/opt` can rename the whole test prefix, which is also
+    /// the vault's parent. The prefix may be absent before a first install.
+    pub const LINUX_EXTRA_PROTECTED_ANCESTORS: &[&str] = &["/opt", PREFIX];
 }
 
 /// Installed path of the privileged broker. The sudoers policy grants NOPASSWD
@@ -527,7 +528,7 @@ mod tests {
                     "{dir}"
                 );
             }
-            assert_eq!(LINUX_EXTRA_PROTECTED_ANCESTORS, ["/opt"]);
+            assert_eq!(LINUX_EXTRA_PROTECTED_ANCESTORS, ["/opt", PREFIX]);
         } else {
             assert_eq!(
                 LINUX_INSTALL_DIRS,
