@@ -14,20 +14,29 @@ test('reports both addon load failures and still accepts a working platform pack
   const addon = path.join(dir, 'secretspec.node');
   fs.writeFileSync(addon, 'invalid test binary');
 
-  const probe = () => spawnSync(process.execPath, [
-    '--no-global-search-paths', '-e', 'console.log(require("./index.js").abiVersion())',
+  const probe = (script) => spawnSync(process.execPath, [
+    '--no-global-search-paths', '-e', script,
   ], { cwd: dir, encoding: 'utf8' });
-  const failed = probe();
-  assert.equal(failed.status, 1);
-  // Native loader messages differ across Windows, macOS and Linux.
-  assert.throws(() => require(addon), (error) => failed.stderr.includes(error.message));
-  const missing = /Cannot find module '(secretspec-[\w-]+)'/.exec(failed.stderr);
-  assert.ok(missing, failed.stderr);
+  // Resolve both loads from the same file. Windows can spell a temp path
+  // differently in the parent, and native error messages may span lines.
+  const failed = probe(`
+    const load = require('node:module').createRequire(require.resolve('./index.js'));
+    function loadError(modulePath) {
+      try { load(modulePath); } catch (error) { return error.message; }
+      throw new Error('Expected load to fail: ' + modulePath);
+    }
+    console.log(JSON.stringify([loadError('./secretspec.node'), loadError('./index.js')]));
+  `);
+  assert.equal(failed.status, 0, failed.stderr);
+  const [nativeError, sdkError] = JSON.parse(failed.stdout);
+  assert.ok(nativeError && sdkError.includes(nativeError), sdkError);
+  const missing = /Cannot find module '(secretspec-[\w-]+)'/.exec(sdkError);
+  assert.ok(missing, sdkError);
 
   const fallback = path.join(dir, 'node_modules', missing[1]);
   fs.mkdirSync(fallback, { recursive: true });
   fs.writeFileSync(path.join(fallback, 'index.js'), 'exports.abiVersion = () => "fixture";');
-  const loaded = probe();
+  const loaded = probe('console.log(require("./index.js").abiVersion())');
   assert.equal(loaded.status, 0, loaded.stderr);
   assert.equal(loaded.stdout.trim(), 'fixture');
 });
