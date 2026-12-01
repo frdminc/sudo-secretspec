@@ -977,15 +977,65 @@ fn linux_install_prerequisites() -> Result<(), InstallError> {
             )));
         }
     }
-    let main = fs::read_to_string("/etc/sudoers")?;
+    let version = Command::new(platform::SUDO).arg("--version").output()?;
+    let flavor = sudo_flavor(&String::from_utf8_lossy(&version.stdout))?;
+    // sudo-rs reads /etc/sudoers-rs in place of /etc/sudoers when it exists.
+    let policy = if flavor == SudoFlavor::SudoRs && Path::new("/etc/sudoers-rs").exists() {
+        "/etc/sudoers-rs"
+    } else {
+        "/etc/sudoers"
+    };
+    let main = fs::read_to_string(policy)?;
     if !sudoers_includes_dropins(&main) {
         eprintln!(
-            "warning: /etc/sudoers has no recognized direct include of /etc/sudoers.d.\n\
+            "warning: {policy} has no recognized direct include of /etc/sudoers.d.\n\
             warning: confirm it includes `@includedir /etc/sudoers.d` (possibly through another file)\n\
             warning: using visudo before relying on the installed policy."
         );
     }
     Ok(())
+}
+
+/// Which sudo implementation will read the installed policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SudoFlavor {
+    /// The C implementation from sudo.ws.
+    Classic,
+    /// sudo-rs, at [`MIN_SUDO_RS`] or newer.
+    SudoRs,
+}
+
+/// The oldest sudo-rs that reads the whole installed policy: earlier releases
+/// reject `umask` in `Defaults` or the trailing `*` in a command's arguments.
+const MIN_SUDO_RS: (u32, u32, u32) = (0, 2, 13);
+
+/// Identify sudo from its `--version` output, refusing anything the policy has
+/// not been written for. Distribution suffixes after `X.Y.Z` are ignored.
+fn sudo_flavor(version_output: &str) -> Result<SudoFlavor, InstallError> {
+    let first = version_output.lines().next().unwrap_or_default().trim();
+    if first.starts_with("Sudo version ") {
+        return Ok(SudoFlavor::Classic);
+    }
+    let (major, minor, patch) = MIN_SUDO_RS;
+    let Some(rest) = first.strip_prefix("sudo-rs ") else {
+        return Err(InstallError::Denied(format!(
+            "cannot identify {} from its version output {first:?}; \
+             install needs sudo or sudo-rs {major}.{minor}.{patch} or newer",
+            platform::SUDO
+        )));
+    };
+    let release = rest
+        .split(|c: char| !(c.is_ascii_digit() || c == '.'))
+        .next()
+        .unwrap_or_default();
+    let parts: Vec<Option<u32>> = release.split('.').map(|part| part.parse().ok()).collect();
+    match parts[..] {
+        [Some(a), Some(b), Some(c)] if (a, b, c) >= MIN_SUDO_RS => Ok(SudoFlavor::SudoRs),
+        _ => Err(InstallError::Denied(format!(
+            "{first} cannot read the installed sudo policy; use sudo-rs \
+             {major}.{minor}.{patch} or newer, or select the classic sudo"
+        ))),
+    }
 }
 
 /// Match config validation: a vault is exactly one child of the protected
@@ -1180,14 +1230,18 @@ fn version_transition(previous: Option<&str>) -> String {
     }
 }
 
-/// The mediated broker verbs granted NOPASSWD with a `--*` argument glob.
+/// The mediated broker verbs granted NOPASSWD with further arguments allowed.
+///
+/// Each line ends in ` *` rather than ` --*`: sudo-rs accepts `*` only as a
+/// whole final argument. `broker::check_argv_shape` refuses what ` --*` kept
+/// out, an invocation whose first argument after the verb is not a long option.
 ///
 /// `source-restore-force` and `source-destroy` are deliberately absent: with no
 /// line they fall through to the operator's ordinary password-prompted sudo,
 /// which is what makes them "authenticated" operations (see `main.rs`'s
 /// `lifecycle_restore` and `lifecycle_destroy`). `audit-verify` is not here
-/// either — it is granted below without the glob, since it takes no `--*`
-/// argument.
+/// either — it is granted below without a wildcard, since it takes no
+/// argument of its own.
 pub const BROKER_VERBS: &[&str] = &[
     "source-add",
     "source-set",
@@ -1234,7 +1288,7 @@ fn grant_lines(operator: &str, service_user: &str, broker: &str, selector: &str)
     let mut lines = String::new();
     for verb in BROKER_VERBS {
         lines.push_str(&format!(
-            "{operator} ALL=({service_user}) NOPASSWD: {broker} __broker {verb}{selector} --*\n"
+            "{operator} ALL=({service_user}) NOPASSWD: {broker} __broker {verb}{selector} *\n"
         ));
     }
     lines.push_str(&format!(
@@ -1281,14 +1335,14 @@ fn grant_lines(operator: &str, service_user: &str, broker: &str, selector: &str)
 /// broker also pins `HOME` in-process (`broker::purge_ambient_env`), so the
 /// guarantee does not rest on the policy alone.
 ///
-/// `source-restore --*` is deliberately narrower than the wildcard reads: it
+/// `source-restore *` is deliberately narrower than the wildcard reads: it
 /// grants NOPASSWD only for the plain `source-restore` verb, never for
 /// `source-restore-force`. That second verb has no line here at all, so it
 /// falls through to the operator's ordinary interactive sudo (Touch ID),
 /// exactly like `install`/`uninstall` do. The client sends `--all` restores
 /// through `source-restore-force` for the same reason it sends `--force`
-/// ones there: sudoers argument matching is a glob, so a NOPASSWD grant on
-/// `source-restore --*` would also match `source-restore --all`, making a
+/// ones there: sudoers argument matching is a wildcard, so a NOPASSWD grant on
+/// `source-restore *` would also match `source-restore --all`, making a
 /// mass, unattended restore of the whole vault indistinguishable — to
 /// sudoers — from the single-name, forward-safe restore the NOPASSWD grant
 /// exists for. See `main.rs`'s `lifecycle_restore`.
@@ -2111,7 +2165,7 @@ mod tests {
     #[test]
     fn source_restore_force_has_no_nopasswd_grant() {
         // Finding 1 of the ultra review: sudoers argument matching is a glob,
-        // so a NOPASSWD grant on `source-restore --*` also matches
+        // so a NOPASSWD grant on `source-restore *` also matches
         // `source-restore --all` -- an unattended, whole-vault restore, not
         // the single-name forward-safe one the grant exists for. The client
         // (`main.rs::lifecycle_restore`) now routes both `--force` and
@@ -2121,7 +2175,7 @@ mod tests {
         let text = sudoers_text("alice", "_svc");
         assert!(
             text.contains(&format!(
-                "NOPASSWD: {PREFIX}/libexec/sudo-secretspec __broker source-restore --*\n"
+                "NOPASSWD: {PREFIX}/libexec/sudo-secretspec __broker source-restore *\n"
             )),
             "plain source-restore must keep its NOPASSWD grant for agents:\n{text}"
         );
@@ -2151,7 +2205,7 @@ mod tests {
             assert!(
                 grants.contains(
                     &format!(
-                        "dann ALL=(sudo-secretspec) NOPASSWD: {} __broker {verb} --*",
+                        "dann ALL=(sudo-secretspec) NOPASSWD: {} __broker {verb} *",
                         platform::DEFAULT_BROKER_PATH
                     )
                     .as_str()
@@ -2221,17 +2275,17 @@ mod tests {
         // Linux must not change what the NixOS module evaluates in its sandbox.
         let expected = format!(
             "Defaults!{broker} env_reset,env_keep-=\"HOME\",secure_path=/run/current-system/sw/bin:/run/wrappers/bin,umask=0077,always_set_home\n\
-             dann ALL=(sudo-secretspec) NOPASSWD: {broker} __broker source-add --*\n\
-             dann ALL=(sudo-secretspec) NOPASSWD: {broker} __broker source-set --*\n\
-             dann ALL=(sudo-secretspec) NOPASSWD: {broker} __broker source-delete --*\n\
-             dann ALL=(sudo-secretspec) NOPASSWD: {broker} __broker source-undeclare --*\n\
-             dann ALL=(sudo-secretspec) NOPASSWD: {broker} __broker source-get --*\n\
-             dann ALL=(sudo-secretspec) NOPASSWD: {broker} __broker source-check --*\n\
-             dann ALL=(sudo-secretspec) NOPASSWD: {broker} __broker source-export --*\n\
-             dann ALL=(sudo-secretspec) NOPASSWD: {broker} __broker source-template-check --*\n\
-             dann ALL=(sudo-secretspec) NOPASSWD: {broker} __broker source-schema --*\n\
-             dann ALL=(sudo-secretspec) NOPASSWD: {broker} __broker source-export-declarations --*\n\
-             dann ALL=(sudo-secretspec) NOPASSWD: {broker} __broker source-restore --*\n\
+             dann ALL=(sudo-secretspec) NOPASSWD: {broker} __broker source-add *\n\
+             dann ALL=(sudo-secretspec) NOPASSWD: {broker} __broker source-set *\n\
+             dann ALL=(sudo-secretspec) NOPASSWD: {broker} __broker source-delete *\n\
+             dann ALL=(sudo-secretspec) NOPASSWD: {broker} __broker source-undeclare *\n\
+             dann ALL=(sudo-secretspec) NOPASSWD: {broker} __broker source-get *\n\
+             dann ALL=(sudo-secretspec) NOPASSWD: {broker} __broker source-check *\n\
+             dann ALL=(sudo-secretspec) NOPASSWD: {broker} __broker source-export *\n\
+             dann ALL=(sudo-secretspec) NOPASSWD: {broker} __broker source-template-check *\n\
+             dann ALL=(sudo-secretspec) NOPASSWD: {broker} __broker source-schema *\n\
+             dann ALL=(sudo-secretspec) NOPASSWD: {broker} __broker source-export-declarations *\n\
+             dann ALL=(sudo-secretspec) NOPASSWD: {broker} __broker source-restore *\n\
              dann ALL=(sudo-secretspec) NOPASSWD: {broker} __broker audit-verify\n",
             broker = platform::BROKER_PATH,
         );
@@ -2352,7 +2406,7 @@ mod tests {
         for verb in BROKER_VERBS {
             assert!(rules.lines().any(|line| line
                 == format!(
-                    "opuser ALL=(_service) NOPASSWD: {} __broker {verb} --pool blue --*",
+                    "opuser ALL=(_service) NOPASSWD: {} __broker {verb} --pool blue *",
                     platform::BROKER_PATH
                 )));
         }
@@ -2445,7 +2499,7 @@ mod tests {
         for verb in BROKER_VERBS {
             assert!(
                 text.contains(&format!(
-                    "NOPASSWD: {} __broker {verb} --*\n",
+                    "NOPASSWD: {} __broker {verb} *\n",
                     platform::BROKER_PATH
                 )),
                 "missing grant for {verb}:\n{text}"
@@ -2868,5 +2922,51 @@ adopted_vault = true
         // false. `/usr` is root-owned and not group- or world-writable on both
         // platforms this suite runs on.
         assert!(is_protected_dir(Path::new("/usr")));
+    }
+
+    #[test]
+    fn sudo_flavor_accepts_classic_and_new_enough_sudo_rs_only() {
+        let classic = "Sudo version 1.9.15p5\nSudoers policy plugin version 1.9.15p5\n";
+        assert_eq!(sudo_flavor(classic).unwrap(), SudoFlavor::Classic);
+        for rs in [
+            "sudo-rs 0.2.13\n",
+            "sudo-rs 0.2.13-0ubuntu1\n",
+            "sudo-rs 0.3.0",
+            "sudo-rs 1.0.0",
+        ] {
+            assert_eq!(sudo_flavor(rs).unwrap(), SudoFlavor::SudoRs, "{rs}");
+        }
+        for refused in [
+            "sudo-rs 0.2.12\n",
+            "sudo-rs 0.2.8\n",
+            "sudo-rs 0.1.99\n",
+            "sudo-rs 0.2\n",
+            "sudo-rs dev\n",
+            "sudo-rs \n",
+            "doas 6.8\n",
+            "",
+        ] {
+            assert!(sudo_flavor(refused).is_err(), "{refused:?}");
+        }
+    }
+
+    #[test]
+    fn no_grant_uses_a_partial_argument_wildcard() {
+        // sudo-rs accepts `*` only as a whole, final argument and skips a line
+        // that uses it any other way.
+        let mut policies = vec![
+            sudoers_text("alice", "_svc"),
+            linux_sudoers_text("dann", "sudo-secretspec").unwrap(),
+            nixos_sudoers_text("dann", "sudo-secretspec").unwrap(),
+        ];
+        policies.push(named_pool_grants("opuser", "_service", "blue").unwrap());
+        for line in policies.iter().flat_map(|text| text.lines()) {
+            for (index, _) in line.match_indices('*') {
+                assert!(
+                    line[..index].ends_with(' ') && index + 1 == line.len(),
+                    "{line}"
+                );
+            }
+        }
     }
 }
