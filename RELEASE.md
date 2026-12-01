@@ -1,5 +1,7 @@
 # Releasing the language SDKs
 
+> This is upstream's release process. For this fork's `-sudo` releases, see [`packaging/`](packaging/README.md).
+
 Each SDK is a thin client over the Rust core (the `libsecretspec` C ABI, a
 pyo3 extension for Python, or the napi-rs addon for Node). A release builds the
 native artifact per platform and publishes it through that ecosystem's

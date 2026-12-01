@@ -2,6 +2,8 @@
 description: release secretspec crates
 ---
 
+This is upstream's release process; do not use it for this fork's `-sudo` releases (see `packaging/README.md`).
+
 - next version is #$ARGUMENTS
 - create a release branch: `git checkout -b release-X.X.X`
 - update /Cargo.toml: bump `workspace.package` version and the `secretspec` / `secretspec-core` / `secretspec-derive` / `secretspec-ipc` entries in `workspace.dependencies`; also bump the `secretspec` dependency pin in secretspec-derive/Cargo.toml (all member crates inherit `version.workspace = true`)
