@@ -1580,7 +1580,7 @@ fn execute(
         // into the vault. That turns an operation named `check` into a write,
         // and with stdout redirected the prompt is invisible and it simply
         // hangs. The retired wrapper passed `--no-prompt` for this reason.
-        "source-check" => match secrets.check(true) {
+        "source-check" => match secrets.check_with_writer(true, &mut std::io::stdout()) {
             Ok(_) => (0, vec![]),
             Err(e) => {
                 eprintln!("broker: {e}");
