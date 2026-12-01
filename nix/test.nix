@@ -13,7 +13,8 @@
 #   * the authenticated commands (`source-restore-force`, `source-destroy`) and
 #     the macOS-only diagnostic (`doctor`) are NOT NOPASSWD — sudo demands a
 #     password for them;
-#   * the Linux policy carries no macOS `timestamp_timeout=0` client line.
+#   * no cached credential pays for them (`timestamp_timeout=0`), and the Linux
+#     policy carries no macOS client line.
 #
 # The runtime assertions run as the operator, never as root: root is exempt from
 # the NOPASSWD restriction, so `sudo -n -u <svc> ...` from root would always
@@ -124,11 +125,11 @@
 
           # The exact broker Defaults! line: env_reset, HOME pinned, the
           # /run/current-system secure_path, umask 0077, always_set_home.
-          expected_defaults = f'Defaults!{broker} env_reset,env_keep-="HOME",secure_path=/run/current-system/sw/bin:/run/wrappers/bin,umask=0077,always_set_home'
+          expected_defaults = f'Defaults!{broker} env_reset,env_keep-="HOME",secure_path=/run/current-system/sw/bin:/run/wrappers/bin,umask=0077,always_set_home,timestamp_timeout=0'
           assert expected_defaults in sudoers, f"missing/incorrect broker Defaults! line:\n{sudoers}"
 
           # No macOS-only client line, no doctor grant.
-          assert "timestamp_timeout=0" not in sudoers, "Linux policy must not set timestamp_timeout=0"
+          assert sudoers.count("timestamp_timeout=0") == 1, "only the broker line sets timestamp_timeout=0"
           assert " doctor" not in sudoers, "Linux policy must not grant doctor"
 
           # ---- runtime: each mediated verb is NOPASSWD with a long option -------
