@@ -39,14 +39,21 @@ load-governed runner) with `BG_CI_JOB` set to the `fallback_job` name:
 BG_CI_PLATFORM=macos BG_CI_JOB=tests-macos bgrun COMMAND
 ```
 
+- Run locally only a trusted head: the head of a branch in
+  `frdminc/sudo-secretspec`, written by someone trusted with the repository.
+  Never run the head of a fork pull request. `bgrun` is not isolated: the command
+  and its build scripts run on the operator's Mac, under the operator's account.
+- The operator applies that rule and the branch rule above. The router sees
+  neither the branch nor the author when it admits a local run.
+- Take this route only after the router has classified the hosted attempts as
+  capacity and chosen a local run. `load-watch ci route` alone is not enough: it
+  also answers `local 16` after one recorded failure, a test failure included.
+- `bgrun` takes this route only for a repository in `load-watch` CI mode, and only
+  when `load-watch ci route` answers `local 16`.
 - Without `BG_CI_JOB`, `bgrun` names the job after the command text, so the
   router cannot match it.
-- This route applies only to a repository in `load-watch` CI mode, and only when
-  `load-watch ci route` answers `local 16`.
 - The result is local evidence for that head. It is not a hosted check, and it
   does not test a `source_sha` merge.
-- The operator applies the branch rule above: the router does not see the branch
-  when it admits a local run.
 - Never run `lifecycle` locally, by any route. The router refuses it
   (`local_allowed = false`), but it matches on repository and job text and is not
   a sandbox: it cannot stop a command run by hand or by another path.
@@ -129,10 +136,11 @@ Also:
 
 - The check name ends in `[warp fallback]`. It does not turn the cancelled
   hosted check green; link the fallback run from the pull request.
-- A fallback run skips every job except the guard job and the fallback job.
-  GitHub reports a skipped job as successful, even for a required check, on the
-  same commit as the hosted run. Read the pull request's required checks from the
-  hosted run, never from a fallback run.
+- A run that sets `runner_label` skips every job except the guard job and, when
+  the guard accepts it, the fallback job. GitHub reports a skipped job as
+  successful, even for a required check, on the same commit as the hosted run.
+  Read the pull request's required checks from the hosted run, never from a
+  fallback run.
 - So that a skipped job does not carry its ordinary check name, every job name
   except a guard job's holds an expression. GitHub shows a skipped job's name as
   the raw expression text, also in ordinary runs that skip it (a docs-only or

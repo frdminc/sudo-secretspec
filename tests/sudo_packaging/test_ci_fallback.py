@@ -375,7 +375,9 @@ def workflow(name):
 
 
 def job_blocks(text):
-    parts = re.split(r"^  ([a-z0-9_-]+):\n", text.split("\njobs:\n", 1)[1], flags=re.MULTILINE)
+    # Every two-space key under jobs: starts a job, however it is spelled.
+    body = text.split("\njobs:\n", 1)[1]
+    parts = re.split(r"^  ([^\s#][^\n]*?):[ \t]*(?:#[^\n]*)?\n", body, flags=re.MULTILINE)
     return dict(zip(parts[1::2], parts[2::2]))
 
 
@@ -435,12 +437,21 @@ def test_skipped_jobs_do_not_report_under_their_ordinary_names(name):
     # A skipped job reports success on the dispatched head. GitHub leaves a skipped
     # job's name unevaluated, so an expression in it keeps it off the ordinary check.
     guard_job = ELIGIBLE[name][0]
+    suffix = (
+        rf"\$\{{\{{ (inputs\.runner_label|needs\.{guard_job}\.outputs\.runner)"
+        r" && ' \[warp fallback\]' \|\| '' \}\}$"
+    )
     for job, block in job_blocks(workflow(name)).items():
         if job == guard_job:
             continue
         found = re.search(r"^    name: (.+)$", block, re.MULTILINE)
         assert found, job
-        assert re.search(r"\$\{\{ [^}]+ && ' \[warp fallback\]' \|\| '' \}\}$", found[1]), job
+        assert re.search(suffix, found[1]), job
+
+
+def test_job_blocks_finds_every_job_key():
+    text = 'on: push\njobs:\n  a:\n    x: 1\n  Lint:\n    y: 2\n  b-c: # note\n  # comment:\n  "d":\n    z: 3\n'
+    assert list(job_blocks(text)) == ["a", "Lint", "b-c", '"d"']
 
 
 def test_only_the_three_test_workflows_accept_a_runner():
