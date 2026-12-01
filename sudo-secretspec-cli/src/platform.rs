@@ -144,6 +144,9 @@ mod layout {
         BROKER_PATH, CONFIG_PATH, DEFAULT_GROUP, DEFAULT_USER, DEFAULT_VAULT, PREFIX, SUDOERS_DIR,
         SUDOERS_FILE, VAULT_PARENT, VAULT_REAL_PARENT,
     };
+    pub const LINUX_INSTALL_DIRS: &[&str] =
+        &["/usr/bin", "/usr/libexec", "/usr/share", "/etc/sudoers.d"];
+    pub const LINUX_EXTRA_PROTECTED_ANCESTORS: &[&str] = &[];
 }
 
 #[cfg(feature = "test-boundary")]
@@ -151,19 +154,35 @@ mod layout {
     pub const PREFIX: &str = "/opt/sudo-secretspec-test";
     pub const BROKER_PATH: &str = "/opt/sudo-secretspec-test/libexec/sudo-secretspec";
     pub const CONFIG_PATH: &str = "/opt/sudo-secretspec-test/etc/sudo-secretspec.toml";
-    /// Its own file, so the operational policy and this one can never be
-    /// mistaken for each other by the install manifest's hash check.
-    pub const SUDOERS_FILE: &str = "/private/etc/sudoers.d/sudo-secretspec-test";
     pub const DEFAULT_VAULT: &str = "/opt/sudo-secretspec-test/sudo-secretspec";
     pub const VAULT_PARENT: &str = "/opt/sudo-secretspec-test";
     pub const VAULT_REAL_PARENT: &str = "/opt/sudo-secretspec-test";
     pub const DEFAULT_USER: &str = "_sudo_secretspec_test";
     pub const DEFAULT_GROUP: &str = "_sudo_secretspec_test";
 
+    // The sudoers policy is its own file, so the operational policy and this
+    // one can never be mistaken for each other by the install manifest's hash
+    // check.
     #[cfg(target_os = "macos")]
     pub const SUDOERS_DIR: &str = "/private/etc/sudoers.d";
+    #[cfg(target_os = "macos")]
+    pub const SUDOERS_FILE: &str = "/private/etc/sudoers.d/sudo-secretspec-test";
     #[cfg(target_os = "linux")]
     pub const SUDOERS_DIR: &str = "/etc/sudoers.d";
+    #[cfg(target_os = "linux")]
+    pub const SUDOERS_FILE: &str = "/etc/sudoers.d/sudo-secretspec-test";
+
+    /// The prefix comes first so it is set to 0755 whatever the umask was.
+    pub const LINUX_INSTALL_DIRS: &[&str] = &[
+        "/opt/sudo-secretspec-test",
+        "/opt/sudo-secretspec-test/bin",
+        "/opt/sudo-secretspec-test/libexec",
+        "/opt/sudo-secretspec-test/etc",
+        "/opt/sudo-secretspec-test/share",
+        "/etc/sudoers.d",
+    ];
+    /// Whoever can write `/opt` can rename the whole test prefix.
+    pub const LINUX_EXTRA_PROTECTED_ANCESTORS: &[&str] = &["/opt"];
 }
 
 /// Installed path of the privileged broker. The sudoers policy grants NOPASSWD
@@ -205,6 +224,12 @@ const _: () = {
 pub const PREFIX: &str = layout::PREFIX;
 pub const SUDOERS_DIR: &str = layout::SUDOERS_DIR;
 pub const SUDOERS_FILE: &str = layout::SUDOERS_FILE;
+/// Directories the imperative Linux installer creates if needed, sets to 0755
+/// and requires to be root-only before it writes into them.
+pub const LINUX_INSTALL_DIRS: &[&str] = layout::LINUX_INSTALL_DIRS;
+/// Directories this layout needs the Linux installer to judge in addition to
+/// the system ones, before it changes anything. Empty in production.
+pub const LINUX_EXTRA_PROTECTED_ANCESTORS: &[&str] = layout::LINUX_EXTRA_PROTECTED_ANCESTORS;
 /// Where the broker lives when it is *not* overridden at compile time: the path
 /// the imperative installer writes. A binary whose [`BROKER_PATH`] differs from
 /// this was built for a declared layout (the NixOS flake bakes a store path).
@@ -487,6 +512,32 @@ mod tests {
     }
 
     #[test]
+    fn each_layout_writes_only_into_its_own_directories() {
+        use std::path::Path;
+
+        assert_eq!(
+            Path::new(SUDOERS_FILE).parent(),
+            Some(Path::new(SUDOERS_DIR))
+        );
+        if cfg!(feature = "test-boundary") {
+            assert_eq!(LINUX_INSTALL_DIRS.first(), Some(&PREFIX));
+            for dir in LINUX_INSTALL_DIRS {
+                assert!(
+                    Path::new(dir).starts_with(PREFIX) || *dir == "/etc/sudoers.d",
+                    "{dir}"
+                );
+            }
+            assert_eq!(LINUX_EXTRA_PROTECTED_ANCESTORS, ["/opt"]);
+        } else {
+            assert_eq!(
+                LINUX_INSTALL_DIRS,
+                ["/usr/bin", "/usr/libexec", "/usr/share", "/etc/sudoers.d"]
+            );
+            assert!(LINUX_EXTRA_PROTECTED_ANCESTORS.is_empty());
+        }
+    }
+
+    #[test]
     fn the_two_boundaries_can_never_share_a_path() {
         // The production layout and the test boundary (feature `test-boundary`)
         // are the only two layouts this binary can be built with, and they must
@@ -503,7 +554,11 @@ mod tests {
             "/opt/sudo-secretspec-test/libexec/sudo-secretspec",
             "/opt/sudo-secretspec-test/etc/sudo-secretspec.toml",
             "/opt/sudo-secretspec-test/sudo-secretspec",
-            "/private/etc/sudoers.d/sudo-secretspec-test",
+            if cfg!(target_os = "macos") {
+                "/private/etc/sudoers.d/sudo-secretspec-test"
+            } else {
+                "/etc/sudoers.d/sudo-secretspec-test"
+            },
         ];
         for (prod, test) in production.iter().zip(test_boundary) {
             assert_ne!(prod, &test, "layouts collide at {prod}");

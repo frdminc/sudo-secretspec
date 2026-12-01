@@ -142,10 +142,9 @@ jobs:
     - name: Check formatting
       if: runner.os == 'Linux'
       run: cargo fmt --all -- --check
-    # sudo-secretspec-cli is macOS-only: it depends on libc, dscl and the
-    # /private/var layout, so it does not build on the Linux leg of this matrix
-    # at all. It is linted and tested in sudo-release.yml on macOS instead, so
-    # both the Linux-only Clippy step and the cross-platform test step skip it.
+    # sudo-secretspec-cli (macOS and Linux) is covered by the downstream
+    # workflows and release checks, so both the Linux-only Clippy step and the
+    # cross-platform test step skip it here.
     - name: Run Clippy
       if: runner.os == 'Linux'
       run: cargo clippy --workspace --exclude secretspec-php-native --exclude sudo-secretspec-cli
@@ -274,8 +273,8 @@ jobs:
       # PHP dev toolchain (php-config/headers) this bare runner does not have, and
       # ext-php-rs rejects the runner's PHP version anyway. The PHP SDK is built
       # and tested by sdks.yml / php-ext.yml instead.
-      # sudo-secretspec-cli is excluded for the same reason as the Linux leg
-      # above: it is a macOS-only companion and does not build on Windows.
+      # sudo-secretspec-cli is excluded as on the Linux leg above; it supports
+      # only macOS and Linux and does not build on Windows.
       run: cargo test --workspace --exclude secretspec-php-native --exclude sudo-secretspec-cli
     # The Rust conformance build compiles the Windows C launcher, but only the
     # standalone suite executes its process/environment regressions. Keep this

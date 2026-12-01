@@ -908,7 +908,12 @@ fn protected_ancestors(host: platform::Host) -> &'static [&'static str] {
 }
 
 fn validate_protected_ancestors(host: platform::Host) -> Result<(), InstallError> {
-    for &dir in protected_ancestors(host) {
+    let extra: &[&str] = if host == platform::Host::MacOs {
+        &[]
+    } else {
+        platform::LINUX_EXTRA_PROTECTED_ANCESTORS
+    };
+    for &dir in protected_ancestors(host).iter().chain(extra) {
         let path = Path::new(dir);
         // A minimal FHS system need not have these yet. Their existing parents
         // are checked here; the live install creates and validates them before
@@ -1640,7 +1645,7 @@ fn run_for_host(host: platform::Host, req: InstallRequest) -> Result<(), Install
             prepare_install_dir(&PathBuf::from(PREFIX).join(dir))?;
         }
     } else {
-        for dir in ["/usr/bin", "/usr/libexec", "/usr/share", "/etc/sudoers.d"] {
+        for dir in platform::LINUX_INSTALL_DIRS {
             prepare_install_dir(Path::new(dir))?;
         }
     }

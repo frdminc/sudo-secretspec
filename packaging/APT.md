@@ -80,7 +80,7 @@ installs one version. Configure the signed repository above to receive updates.
 (
     set -euo pipefail
     repo=frdminc/sudo-secretspec
-    tag=v0.21.1-sudo.10
+    tag=v0.21.1-sudo.12
     arch=$(dpkg --print-architecture)
     case "$arch" in amd64|arm64) ;; *) exit 1 ;; esac
     version=${tag#v}
@@ -157,7 +157,7 @@ architectures):
 ```bash
 # The very first publication only: add -f bootstrap=true
 gh workflow run apt-pages.yml --repo frdminc/sudo-secretspec --ref sudo-main \
-  -f tag=v0.21.1-sudo.10
+  -f tag=v0.21.1-sudo.12
 ```
 
 The jobs of `.github/workflows/apt-pages.yml`:
