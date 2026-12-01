@@ -365,6 +365,11 @@ class CaptureFailurePolicyTests(unittest.TestCase):
                          [0, 0, 60, 120, 240, 480, 960, 1800, 1800])
         self.assertEqual(backup.capture_backoff(10 ** 6), backup.CAPTURE_BACKOFF_CAP_SECONDS)
 
+    def test_anchor_stamp_tolerates_a_missing_or_malformed_setting(self):
+        for cfg in ({}, {'audit_anchor': None}, {'audit_anchor': ''}, {'audit_anchor': '/nonexistent/a'},
+                    {'audit_anchor': 'a\0b'}, {'audit_anchor': 7}):
+            self.assertIsNone(backup.anchor_stamp(cfg), cfg)
+
 
 @unittest.skipUnless(shutil.which('age') and shutil.which('age-keygen'), 'age executables required')
 class EncryptionHistoryTests(CaptureTests):

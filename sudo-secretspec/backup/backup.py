@@ -60,6 +60,9 @@ IN_FLIGHT_CAPTURE_ERRORS = frozenset((
 # a success, a different error or a replaced anchor file starts over.
 CAPTURE_BACKOFF_SECONDS = 60
 CAPTURE_BACKOFF_CAP_SECONDS = 1800
+# An unfinished attempt may be an operation waiting on a person (a prompt), so its
+# failures back off only after they have lasted this long.
+IN_FLIGHT_GRACE_SECONDS = 900
 
 
 def persistent_capture_error(code):
@@ -74,9 +77,12 @@ def ledger_capture_error(code):
 
 def anchor_stamp(cfg):
     """Identity of the configured anchor file, to notice that an operator replaced it."""
+    path = cfg.get('audit_anchor')
+    if not path:
+        return None
     try:
-        info = os.stat(cfg['audit_anchor'])
-    except (KeyError, OSError):
+        info = os.stat(path)
+    except (OSError, TypeError, ValueError):
         return None
     return info.st_ino, info.st_mtime_ns, info.st_size
 
@@ -1282,7 +1288,7 @@ def watch(backup):
     next_hour = 0.0
     next_mirror = 0.0
     next_change = 0.0
-    failure_code, failure_streak = None, 0
+    failure_code, failure_streak, failure_since = None, 0, 0.0
     anchor_seen = anchor_stamp(backup.cfg)
     first_event = last_event = None
     urgent_since = None
@@ -1329,7 +1335,7 @@ def watch(backup):
                     elif code == failure_code:
                         failure_streak += 1
                     else:
-                        failure_code, failure_streak = code, 1
+                        failure_code, failure_streak, failure_since = code, 1, time.monotonic()
                 baseline = backup.capture_inventory if success and audit_window else None
                 secret_digest = (small_secret_db_digest(backup.cfg, baseline.get('secrets.db'))
                                  if baseline else None)
@@ -1343,8 +1349,12 @@ def watch(backup):
                     except (BackupError, OSError):
                         dirty = True
                 next_hour = time.monotonic() + 3600
+                wait = capture_backoff(failure_streak)
+                if (failure_code in IN_FLIGHT_CAPTURE_ERRORS
+                        and time.monotonic() - failure_since < IN_FLIGHT_GRACE_SECONDS):
+                    wait = 0
                 next_change = time.monotonic() + max(
-                    backup.cfg.get('min_change_interval_seconds', 0), capture_backoff(failure_streak))
+                    backup.cfg.get('min_change_interval_seconds', 0), wait)
                 if backup.capture_replicated or not next_mirror:
                     next_mirror = time.monotonic() + backup.mirror_interval
                 classify_pending = dirty

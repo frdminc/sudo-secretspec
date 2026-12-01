@@ -243,7 +243,8 @@ a broken chain or head, or an unusable anchor), further change-triggered capture
 wait 60 seconds, then 120, doubling up to 30 minutes. The hourly capture still runs.
 A success, a different error, or a replaced anchor file ends the wait; other errors
 keep the schedule above. An unfinished attempt is retried once, a second later, in
-case its operation was still running; a broken chain, head or anchor is not
+case its operation was still running, and waits 15 minutes before backing off, so a
+long prompt does not delay captures; a broken chain, head or anchor is not
 retried inside the capture. A failed capture contacts the mirror only to deliver
 a snapshot it lacks.
 

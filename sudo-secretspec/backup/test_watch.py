@@ -56,7 +56,8 @@ class FakeVnodeWatch:
         self.closed = True
 
 
-LEDGER = 'AUDIT_NEW_UNFINISHED_OPERATION'
+LEDGER = 'AUDIT_CHAIN_INVALID'
+IN_FLIGHT = 'AUDIT_NEW_UNFINISHED_OPERATION'
 TRANSIENT = 'VAULT_CHANGED_DURING_CAPTURE'
 
 
@@ -154,13 +155,21 @@ class WatchSchedulerTests(unittest.TestCase):
         worker = self.run_scheduler(events=range(1, 700), stop_at=700, succeeds=False, audit_window=300)
         self.assertEqual(worker.captures[:5], [0, 31, 91, 211, 451])
 
+    def test_an_unfinished_attempt_backs_off_only_after_the_grace_period(self):
+        short = self.run_scheduler(events=range(1, 100), stop_at=100, failures=[IN_FLIGHT])
+        self.assertEqual(short.captures, [0, 31, 62, 93])
+        worker = self.run_scheduler(events=range(1, 3000), stop_at=3000, failures=[IN_FLIGHT])
+        # Captures every 31 s until one lands after 900 s; the next waits the cap.
+        self.assertEqual(worker.captures[-2:], [930, 2730])
+        self.assertEqual(len(worker.captures), 32)
+
     def test_transient_failures_keep_the_ordinary_schedule(self):
         worker = self.run_scheduler(events=range(1, 140), stop_at=140, failures=[TRANSIENT])
         self.assertEqual(worker.captures, [0, 31, 62, 93, 124])
 
     def test_alternating_failures_do_not_starve_the_mirror_check(self):
         worker = self.run_scheduler(events=range(1, 1000), stop_at=1000,
-                                    failures=[LEDGER, TRANSIENT])
+                                    failures=[LEDGER, TRANSIENT] * 40)
         gaps = [b - a for a, b in zip(worker.replications, worker.replications[1:])]
         self.assertGreaterEqual(len(worker.replications), 3)
         self.assertLessEqual(max(gaps), 330)
