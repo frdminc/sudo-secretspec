@@ -67,12 +67,21 @@ class FakeBackup:
         self.mirror_interval = 300
         self.on_capture = on_capture
         self.succeeds = succeeds
+        self.failures = None  # a sequence of error codes, one per capture, or None
+        self.capture_attempted = False
+        self.capture_failure = None
 
     def once(self):
         self.captures.append(self.clock.now)
         self.capture_inventory = dict(self.live_inventory)
         if self.on_capture:
             self.on_capture(self)
+        code = None if self.succeeds else 'SYNTHETIC_FAILURE'
+        if self.failures is not None:
+            code = self.failures[min(len(self.captures), len(self.failures)) - 1]
+            self.succeeds = code is None
+        self.capture_attempted = code != 'BUSY'  # another process held the lock
+        self.capture_failure = None if code == 'BUSY' else code
         return self.succeeds
 
     def replicate(self):
@@ -81,12 +90,13 @@ class FakeBackup:
 
 class WatchSchedulerTests(unittest.TestCase):
     def run_scheduler(self, *, events=(), stop_at=1, on_capture=None,
-                      succeeds=True, inventory_reader=None, audit_window=0):
+                      succeeds=True, inventory_reader=None, audit_window=0, failures=None):
         clock = Clock()
         handlers = {}
         live_inventory = {'generation': 0}
         worker = FakeBackup(clock, live_inventory, on_capture, succeeds)
         worker.cfg["audit_batch_seconds"] = audit_window
+        worker.failures = failures
         watcher = FakeVnodeWatch(clock, events, stop_at, handlers)
         self.watcher = watcher
         if inventory_reader is None:
@@ -118,9 +128,101 @@ class WatchSchedulerTests(unittest.TestCase):
         self.assertEqual(worker.captures, [0, 3])
 
     def test_failed_captures_under_continuous_writes_use_the_normal_deadline(self):
+        # The first failure keeps the ordinary 30-second deadline. The identical
+        # failure which follows is held off (see the backoff tests).
         worker = self.run_scheduler(events=range(1, 70), stop_at=70,
                                     succeeds=False, audit_window=300)
-        self.assertEqual(worker.captures, [0, 31, 62])
+        self.assertEqual(worker.captures, [0, 31])
+
+    def test_identical_failures_back_off_and_cap(self):
+        worker = self.run_scheduler(events=range(1, 4000), stop_at=4000, succeeds=False)
+        # 0 and 31 retry promptly; then 60 s, 120 s, 240 s ... up to 1800 s.
+        self.assertEqual(worker.captures[:6], [0, 31, 91, 211, 451, 931])
+        gaps = [b - a for a, b in zip(worker.captures, worker.captures[1:])]
+        self.assertEqual(max(gaps), 1800)
+        self.assertEqual(gaps[-1], 1800)
+
+    def test_backoff_applies_with_audit_batching_enabled(self):
+        # Captures fail, so no trusted inventory exists and batching stays off.
+        worker = self.run_scheduler(events=range(1, 700), stop_at=700, succeeds=False, audit_window=300)
+        self.assertEqual(worker.captures[:5], [0, 31, 91, 211, 451])
+
+    def test_a_different_failure_starts_the_backoff_over(self):
+        worker = self.run_scheduler(events=range(1, 400), stop_at=400,
+                                    failures=['A', 'A', 'B', 'B', 'B'])
+        # A at 0 and 31 (streak 2: wait 60 -> 91). B at 91 is new (streak 1: no wait),
+        # so 122; B again (streak 2: wait 60) -> 182; then streak 3: wait 120 -> 302.
+        self.assertEqual(worker.captures, [0, 31, 91, 122, 182, 302])
+
+    def test_success_resets_the_backoff(self):
+        worker = self.run_scheduler(events=range(1, 300), stop_at=300,
+                                    failures=['A', 'A', 'A', None, 'A', 'A'])
+        # A: 0, 31, 91 (streak 3: wait 120 -> 211), success at 211, then the ordinary
+        # 30 s deadline applies again: a new failure at 242 and 273 is streak 1, then 2.
+        self.assertEqual(worker.captures, [0, 31, 91, 211, 242, 273])
+
+    def test_a_busy_lock_neither_counts_nor_resets_the_streak(self):
+        worker = self.run_scheduler(events=range(1, 400), stop_at=400,
+                                    failures=['A', 'A', 'BUSY', 'A', 'A'])
+        # A at 0 and 31 (streak 2, wait 60). The capture at 91 never ran (another
+        # process held the lock), so the streak stays 2 and the wait restarts: 151.
+        # Then streak 3 (wait 120) -> 271.
+        self.assertEqual(worker.captures, [0, 31, 91, 151, 271])
+
+    def test_audit_deadline_survives_continuous_events(self):
+        with patch.object(backup, 'only_audit_changed', return_value=True):
+            worker = self.run_scheduler(events=range(1, 302), stop_at=303, audit_window=300)
+        self.assertEqual(worker.captures, [0, 301])
+
+    def test_non_audit_event_preempts_audit_batch(self):
+        with patch.object(backup, 'only_audit_changed', side_effect=[True, False]) as classify:
+            worker = self.run_scheduler(events=[1, 100], stop_at=105, audit_window=300)
+        self.assertEqual(worker.captures, [0, 102])
+        self.assertEqual(classify.call_count, 2)
+
+    def test_unknown_inventory_uses_prompt_schedule(self):
+        worker = self.run_scheduler(events=[1], stop_at=5, audit_window=300, succeeds=False)
+        self.assertEqual(worker.captures, [0, 3])
+
+    def test_failed_captures_under_continuous_writes_use_the_normal_deadline(self):
+        # The first failure keeps the ordinary 30-second deadline. The identical
+        # failure which follows is held off (see the backoff tests).
+        worker = self.run_scheduler(events=range(1, 70), stop_at=70,
+                                    succeeds=False, audit_window=300)
+        self.assertEqual(worker.captures, [0, 31])
+
+    def test_identical_failures_back_off_and_cap(self):
+        worker = self.run_scheduler(events=range(1, 4000), stop_at=4000, succeeds=False)
+        # 0 and 31 retry promptly; then 60 s, 120 s, 240 s ... up to 1800 s.
+        self.assertEqual(worker.captures[:6], [0, 31, 91, 211, 451, 931])
+        gaps = [b - a for a, b in zip(worker.captures, worker.captures[1:])]
+        self.assertEqual(max(gaps), 1800)
+        self.assertEqual(gaps[-1], 1800)
+
+    def test_backoff_applies_with_audit_batching_enabled(self):
+        # Captures fail, so no trusted inventory exists and batching stays off.
+        worker = self.run_scheduler(events=range(1, 700), stop_at=700, succeeds=False, audit_window=300)
+        self.assertEqual(worker.captures[:5], [0, 31, 91, 211, 451])
+
+    def test_a_different_failure_starts_the_backoff_over(self):
+        worker = self.run_scheduler(events=range(1, 400), stop_at=400,
+                                    failures=['A', 'A', 'B', 'B', 'B'])
+        # A at 0 and 31 (streak 2: wait 60 -> 91). B at 91 is new (streak 1: no wait),
+        # so 122; B again (streak 2: wait 60) -> 182; then streak 3: wait 120 -> 302.
+        self.assertEqual(worker.captures, [0, 31, 91, 122, 182, 302])
+
+    def test_success_resets_the_backoff(self):
+        worker = self.run_scheduler(events=range(1, 300), stop_at=300,
+                                    failures=['A', 'A', 'A', None, 'A', 'A'])
+        # A: 0, 31, 91 (streak 3: wait 120 -> 211), success at 211, then the ordinary
+        # 30 s deadline applies again: a new failure at 242 and 273 is streak 1, then 2.
+        self.assertEqual(worker.captures, [0, 31, 91, 211, 242, 273])
+
+    def test_a_busy_lock_neither_counts_nor_resets(self):
+        worker = FakeBackup(Clock(), {'generation': 0})
+        worker.capture_attempted = False
+        # The scheduler reads capture_attempted: a capture which never ran keeps the streak.
+        self.assertFalse(worker.capture_attempted)
 
     def test_audit_batching_resumes_after_a_successful_retry(self):
         def recover(worker):

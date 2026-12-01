@@ -39,6 +39,34 @@ REQUIRED = ('secretspec.toml', 'secrets.db', 'broker-audit.sqlite3')
 AUDIT_CACHE = 'audit-verified.json'
 AUDIT_CACHE_LIMIT = 16 * 1024 * 1024
 AUDIT_BLOCK_ROWS = 4096
+# Capture errors which a retry inside the same capture cannot change: the audit
+# ledger itself (an unfinished attempt, a broken chain or head, an unusable
+# recovery anchor) or the vault's shape. Repeating the capture three times only
+# burns CPU, so these end the capture at once. A change seen while a capture is
+# running (VAULT_CHANGED_DURING_CAPTURE, AUDIT_SNAPSHOT_MISMATCH) is not here:
+# the next try can succeed.
+PERSISTENT_CAPTURE_ERRORS = frozenset((
+    'VAULT_MISSING', 'VAULT_INCOMPLETE', 'COMPACT_PUBLISH_FAILED',
+    'COMPACT_MIGRATION_STALE', 'COMPACT_MIGRATION_REQUIRED',
+    'AUDIT_UNFINISHED_OPERATION', 'AUDIT_NEW_UNFINISHED_OPERATION',
+    'AUDIT_CHAIN_INVALID', 'AUDIT_HEAD_INVALID'))
+# A watcher which sees the same capture error again waits before the next
+# change-triggered capture: nothing after the first failure, then 60 s, doubling
+# to 30 min. The hourly capture is unaffected, and any success or a different
+# error starts over.
+CAPTURE_BACKOFF_SECONDS = 60
+CAPTURE_BACKOFF_CAP_SECONDS = 1800
+
+
+def persistent_capture_error(code):
+    return code in PERSISTENT_CAPTURE_ERRORS or code.startswith('AUDIT_ANCHOR_')
+
+
+def capture_backoff(streak):
+    """Seconds to hold off change-triggered captures after streak identical failures."""
+    if streak < 2:
+        return 0
+    return min(CAPTURE_BACKOFF_SECONDS * 2 ** min(streak - 2, 16), CAPTURE_BACKOFF_CAP_SECONDS)
 LINUX = sys.platform.startswith('linux')
 DEFAULT_CONFIG = ('/etc/sudo-secretspec-backup.json' if LINUX
                   else '/usr/local/etc/sudo-secretspec-backup.json')
@@ -647,6 +675,10 @@ def git_environment(cfg):
 
 
 class Backup:
+    # Set by once(), read by watch(); see once().
+    capture_attempted = False
+    capture_failure = None
+
     def __init__(self, cfg):
         self.cfg = cfg
         self.state = Path(cfg['state'])
@@ -890,6 +922,10 @@ class Backup:
         return target
 
     def once(self):
+        # The watcher reads these to back off from a failure which keeps repeating.
+        # Nothing was attempted if another process holds the lock.
+        self.capture_attempted = False
+        self.capture_failure = None
         lock = open(self.state / 'backup.lock', 'a')
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -897,6 +933,7 @@ class Backup:
             lock.close()
             return False
         try:
+            self.capture_attempted = True
             self.load_status()
             # Only this lock holder can capture; stale private staging from a
             # killed predecessor must not accumulate plaintext indefinitely.
@@ -940,9 +977,7 @@ class Backup:
                         break
                 except (BackupError, sqlite3.Error, OSError) as exc:
                     last_error = exc
-                    if isinstance(exc, BackupError) and str(exc) in (
-                            'VAULT_MISSING', 'VAULT_INCOMPLETE', 'COMPACT_PUBLISH_FAILED',
-                            'COMPACT_MIGRATION_STALE', 'COMPACT_MIGRATION_REQUIRED'):
+                    if isinstance(exc, BackupError) and persistent_capture_error(str(exc)):
                         break
             if last_error:
                 raise last_error
@@ -952,10 +987,15 @@ class Backup:
         except (BackupError, sqlite3.Error, OSError, ValueError, MemoryError) as exc:
             code = ('OUT_OF_MEMORY' if isinstance(exc, MemoryError)
                     else str(exc) if isinstance(exc, BackupError) else type(exc).__name__)
+            self.capture_failure = code
             if self.status.get('capture_error') != code:
                 self.event(code)
             self.save_status(last_check_at=utc(), capture_error=code)
-            self._replicate_locked()
+            # Nothing new was captured. Reach the mirror only to deliver a snapshot
+            # it lacks; the watcher's own five-minute check keeps its health fresh.
+            # Checking it here cost a git and ssh process on every failed capture.
+            if self.status.get('commit') != self.status.get('mirrored_commit'):
+                self._replicate_locked()
             return False
         finally:
             lock.close()
@@ -1215,6 +1255,7 @@ def watch(backup):
     next_hour = 0.0
     next_mirror = 0.0
     next_change = 0.0
+    failure_code, failure_streak = None, 0
     first_event = last_event = None
     urgent_since = None
     next_classification = 0.0
@@ -1239,10 +1280,21 @@ def watch(backup):
                         urgent_since = now
                     classify_pending = False
                     next_classification = now + 1
-                due = (now >= first_event + audit_window
-                       or (urgent_since is not None and now >= urgent_since + 2))
+                due = (now >= next_change
+                       and (now >= first_event + audit_window
+                            or (urgent_since is not None and now >= urgent_since + 2)))
             if now >= next_hour or due:
                 success = backup.once()
+                # The same capture error again and again is a condition, not a
+                # transient: hold off further change-triggered captures, longer
+                # each time. Success or a different error starts over.
+                if backup.capture_attempted:
+                    if backup.capture_failure is None:
+                        failure_code, failure_streak = None, 0
+                    elif backup.capture_failure == failure_code:
+                        failure_streak += 1
+                    else:
+                        failure_code, failure_streak = backup.capture_failure, 1
                 baseline = backup.capture_inventory if success and audit_window else None
                 secret_digest = (small_secret_db_digest(backup.cfg, baseline.get('secrets.db'))
                                  if baseline else None)
@@ -1256,7 +1308,8 @@ def watch(backup):
                     except (BackupError, OSError):
                         dirty = True
                 next_hour = time.monotonic() + 3600
-                next_change = time.monotonic() + backup.cfg.get('min_change_interval_seconds', 0)
+                next_change = time.monotonic() + max(
+                    backup.cfg.get('min_change_interval_seconds', 0), capture_backoff(failure_streak))
                 next_mirror = time.monotonic() + backup.mirror_interval
                 classify_pending = dirty
                 first_event = last_event = time.monotonic() if dirty else None

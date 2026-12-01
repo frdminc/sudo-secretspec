@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- A backup that cannot succeed no longer burns CPU retrying (0.21.1-sudo.13+).
+  A capture refused for an unfinished audit attempt (`AUDIT_UNFINISHED_OPERATION`,
+  `AUDIT_NEW_UNFINISHED_OPERATION`), a broken audit chain or head, or an unusable
+  recovery anchor is not repeated three times inside one capture. When the same
+  capture error repeats, the watcher waits 60 seconds before the next
+  change-triggered capture, doubling up to 30 minutes; the hourly capture, a
+  success or a different error starts over. A failed capture no longer contacts
+  the mirror unless the mirror lacks a snapshot. Earlier versions retried every
+  change-triggered capture within two seconds of quiet and ran `git ls-remote`
+  each time. The health file and `backup status` are unchanged: the failure is
+  still reported until an operator resolves the attempt.
+
 - The collection helper's preflight now refuses a new SOPS file when neither the
   rules file nor a key setting names a key, such as empty rules or an unfilled
   age placeholder. It reported success before (0.21.1-sudo.13+).
@@ -28,7 +40,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Vault backups can group audit-only activity for up to five minutes while
   capturing secret and configuration changes promptly (0.21.1-sudo.12+).
-  Under continuous writes, failed captures return to the ordinary 30-second retry deadline.
+  Under continuous writes, a failed capture returns to the ordinary 30-second retry deadline; an identical failure which repeats is held off further (0.21.1-sudo.13+).
   SQLite reads now preserve the change time of an already-private secrets database.
 
 - Vault backup captures use much less CPU when the audit history was already
