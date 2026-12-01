@@ -117,9 +117,7 @@ pub fn parse_scope(scope: &str) -> Result<String, &'static str> {
 
 /// Parse broker args from raw trailing arguments and route to the operation.
 pub fn dispatch(raw: &[OsString]) -> Result<(), i32> {
-    let broker = match Broker::try_parse_from(
-        std::iter::once(OsString::from("__broker")).chain(raw.iter().cloned()),
-    ) {
+    let broker = match parse_argv(raw) {
         Ok(b) => b,
         Err(e) => {
             eprintln!("broker: {e}");
@@ -135,6 +133,40 @@ pub fn dispatch(raw: &[OsString]) -> Result<(), i32> {
         return Err(2);
     }
     run(&broker)
+}
+
+/// Check the argument shape, then parse.
+fn parse_argv(raw: &[OsString]) -> Result<Broker, String> {
+    check_argv_shape(raw)?;
+    Broker::try_parse_from(std::iter::once(OsString::from("__broker")).chain(raw.iter().cloned()))
+        .map_err(|e| e.to_string())
+}
+
+/// The part of the sudo policy the broker enforces itself.
+///
+/// A command line is `<operation> --option ...`, or
+/// `<operation> --pool <name> --option ...`. Each policy line ends in ` *`,
+/// because sudo-rs accepts no partial wildcard such as ` --*`, so this refuses
+/// before parsing an operation that is not first, and a first argument (also the
+/// one after a pool selector) that is missing, positional or a single-dash
+/// option. `audit-verify` takes none: its policy line has no wildcard.
+fn check_argv_shape(raw: &[OsString]) -> Result<(), &'static str> {
+    let long =
+        |arg: Option<&OsString>| arg.is_some_and(|a| a.as_encoded_bytes().starts_with(b"--"));
+    let Some(operation) = raw.first() else {
+        return Err("an operation is required");
+    };
+    if operation.as_encoded_bytes().starts_with(b"-") {
+        return Err("the operation must come first");
+    }
+    if operation == "audit-verify" {
+        return Ok(());
+    }
+    let pooled = raw.get(1).is_some_and(|a| a == "--pool");
+    if !long(raw.get(1)) || (pooled && !long(raw.get(3))) {
+        return Err("the first argument after the operation must be a --option");
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -1233,8 +1265,8 @@ fn execute(
             let op = broker.operation.as_str();
 
             // `--all` and `--force` on the *plain* `source-restore` verb are
-            // refused here. The NOPASSWD grant for the plain verb is a `--*`
-            // glob, which also matches `source-restore --all`/`--force`, so a
+            // refused here. The NOPASSWD grant for the plain verb ends in `*`,
+            // which also matches `source-restore --all`/`--force`, so a
             // caller who invokes sudo directly (not the client, which routes
             // those flags to `source-restore-force`) could reach an unattended
             // whole-vault restore through the NOPASSWD grant. The authorisation
@@ -2394,6 +2426,62 @@ secrets = ["BETA"]
         secrets.with_reason(fixture_reason())
     }
 
+    fn parses(args: &[&str]) -> bool {
+        let raw: Vec<OsString> = args.iter().map(OsString::from).collect();
+        parse_argv(&raw).is_ok()
+    }
+
+    #[test]
+    fn every_source_verb_refuses_what_the_old_argument_glob_refused() {
+        for &verb in SOURCE_OPS {
+            assert!(parses(&[verb, "--client", "claude"]), "{verb}");
+            assert!(
+                parses(&[verb, "--pool", "blue", "--client", "claude"]),
+                "{verb}"
+            );
+            let refused: &[&[&str]] = &[
+                &[],
+                &[""],
+                &["-"],
+                &["-h"],
+                &["NAME"],
+                &["NAME", "--client", "claude"],
+                &["-x", "--client", "claude"],
+                &["--pool", "blue"],
+                &["--pool", "blue", "NAME"],
+                &["--pool", "blue", "-h"],
+                // Nothing after the first option may smuggle in a second
+                // operation, a short option, an option-like value or a second
+                // pool.
+                &["--client", "claude", "source-destroy"],
+                &["--client", "claude", "-x"],
+                &["--client", "claude", "--name", "--force"],
+                &["--client", "claude", "--name", "-x"],
+                &["--pool", "blue", "--client", "claude", "--pool", "green"],
+            ];
+            for rest in refused {
+                let mut argv = vec![verb];
+                argv.extend_from_slice(rest);
+                assert!(!parses(&argv), "{argv:?}");
+            }
+            assert!(!parses(&["--client", "claude", verb]), "{verb}");
+            assert!(
+                !parses(&["--pool", "blue", verb, "--client", "claude"]),
+                "{verb}"
+            );
+        }
+    }
+
+    #[test]
+    fn audit_verify_stands_alone_or_with_its_pool() {
+        assert!(parses(&["audit-verify"]));
+        assert!(parses(&["audit-verify", "--pool", "blue"]));
+        assert!(!parses(&[]));
+        assert!(!parses(&["audit-verify", "extra"]));
+        assert!(!parses(&["audit-verify", "-x"]));
+        assert!(!parses(&["--pool", "blue", "audit-verify"]));
+    }
+
     fn broker_op(operation: &str) -> Broker {
         Broker {
             operation: operation.into(),
@@ -2616,7 +2704,7 @@ secrets = ["BETA"]
 
     #[test]
     fn plain_source_restore_refuses_all_and_force() {
-        // M2: the plain verb's NOPASSWD grant is a `--*` glob that also matches
+        // M2: the plain verb's NOPASSWD grant ends in a wildcard that also matches
         // `--all`/`--force`, so a direct sudo caller could reach an unattended
         // whole-vault restore. The broker must refuse, so the gate is the
         // sudoers verb and not client routing.

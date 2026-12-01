@@ -30,15 +30,30 @@ jobs:
         include:
           - os: macos
             runner: macos-latest
+            # How `sudo --version` begins.
+            sudo: "Sudo version "
             service_account: _sudo_secretspec_test
             sudoers: /private/etc/sudoers.d/sudo-secretspec-test
             production: >-
               /usr/local/bin/sudo-secretspec
               /usr/local/libexec/sudo-secretspec
-          # Pinned: classic sudo, which the installed policy is written for.
+          # Pinned: classic sudo.
           - os: linux
             runner: ubuntu-24.04
+            sudo: "Sudo version "
             # DEFAULT_USER and DEFAULT_GROUP of the test-boundary layout.
+            service_account: _sudo_secretspec_test
+            sudoers: /etc/sudoers.d/sudo-secretspec-test
+            production: >-
+              /usr/bin/sudo-secretspec
+              /usr/libexec/sudo-secretspec
+              /etc/sudo-secretspec.toml
+              /etc/sudoers.d/sudo-secretspec
+              /var/lib/sudo-secretspec
+          # Pinned: the distribution default is sudo-rs.
+          - os: linux-sudo-rs
+            runner: ubuntu-26.04
+            sudo: "sudo-rs "
             service_account: _sudo_secretspec_test
             sudoers: /etc/sudoers.d/sudo-secretspec-test
             production: >-
@@ -60,10 +75,14 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq --no-install-recommends acl libsqlite3-dev pkg-config python3-venv
-          dpkg-query -W acl libsqlite3-dev pkg-config python3-venv sudo
+          dpkg-query -W acl libsqlite3-dev pkg-config python3-venv 'sudo*'
       - name: Install pinned test dependencies
+        env:
+          EXPECTED_SUDO: ${{ matrix.sudo }}
         run: |
           sudo --version
+          # Each leg is only worth running on the sudo it names.
+          [[ "$(sudo --version)" == "$EXPECTED_SUDO"* ]]
           python3 --version
           python3 -m venv "$RUNNER_TEMP/venv"
           "$RUNNER_TEMP/venv/bin/pip" install --quiet --require-hashes --no-deps \
@@ -162,6 +181,10 @@ jobs:
               tee "$RUNNER_TEMP/postinstall.log"
             # An inert suite skips every test; that must not pass here.
             if grep -F 'needs a live boundary' "$RUNNER_TEMP/postinstall.log"; then exit 1; fi
+            SUDO_SECRETSPEC_SESSION_TEST=1 \
+              "$RUNNER_TEMP/venv/bin/pytest" tests/sudo_postinstall/test_sudo_session.py -q -rs -s |
+              tee "$RUNNER_TEMP/session.log"
+            if grep -E '[0-9]+ skipped' "$RUNNER_TEMP/session.log"; then exit 1; fi
           fi
           {
             sudo "$bootstrap" install --non-interactive --declarations "$spec" --operator "$USER"
@@ -184,3 +207,25 @@ jobs:
           test ! -e "$prefix/sudo-secretspec"
           for path in $PRODUCTION_PATHS; do test ! -e "$path"; done
           test ! -e "$SUDOERS_FILE"
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            # A configuration that fails validation stops the install with no
+            # policy left behind. The invalid file exists only inside this root
+            # shell.
+            rc=0
+            # The log belongs to the runner user, so the unprivileged redirect is intended.
+            # shellcheck disable=SC2016,SC2024
+            sudo bash -c '
+              invalid=/etc/sudoers.d/zz-ci-invalid
+              trap "rm -f $invalid" EXIT
+              (umask 0227 && echo "this is not a sudoers line (" > "$invalid")
+              "$@"
+            ' bash "$bootstrap" install --non-interactive --declarations "$spec" --operator "$USER" \
+              > "$RUNNER_TEMP/invalid.log" 2>&1 || rc=$?
+            cat "$RUNNER_TEMP/invalid.log"
+            test "$rc" -ne 0
+            grep -F 'sudoers configuration failed validation' "$RUNNER_TEMP/invalid.log"
+            test ! -e "$SUDOERS_FILE"
+            test ! -e /etc/sudoers.d/zz-ci-invalid
+            leftover=$(sudo find /etc/sudoers.d -name '*sudo-secretspec*')
+            test -z "$leftover"
+          fi
