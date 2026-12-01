@@ -59,8 +59,8 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq --no-install-recommends libsqlite3-dev pkg-config python3-venv
-          dpkg-query -W libsqlite3-dev pkg-config python3-venv sudo
+          sudo apt-get install -y -qq --no-install-recommends acl libsqlite3-dev pkg-config python3-venv
+          dpkg-query -W acl libsqlite3-dev pkg-config python3-venv sudo
       - name: Install pinned test dependencies
         run: |
           sudo --version
@@ -132,6 +132,10 @@ jobs:
             test ! -e "$SUDOERS_FILE"
             if getent passwd _sudo_secretspec_test; then exit 1; fi
             sudo chmod 0755 /opt
+            # The image's ACLs on /opt would be inherited by the vault, which
+            # the broker refuses.
+            getfacl -p /opt
+            sudo setfacl --remove-all --remove-default /opt
           fi
           sudo "$bootstrap" install --non-interactive --declarations "$spec" --operator "$USER"
           printf '%s' synthetic-value | "$client" set TEST_TOKEN --reason "lifecycle test"
