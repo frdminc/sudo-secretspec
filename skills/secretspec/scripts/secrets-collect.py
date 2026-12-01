@@ -371,7 +371,7 @@ def _names_a_recipient(text: str) -> bool:
 
 def _says_something(value: str) -> bool:
     """Whether a YAML or JSON value is more than punctuation, tags and null."""
-    bare = re.sub(r"!\S*", "", value).strip(" \t[]{}'\"|>+-~")
+    bare = re.sub(r"!\S*", "", value).strip(" \t[]{}'\"|>+-~,")
     return bare not in ("", "null", "Null", "NULL")
 
 
@@ -382,6 +382,13 @@ def _flow_mapping_says_something(rest: str) -> bool:
                                 for entry in opened.group(1).split(","))
 
 
+def _block_line_says_something(line: str) -> bool:
+    """Whether a line under a key gives a value; `name: ''` does not."""
+    text = line.lstrip()[:_VALUE_LIMIT]
+    _, colon, rest = text.partition(":")
+    return _says_something(rest if colon and rest.strip() else text)
+
+
 def _rules_name_a_key(text: str) -> bool:
     """Whether a SOPS rules file names any key a new file could be encrypted to.
 
@@ -390,13 +397,19 @@ def _rules_name_a_key(text: str) -> bool:
     """
     lines = [line for line in (re.sub(r"(^|[ \t])#.*", "", raw).rstrip()
                                for raw in text.splitlines()) if line]
-    for line, following in zip(lines, [*lines[1:], ""]):
+    # For each line, whether the next one that is more than an opening bracket or
+    # dash gives a value. Worked out in one backward pass.
+    values, ahead = [], False
+    for line in reversed(lines):
+        values.append(ahead)
+        if line.strip(" \t{[-"):
+            ahead = _block_line_says_something(line)
+    for line, following, nested_says in zip(lines, [*lines[1:], ""], reversed(values)):
         if _names_a_recipient(line):
             return True
         # Worked out once per line, however many keys the line holds.
         nested = following.lstrip()
         indent = len(following) - len(nested)
-        nested_says = _says_something(nested[:_VALUE_LIMIT])
         for match in _RULE_KEY.finditer(line):
             rest = line[match.end():match.end() + _VALUE_LIMIT].lstrip()
             value = re.match(r"[^,{}]*", rest).group().rstrip()
