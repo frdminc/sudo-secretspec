@@ -33,6 +33,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
+          fetch-depth: 0
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
         with:
           python-version: "3.13"
@@ -53,6 +54,21 @@ jobs:
             tests/sudo_packaging/test_apt_repository.py::test_installed_size_accounting \
             tests/sudo_packaging/test_apt_repository.py::test_new_package_must_declare_its_installed_size \
             tests/sudo_packaging/test_apt_repository.py::test_earlier_release_needs_no_installed_size
+      - name: Verify release tag is signed and verified
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 -I - "$GITHUB_REPOSITORY" "$GITHUB_REF_NAME" "$GITHUB_SHA" <<'PY'
+          import sys
+
+          sys.path.insert(0, "packaging")
+          import release
+
+          repo, tag, commit = sys.argv[1:]
+          release.verify_ci_signed_tag(repo, tag, commit)
+          print(f"verified signed tag {tag} -> {commit}")
+          PY
 
   build:
     if: github.event_name != 'workflow_dispatch' || !inputs.packaging_checks_only
@@ -78,6 +94,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
+          fetch-depth: 0
       - name: Build native engine and broker
         run: |
           set -euo pipefail

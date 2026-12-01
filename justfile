@@ -24,13 +24,15 @@
 #      release`, else `python3 -B -c 'import sys; sys.path.insert(0,
 #      "packaging"); import release; sys.stdout.write(release.default_notes())'
 #      > <notes>`, from the repo root), then read the title and create the
-#      Release in ONE chain, so an empty title stops it: `title=$(git tag -l
-#      --format='%(contents:subject)' <tag>) && test -n "$title" && gh release
-#      create <tag> --verify-tag --repo frdminc/sudo-secretspec --title
-#      "$title" --notes-file <notes>`. An empty title means the tag is not in
-#      THIS clone (run `git fetch --tags origin` and repeat), and `gh release
-#      create` would accept `--title ""`. --verify-tag makes a mistyped <tag>
-#      abort instead of creating a NEW public tag at the branch head.
+#      draft Release in ONE chain, so an empty title stops it: `title=$(git tag
+#      -l --format='%(contents:subject)' <tag>) && test -n "$title" && gh
+#      release create <tag> --draft --verify-tag --repo frdminc/sudo-secretspec
+#      --title "$title" --notes-file <notes>`. An empty title means the tag is
+#      not in THIS clone (run `git fetch --tags origin` and repeat), and `gh
+#      release create` would accept `--title ""`. --verify-tag makes a mistyped
+#      <tag> abort instead of creating a NEW public tag at the branch head, and
+#      --draft keeps the Release mutable until CI attaches every asset under
+#      immutable releases.
 #   3. `publish-bottle` polls only about ten minutes for the Release, then
 #      fails; its upload has no --clobber. If it failed for want of the
 #      Release, find the tag's run with `gh run list --repo
@@ -38,13 +40,16 @@
 #      bottle job is green re-run it: `gh run rerun <run-id> --failed --repo
 #      frdminc/sudo-secretspec`. Never upload assets by hand: step 4's
 #      verify_release_assets hashes the job's files by name. If a partial
-#      upload is on the Release, remove those assets (`gh release delete-asset
-#      <tag> <name> --repo frdminc/sudo-secretspec`) before the re-run.
+#      upload is on the draft Release, remove those assets (`gh release
+#      delete-asset <tag> <name> --repo frdminc/sudo-secretspec`) before the
+#      re-run.
 #   4. This is the step release.py cannot do for you, and a hand version is
 #      only as safe as your copy of what it does. In `_release_body` order,
-#      read and reproduce `fetch_bottle` (gh attestation verify with the
-#      workflow identity, source ref and tag commit on the bottle JSON, every
-#      tarball and source.sha256; field validation; the tarball-hash check),
+#      read and reproduce `fetch_linux`, `wait_for_deb_publish`, `fetch_bottle`
+#      (gh attestation verify with the workflow identity, source ref and tag
+#      commit on the bottle JSON, every tarball and source.sha256; field
+#      validation; the tarball-hash check), publish the draft immutable Release
+#      (`gh release edit <tag> --repo frdminc/sudo-secretspec --draft=false`),
 #      `update_formula_commit` (which starts with `require_archive_matches_tag`),
 #      `sync_tap`, and `merge_bottle` (which starts with
 #      `verify_release_assets`). ONE download of the tag's archive must feed

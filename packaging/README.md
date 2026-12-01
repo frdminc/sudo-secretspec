@@ -56,8 +56,10 @@ APT replaces the installed version of the fork package for its architecture. On 
 
 The maintainer entrypoint is `packaging/release.py`. It validates a clean
 `sudo-main` tree, HTTPS remotes, the upstream `v0.21.1` ancestry/version, the
-GitHub fork parent, that the workspace is stamped at the version being cut, and
-that the tag is not already published — all before any write.
+GitHub fork parent, Git tag signing configuration (`user.signingkey`, SSH
+`allowedSignersFile` or OpenPGP), repository-level GitHub immutable releases,
+that the workspace is stamped at the version being cut, and that the tag is not
+already published — all before any write.
 
 Bump `version` in the root `Cargo.toml` (and the two inter-crate `version =`
 constraints beside it) first; preflight refuses to release a workspace stamped
@@ -77,14 +79,7 @@ python3 packaging/release.py --version 0.21.1-sudo.1 \
 
 The live flow gates on GitHub CI for HEAD (`scripts/github-ci-run`: the Linux
 engine job, a Debian companion/installer job, the NixOS module job, and
-a macOS job for the companion crate, this helper and the formula; `--local-tests` runs those suites here instead), creates and pushes an
-annotated tag, creates the titled GitHub Release with `gh`, downloads the tag
-tarball over HTTPS, rewrites the formula SHA-256, commits/pushes that formula,
-syncs the configured tap clone, force-refreshes Homebrew and the tap checkout,
-runs the tagged installer and tests the formula, then reads back repository parent, tag,
-release title/state, and installed engine version. Interrupt cleanup removes
-only a locally-created unpushed tag and an uncommitted formula rewrite; it
-never deletes a pushed tag.
+a macOS job for the companion crate, this helper and the formula; `--local-tests` runs those suites here instead), creates a signed annotated tag (`git tag -s`), verifies it locally (`git verify-tag`) before pushing, creates a **draft** titled GitHub Release with `gh release create --draft --verify-tag`, waits for the tag workflows (`sudo-release.yml` and `sudo-deb.yml`, both of which verify the tag's GitHub-verified signature before attaching assets) to upload every attested Linux, Debian, and bottle asset, publishes the Release (`gh release edit --draft=false`, locking it immutable), downloads the tag tarball over HTTPS, rewrites the formula SHA-256, commits/pushes that formula, syncs the configured tap clone, force-refreshes Homebrew and the tap checkout, runs the tagged installer and tests the formula, then reads back repository parent, verified tag signature, published immutable release state, and installed engine version. Interrupt cleanup removes only a locally-created unpushed tag and an uncommitted formula rewrite; it never deletes a pushed tag.
 
 ## macOS bottle
 
@@ -212,6 +207,10 @@ steps in the [justfile](../justfile) to verify the release and finish the tap up
 
 For an explicit source install use `--build-from-source`. On the maintainer's
 Mac the release driver runs the installer through `bgrun` with one build job.
+Because `--build-from-source` is the broken-bottle escape hatch, it skips
+waiting for `publish-bottle` before finalizing the draft immutable Release; if
+the macOS bottle job was merely slow, its later upload will fail against the
+already-locked Release.
 A working HEAD installation requires an operator decision before retirement.
 Record its revision and a recovery path first. After retiring that HEAD keg,
 run the checked installer from the matching release checkout.

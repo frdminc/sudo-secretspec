@@ -106,6 +106,24 @@ jobs:
           test -n "$version" || { echo "could not read workspace version"; exit 1; }
           echo "tag=$GITHUB_REF_NAME workspace=$version"
           test "$GITHUB_REF_NAME" = "v$version"
+      # Require every downstream release tag to carry an SSH or PGP signature
+      # verified by GitHub before `publish-bottle` or `publish-linux` can attach
+      # assets to the release.
+      - name: Verify release tag is signed and verified
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 -I - "$GITHUB_REPOSITORY" "$GITHUB_REF_NAME" "$GITHUB_SHA" <<'PY'
+          import sys
+
+          sys.path.insert(0, "packaging")
+          import release
+
+          repo, tag, commit = sys.argv[1:]
+          release.verify_ci_signed_tag(repo, tag, commit)
+          print(f"verified signed tag {tag} -> {commit}")
+          PY
 
   # The macOS bottle `packaging/release.py` pours instead of compiling on the
   # maintainer's Mac (2026-10-18). Two jobs, split on purpose: `bottle` compiles
