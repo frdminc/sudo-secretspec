@@ -35,6 +35,7 @@ import uuid
 import zlib
 
 DATABASES = ('secrets.db', 'broker-audit.sqlite3', 'broker-history.sqlite3')
+INFLIGHT_DIR = '.inflight'  # sudo_secretspec_cli::inflight::DIR_NAME
 REQUIRED = ('secretspec.toml', 'secrets.db', 'broker-audit.sqlite3')
 AUDIT_CACHE = 'audit-verified.json'
 AUDIT_CACHE_LIMIT = 16 * 1024 * 1024
@@ -271,6 +272,12 @@ def inventory(vault):
         raise BackupError('VAULT_METADATA_INVALID')
     result = {'.': metadata(root)}
     for directory, dirs, files in os.walk(vault, followlinks=False):
+        # In-flight markers are runtime state of the brokers that are running
+        # right now: they appear and vanish with every broker call, would make
+        # each one look like a vault change, and mean nothing in a restored
+        # vault (a marker only proves anything while its process lives).
+        if Path(directory) == vault and INFLIGHT_DIR in dirs:
+            dirs.remove(INFLIGHT_DIR)
         for name in sorted(dirs + files):
             path = Path(directory) / name
             info = path.lstat()
