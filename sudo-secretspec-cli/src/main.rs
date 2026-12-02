@@ -1213,7 +1213,26 @@ fn lifecycle_destroy(selector: Option<&str>, name: &str, reason: &str) {
     }
 }
 
+/// The client family this call is made on behalf of, recorded in the ledger so
+/// an unfinished attempt names whoever launched it.
+///
+/// `SUDO_SECRETSPEC_CLIENT` names the family outright and wins: a launcher that
+/// is not one of the session variables below (a wrapper, a timeout-killing
+/// caller) sets it once and every call it makes is attributed. Only a known
+/// label is honoured, because the label crosses to the root broker and a ledger
+/// event with an unknown one cannot be read back by any build that lacks it.
 fn detect_client() -> &'static str {
+    detect_client_in(|key| std::env::var_os(key))
+}
+
+fn detect_client_in(get: impl Fn(&str) -> Option<OsString>) -> &'static str {
+    if let Some(family) = get("SUDO_SECRETSPEC_CLIENT")
+        .as_deref()
+        .and_then(std::ffi::OsStr::to_str)
+        .and_then(sudo_secretspec_cli::audit::ClientFamily::from_label)
+    {
+        return family.as_str();
+    }
     for (key, family) in [
         ("HERMES_SESSION_ID", "hermes"),
         ("CLAUDE_SESSION_ID", "claude"),
@@ -1222,7 +1241,7 @@ fn detect_client() -> &'static str {
         ("CURSOR_SESSION_ID", "cursor"),
         ("AGY_SESSION_ID", "agy"),
     ] {
-        if std::env::var_os(key).is_some() {
+        if get(key).is_some() {
             return family;
         }
     }
@@ -1594,6 +1613,57 @@ fn print_finding(label: &str, finding: &sudo_secretspec_cli::Finding) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn env_of(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<OsString> {
+        let pairs: Vec<(String, String)> = pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+            .collect();
+        move |key| {
+            pairs
+                .iter()
+                .find(|(k, _)| k == key)
+                .map(|(_, v)| OsString::from(v))
+        }
+    }
+
+    #[test]
+    fn the_client_family_comes_from_an_explicit_label_first() {
+        assert_eq!(detect_client_in(env_of(&[])), "unknown");
+        assert_eq!(
+            detect_client_in(env_of(&[("CLAUDE_SESSION_ID", "x")])),
+            "claude"
+        );
+        // The explicit label wins over a session variable.
+        assert_eq!(
+            detect_client_in(env_of(&[
+                ("CLAUDE_SESSION_ID", "x"),
+                ("SUDO_SECRETSPEC_CLIENT", "hermes"),
+            ])),
+            "hermes"
+        );
+        assert_eq!(
+            detect_client_in(env_of(&[("SUDO_SECRETSPEC_CLIENT", "fixed-consumer")])),
+            "fixed-consumer"
+        );
+    }
+
+    #[test]
+    fn an_unknown_explicit_label_is_never_forwarded() {
+        // A label no ledger build knows would make the event unreadable.
+        for bad in ["pi", "", "Claude", "claude ", "unknown\n"] {
+            let got = detect_client_in(env_of(&[("SUDO_SECRETSPEC_CLIENT", bad)]));
+            assert_eq!(got, "unknown", "{bad:?}");
+        }
+        assert_eq!(
+            detect_client_in(env_of(&[
+                ("SUDO_SECRETSPEC_CLIENT", "pi"),
+                ("CODEX_THREAD_ID", "t"),
+            ])),
+            "codex",
+            "a rejected label falls back to the session variables"
+        );
+    }
 
     #[test]
     fn run_scrubs_unresolved_managed_names_before_starting_the_child() {

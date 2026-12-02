@@ -1284,6 +1284,94 @@ pub(crate) fn append_event_waiting(
     }
 }
 
+/// The attempt of `transaction` if the ledger holds one and no terminal event
+/// follows it, as a request that repeats its identity fields.
+///
+/// This is how [`crate::inflight`] learns what a dead broker was doing: the
+/// operation, actor, client, reason digest, command basename and names are read
+/// back so the terminal `unknown` event it appends names the same operation. It
+/// opens the ledger read-only (no schema repair, no write lock) and reads rows
+/// without re-verifying the chain: the append that follows verifies the chain
+/// itself, and a lookup that lied could only make that append name the wrong
+/// operation, not rewrite anything.
+///
+/// `Ok(None)` for a transaction with no attempt and for one that already has a
+/// terminal event. The returned request has phase [`Outcome::Attempt`]; callers
+/// change the phase and result code.
+pub fn unterminated_attempt(
+    directory: &Path,
+    expected_uid: Option<u32>,
+    transaction: uuid::Uuid,
+) -> Result<Option<AppendEventRequest>, AuditError> {
+    let conn = open_connection(
+        directory,
+        DB_NAME,
+        expected_uid,
+        VerifyMode::ReadOnly,
+        READ_BUSY_TIMEOUT,
+    )?;
+    let mut stmt = conn.prepare(
+        "SELECT phase, operation, actor, client, reason_sha256, command_basename, names_json \
+         FROM events WHERE transaction_id = ?1 ORDER BY sequence",
+    )?;
+    type Row = (
+        String,
+        String,
+        String,
+        String,
+        String,
+        Option<String>,
+        String,
+    );
+    let rows: Vec<Row> = stmt
+        .query_map([transaction.to_string()], |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+                row.get(5)?,
+                row.get(6)?,
+            ))
+        })?
+        .collect::<Result<_, _>>()?;
+
+    let mut attempt: Option<AppendEventRequest> = None;
+    for (phase, operation, actor, client, reason, command_basename, names_json) in rows {
+        match Outcome::from_label(&phase) {
+            Some(Outcome::Attempt) => {
+                let client = ClientFamily::from_label(&client).ok_or_else(|| {
+                    AuditError::Denied(format!("invalid client in ledger: {client}"))
+                })?;
+                let names: Vec<String> = serde_json::from_str(&names_json).map_err(|e| {
+                    AuditError::Denied(format!("invalid names_json in ledger: {e}"))
+                })?;
+                attempt = Some(AppendEventRequest {
+                    operation,
+                    phase: Outcome::Attempt,
+                    transaction,
+                    actor,
+                    client,
+                    reason_sha256: Some(reason),
+                    command_basename,
+                    names,
+                    result_code: None,
+                    expected_uid,
+                });
+            }
+            // Any terminal event for the transaction settles it.
+            Some(_) => return Ok(None),
+            None => {
+                return Err(AuditError::Denied(format!(
+                    "invalid phase in ledger: {phase}"
+                )));
+            }
+        }
+    }
+    Ok(attempt)
+}
+
 /// SQLite's unix VFS takes `RESERVED` as a POSIX write lock on the single byte
 /// after its `PENDING_BYTE` (`0x40000000`). A writer holds it from `BEGIN
 /// IMMEDIATE` until its commit finishes, and every other writer needs it.

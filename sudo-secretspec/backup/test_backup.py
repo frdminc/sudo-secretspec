@@ -175,6 +175,29 @@ class CaptureTests(unittest.TestCase):
         self.assertIn('.env.retired', result['files'])
         backup.verify_audit(self.image / 'broker-audit.sqlite3')
 
+    def test_in_flight_markers_are_neither_inventoried_nor_captured(self):
+        before = backup.inventory(self.vault)
+        marker_dir = self.vault / '.inflight'
+        marker_dir.mkdir(mode=0o700)
+        (marker_dir / str(uuid.uuid4())).write_text('source-get claude pid=1')
+        after = backup.inventory(self.vault)
+        # Only the vault directory's own mtime may differ (the directory was
+        # added to it); no marker or `.inflight` entry appears.
+        self.assertEqual(set(before), set(after))
+        self.assertFalse([name for name in after if name.startswith('.inflight')])
+        result = backup.capture(self.vault, self.image)
+        self.assertFalse([name for name in result['files'] if name.startswith('.inflight')])
+        self.assertFalse((self.image / '.inflight').exists())
+
+    def test_marker_churn_is_not_a_vault_change(self):
+        marker_dir = self.vault / '.inflight'
+        marker_dir.mkdir(mode=0o700)
+        first = backup.inventory(self.vault)
+        marker = marker_dir / str(uuid.uuid4())
+        marker.write_text('x')
+        marker.unlink()
+        self.assertEqual(backup.inventory(self.vault), first)
+
     def test_missing_vault_does_not_create_it(self):
         missing = self.root / 'missing'
         with self.assertRaisesRegex(backup.BackupError, 'VAULT_MISSING'):

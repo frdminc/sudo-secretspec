@@ -29,17 +29,36 @@ The broker writes an `attempt` event before it reads or changes anything and a
 is killed in between (a caller timeout, a `kill`, a reboot) leaves an attempt with
 no outcome. The ledger cannot say what happened to it and nothing may guess: the
 event stays, unchanged, and capture refuses a vault holding one the anchor does
-not list (`AUDIT_NEW_UNFINISHED_OPERATION`). Every capture keeps failing, and
-the last good snapshot stays the last one, until an operator acts. The ledger
-records the operation, the secret names and the time, but not the caller's
-process, so it cannot show which caller was killed.
+not list (`AUDIT_NEW_UNFINISHED_OPERATION`). The ledger records the operation,
+the secret names and the time, but not the caller's process; the client family
+(`claude`, `codex`, ...) is recorded, and a launcher that is none of them can
+name itself with `SUDO_SECRETSPEC_CLIENT` (only a family the ledger knows is
+accepted).
 
-Today the only resolution is a new offline anchor (`build_offline_anchor` in the
-helper, run by an operator against a protected image of the vault) which lists
-the interrupted attempts, installed as `audit_anchor` in the protected
-configuration. It records the attempts as honestly incomplete history and never
-changes a byte of the ledger. Automatic acknowledgement is deliberately not
-offered: a service that learned exceptions from the live vault would let a
+**Broker calls settle their own attempts (0.21.1-sudo.13+).** Before a broker
+call appends its `attempt` it creates `.inflight/<transaction>` in the vault and
+holds a lock on it until it has appended its outcome. The kernel releases that
+lock when the process ends for any reason, `SIGKILL` and a reboot included, so a
+marker nobody holds, for a transaction with an attempt and no outcome, proves
+that the broker is gone. The next broker call (at most 50 markers per call, only
+ones older than a minute) appends an `unknown` event (result code 125) for it
+through the normal chained append and removes the marker. Nothing in the ledger
+is rewritten and the chain stays valid; the outcome is not invented, it is
+`unknown` because the one process that knew it is dead. A broker that receives
+`SIGTERM`, `SIGHUP` or `SIGINT` between the two events appends the `unknown`
+event itself and exits `128` plus the signal number. Backups do not include
+`.inflight`, and `doctor` reports a marker left unsettled as the advisory
+`INFLIGHT_STALE`.
+
+This covers only attempts written by a broker of that version, and only those: an
+attempt without a marker (every earlier one) is never touched, because nothing
+proves it is dead. Those stay unfinished. Today the only resolution for them is
+a new offline anchor (`build_offline_anchor` in the helper, run by an operator
+against a protected image of the vault) which lists the interrupted attempts,
+installed as `audit_anchor` in the protected configuration. It records the
+attempts as honestly incomplete history and never changes a byte of the ledger.
+Acknowledging an attempt on the strength of its age or of a live-vault claim is
+deliberately not offered: a service that learned exceptions that way would let a
 process which can kill the broker, or write the ledger, hide its own attempts.
 
 Capture remembers its last audit verification (0.21.1-sudo.12+) in
