@@ -593,3 +593,21 @@ def test_a_fallback_run_never_writes_the_rust_cache():
     found = re.findall(r"uses: Swatinem/rust-cache@[0-9a-f]{40}.*\n((?:        .*\n)+)", block)
     assert len(found) == 1
     assert "          save-if: ${{ !needs.guard.outputs.runner }}\n" in found[0]
+
+
+def test_the_rows_step_reads_the_guards_accepted_runner_and_nothing_else():
+    guard_block = job_blocks(workflow("test-boundary.yml"))["guard"]
+    steps = re.split(r"^      - ", guard_block, flags=re.MULTILINE)[1:]
+    by_id = {}
+    for step in steps:
+        found = re.search(r"^        id: (\S+)$", step, re.MULTILINE)
+        if found:
+            by_id[found[1]] = step
+    assert list(by_id) == ["fallback", "rows"]
+    # The runner is what the guard script accepted, never a raw input, and the
+    # rows step comes after the guard so it can read that output.
+    assert "        run: bash scripts/ci-fallback-guard.sh\n" in by_id["fallback"]
+    env = re.search(r"^        env:\n((?:          .*\n)+)", by_id["rows"], re.MULTILINE)
+    assert env and env[1] == "          FALLBACK_RUNNER: ${{ steps.fallback.outputs.runner }}\n"
+    assert "inputs." not in by_id["rows"]
+    assert guard_block.index("id: fallback") < guard_block.index("id: rows")
