@@ -24,7 +24,16 @@ from __future__ import annotations
 import re
 
 import pytest
-from conftest import REASON, audit_tip, parse_audit, run, run_installer
+from conftest import (
+    LINUX,
+    POLICY_NAME,
+    REASON,
+    VAULT_ROOTS,
+    audit_tip,
+    parse_audit,
+    run,
+    run_installer,
+)
 
 # --------------------------------------------------------------------------
 # Identity: is the boundary the one this checkout builds?
@@ -32,7 +41,7 @@ from conftest import REASON, audit_tip, parse_audit, run, run_installer
 
 
 def test_client_reports_a_downstream_version(version):
-    assert re.fullmatch(r"0\.19\.1-(sudo|djbclark)\.\d+", version), version
+    assert re.fullmatch(r"\d+\.\d+\.\d+-(sudo|djbclark)\.\d+", version), version
 
 
 def test_client_and_broker_are_the_same_release(version):
@@ -46,8 +55,8 @@ def test_client_and_broker_are_the_same_release(version):
 
 
 def test_config_names_a_vault_under_the_protected_root(config):
-    assert config["vault"].startswith("/var/db/")
-    assert config["vault_realpath"].startswith("/private/var/db/")
+    assert config["vault"].startswith(VAULT_ROOTS[0])
+    assert config["vault_realpath"].startswith(VAULT_ROOTS[1])
     assert config["vault"].split("/")[-1] == config["vault_realpath"].split("/")[-1]
 
 
@@ -55,7 +64,8 @@ def test_config_names_a_service_user_that_is_not_the_operator(config):
     import getpass
 
     assert config["service_user"] != getpass.getuser()
-    assert config["service_user"].startswith("_")
+    if not LINUX:
+        assert config["service_user"].startswith("_")
 
 
 # --------------------------------------------------------------------------
@@ -432,7 +442,7 @@ def test_uninstall_dry_run_removes_the_policy_before_the_binaries_it_grants(conf
         if line.startswith("would_remove=")
     ]
     policy = [
-        i for i, p in enumerate(removals) if p.endswith("sudoers.d/sudo-secretspec")
+        i for i, p in enumerate(removals) if p.endswith(f"sudoers.d/{POLICY_NAME}")
     ]
     binaries = [i for i, p in enumerate(removals) if "/bin/" in p or "/libexec/" in p]
     assert policy, f"uninstall plans no policy removal: {removals}"

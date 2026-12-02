@@ -177,6 +177,17 @@ built:
 | NixOS | Declaratively by `services.sudo-secretspec` (`nixosModules.default`). `install`, `uninstall`, `rollback` and `doctor` refuse and point there; a rebuild is the only way the boundary changes. |
 | Debian and other Linux | Run the bootstrap shipped in the package or extracted release media, as shown in [Quick start](#quick-start-short-forms). |
 
+Linux works with sudo or, from 0.21.1-sudo.13+, with sudo-rs 0.2.13 or newer.
+The installer refuses an older sudo-rs, which cannot read the whole policy; on
+Ubuntu 25.10, select the classic sudo first
+(`sudo update-alternatives --set sudo /usr/bin/sudo.ws`). On NixOS, enable
+`security.sudo` or `security.sudo-rs`.
+
+sudo-rs still records an authentication when `timestamp_timeout=0` is set, so a
+later `sudo` in the same terminal may not ask again. The client avoids this by
+running `sudo -k` when it asks for your password itself. When you type `sudo` in
+front of a boundary command, type `sudo -k` for the same result.
+
 If using the Linux x86_64 release tarball on Debian, install from the extracted artifact (see
 [`../packaging/README.md`](../packaging/README.md)); the media is the directory
 tree you extracted, not an installed copy:

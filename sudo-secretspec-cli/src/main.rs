@@ -450,7 +450,7 @@ fn main() {
         Cmd::Rollback { snapshot } => {
             require_imperative_installer("rollback");
             if unsafe { libc::geteuid() } != 0 {
-                let status = Command::new(SUDO)
+                let status = authenticated_sudo()
                     .arg(self_exe())
                     .arg("rollback")
                     .arg(&snapshot)
@@ -563,8 +563,7 @@ fn backup_command(command: BackupCmd) {
         BackupCmd::Status => unreachable!(),
     }
     if unsafe { libc::geteuid() } != 0 {
-        let status = Command::new(SUDO)
-            .arg("-k")
+        let status = authenticated_sudo()
             .arg(self_exe())
             .args(public_args)
             .status();
@@ -825,7 +824,7 @@ fn run_install(
 
     // Install itself needs interactive sudo/Touch ID, not NOPASSWD -n.
     if unsafe { libc::geteuid() } != 0 {
-        let mut cmd = Command::new(SUDO);
+        let mut cmd = authenticated_sudo();
         cmd.arg(self_exe()).arg("install");
         if let Some(decl) = &req.declarations {
             cmd.arg("--declarations").arg(decl);
@@ -904,7 +903,7 @@ fn run_uninstall(
     // Uninstall is boundary lifecycle: interactive sudo/Touch ID, never the
     // NOPASSWD broker path.
     if unsafe { libc::geteuid() } != 0 {
-        let mut cmd = Command::new(SUDO);
+        let mut cmd = authenticated_sudo();
         cmd.arg(self_exe()).arg("uninstall");
         if dry_run {
             cmd.arg("--dry-run");
@@ -1045,6 +1044,17 @@ fn exit_from_broker(code: i32, broker_stderr: &str) -> ! {
     std::process::exit(code);
 }
 
+/// `sudo` for a command that needs the operator to authenticate.
+///
+/// `-k` with a command asks every time and records nothing. The policy's
+/// `timestamp_timeout=0` is not enough on sudo-rs, which still writes a session
+/// record that a later `sudo` can use without a password.
+fn authenticated_sudo() -> Command {
+    let mut cmd = Command::new(SUDO);
+    cmd.arg("-k");
+    cmd
+}
+
 /// Build the same privilege transition for every mediated verb. An implicit
 /// default retains the pre-pool argv, including the exact audit-verify grant.
 fn pool_command(selector: Option<&str>, verb: &str, noninteractive: bool) -> Command {
@@ -1052,11 +1062,14 @@ fn pool_command(selector: Option<&str>, verb: &str, noninteractive: bool) -> Com
         eprintln!("sudo-secretspec: {e}");
         std::process::exit(2);
     });
-    let mut cmd = Command::new(SUDO);
-    cmd.arg("-u").arg(config.service_user);
-    if noninteractive {
+    let mut cmd = if noninteractive {
+        let mut cmd = Command::new(SUDO);
         cmd.arg("-n");
-    }
+        cmd
+    } else {
+        authenticated_sudo()
+    };
+    cmd.arg("-u").arg(config.service_user);
     cmd.arg(BROKER_PATH).arg("__broker").arg(verb);
     if let Some(pool) = selector.filter(|&name| name != "default") {
         cmd.arg("--pool").arg(pool);
@@ -1146,7 +1159,7 @@ fn lifecycle(selector: Option<&str>, op: &str, name: &str, reason: &str) {
 ///
 /// `source-restore-force` is also the auth-gated verb for `--all`, not just
 /// `--force`: the sudoers grant for plain `source-restore` (in
-/// `install::sudoers_text`) is a `--*` wildcard, which matches a `--all`
+/// `install::sudoers_text`) ends in a wildcard, which matches a `--all`
 /// invocation just as well as a named one. Routing `--all` through the plain
 /// verb would make that NOPASSWD grant, not the `-n`/interactive split below,
 /// the real authorization gate -- silently permitting an unattended
@@ -1443,12 +1456,15 @@ fn doctor(
         let host = platform::host();
         let target = doctor_elevation_target(host);
         let elevated = |with_hints: bool| {
-            let mut cmd = Command::new(SUDO);
             // `-n` is right only where a NOPASSWD grant exists; without one it
             // would turn the operator's password prompt into a refusal.
-            if host == platform::Host::MacOs {
+            let mut cmd = if host == platform::Host::MacOs {
+                let mut cmd = Command::new(SUDO);
                 cmd.arg("-n");
-            }
+                cmd
+            } else {
+                authenticated_sudo()
+            };
             cmd.arg(&target).arg("doctor");
             if json {
                 cmd.arg("--json");
@@ -1706,7 +1722,7 @@ mod tests {
     fn all_without_force_still_uses_the_auth_gated_verb() {
         // The defect: only `force` selected `source-restore-force`, so a bare
         // `--all` restore went out over `source-restore`, which sudoers grants
-        // NOPASSWD via a `--*` wildcard that also matches `--all`.
+        // NOPASSWD via a wildcard that also matches `--all`.
         assert_eq!(restore_verb(false, true), "source-restore-force");
     }
 

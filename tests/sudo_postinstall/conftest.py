@@ -12,6 +12,7 @@ from __future__ import annotations
 import os
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -20,10 +21,40 @@ import pytest
 #: install" means. Override to vet a candidate build against the live boundary
 #: *before* installing it -- client-side fixes need no reinstall, so this is how
 #: you tell which ones do.
+LINUX = sys.platform.startswith("linux")
 CLIENT = Path(
-    os.environ.get("SUDO_SECRETSPEC_CLIENT", "/usr/local/bin/sudo-secretspec")
+    os.environ.get(
+        "SUDO_SECRETSPEC_CLIENT",
+        "/usr/bin/sudo-secretspec" if LINUX else "/usr/local/bin/sudo-secretspec",
+    )
 )
-CONFIG = Path("/usr/local/etc/sudo-secretspec.toml")
+#: Override together with the client to vet a `test-boundary` install.
+CONFIG = Path(
+    os.environ.get(
+        "SUDO_SECRETSPEC_CONFIG",
+        "/etc/sudo-secretspec.toml" if LINUX else "/usr/local/etc/sudo-secretspec.toml",
+    )
+)
+
+_TEST_PREFIX = "/opt/sudo-secretspec-test"
+TEST_BOUNDARY = os.path.realpath(CONFIG).startswith(_TEST_PREFIX + "/")
+if os.path.realpath(CLIENT).startswith(_TEST_PREFIX + "/") != TEST_BOUNDARY:
+    # Judging one boundary's config while driving the other's client would
+    # point test assertions, and writes, at the wrong vault.
+    raise RuntimeError(
+        "SUDO_SECRETSPEC_CLIENT and SUDO_SECRETSPEC_CONFIG name different boundaries"
+    )
+
+#: Required prefixes of the configured `vault` and `vault_realpath`.
+if TEST_BOUNDARY:
+    VAULT_ROOTS = (_TEST_PREFIX + "/", _TEST_PREFIX + "/")
+elif LINUX:
+    VAULT_ROOTS = ("/var/lib/", "/var/lib/")
+else:
+    VAULT_ROOTS = ("/var/db/", "/private/var/db/")
+
+#: File name of the sudo policy this boundary installs.
+POLICY_NAME = "sudo-secretspec-test" if TEST_BOUNDARY else "sudo-secretspec"
 
 #: Override for the package manager's copy of the broker; see `_package_broker`.
 INSTALLER_ENV = "SUDO_SECRETSPEC_INSTALLER"
@@ -88,6 +119,11 @@ def _package_broker() -> Path | None:
     override = os.environ.get(INSTALLER_ENV)
     if override:
         path = Path(override)
+        return path if path.is_file() else None
+
+    if LINUX:
+        # Where the Debian package stages the media an install is sourced from.
+        path = Path("/usr/lib/sudo-secretspec/installer/libexec/sudo-secretspec")
         return path if path.is_file() else None
 
     brew = shutil.which("brew")
@@ -296,7 +332,10 @@ def parse_audit(text: str) -> tuple[int, str]:
 __all__ = [
     "CLIENT",
     "CONFIG",
+    "LINUX",
+    "POLICY_NAME",
     "REASON",
+    "VAULT_ROOTS",
     "audit_tip",
     "parse_audit",
     "run",

@@ -1,7 +1,7 @@
 name: "Test boundary lifecycle"
 
-# Exercises the privileged boundary end to end on a throwaway macOS runner:
-# install, declare, set, get, drift, rollback, uninstall, purge. A fresh runner
+# Exercises the privileged boundary end to end on throwaway macOS and Ubuntu
+# runners: install, declare, set, get, drift, rollback, uninstall, purge. A fresh runner
 # is the only place the destructive paths can run honestly; the operational
 # boundary on a development machine is shared infrastructure and never a test
 # target. Synthetic secrets only.
@@ -11,19 +11,83 @@ on:
   pull_request:
     paths:
       - "sudo-secretspec-cli/**"
+      - "tests/sudo_postinstall/**"
       - ".github/workflows/test-boundary.yml"
 
 permissions:
   contents: read
 
+concurrency:
+  group: test-boundary-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
 jobs:
   lifecycle:
-    name: install to purge (macos)
-    runs-on: macos-latest
+    name: install to purge (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos
+            runner: macos-latest
+            # How `sudo --version` begins.
+            sudo: "Sudo version "
+            service_account: _sudo_secretspec_test
+            sudoers: /private/etc/sudoers.d/sudo-secretspec-test
+            production: >-
+              /usr/local/bin/sudo-secretspec
+              /usr/local/libexec/sudo-secretspec
+          # Pinned: classic sudo.
+          - os: linux
+            runner: ubuntu-24.04
+            sudo: "Sudo version "
+            # DEFAULT_USER and DEFAULT_GROUP of the test-boundary layout.
+            service_account: _sudo_secretspec_test
+            sudoers: /etc/sudoers.d/sudo-secretspec-test
+            production: >-
+              /usr/bin/sudo-secretspec
+              /usr/libexec/sudo-secretspec
+              /etc/sudo-secretspec.toml
+              /etc/sudoers.d/sudo-secretspec
+              /var/lib/sudo-secretspec
+          # Pinned: the distribution default is sudo-rs.
+          - os: linux-sudo-rs
+            runner: ubuntu-26.04
+            sudo: "sudo-rs "
+            service_account: _sudo_secretspec_test
+            sudoers: /etc/sudoers.d/sudo-secretspec-test
+            production: >-
+              /usr/bin/sudo-secretspec
+              /usr/libexec/sudo-secretspec
+              /etc/sudo-secretspec.toml
+              /etc/sudoers.d/sudo-secretspec
+              /var/lib/sudo-secretspec
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # The runner image is pinned; apt versions are not, because the archive
+      # drops old ones. The log records what this run got.
+      - name: Install Linux build and test dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends acl libsqlite3-dev pkg-config python3-venv
+          dpkg-query -W acl libsqlite3-dev pkg-config python3-venv 'sudo*'
+      - name: Install pinned test dependencies
+        env:
+          EXPECTED_SUDO: ${{ matrix.sudo }}
+        run: |
+          sudo --version
+          # Each leg is only worth running on the sudo it names.
+          [[ "$(sudo --version)" == "$EXPECTED_SUDO"* ]]
+          python3 --version
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install --quiet --require-hashes --no-deps \
+            -r tests/sudo_postinstall/requirements-ci.txt
+      - uses: Swatinem/rust-cache@c8037a86dde8214a8310e9f54a8fc61ab362aa31 # v2
       - name: Build the test-boundary binary
         run: cargo build --release --locked -p sudo-secretspec-cli --features test-boundary
       - name: Verify the release guard rejects the test-boundary binary
@@ -34,7 +98,15 @@ jobs:
           else
             test "$?" -eq 1
           fi
+      - name: Test the test-boundary layout rules
+        if: runner.os == 'Linux'
+        run: |
+          cargo test --release --locked -p sudo-secretspec-cli --features test-boundary --lib platform::
       - name: Run the lifecycle
+        env:
+          SUDOERS_FILE: ${{ matrix.sudoers }}
+          PRODUCTION_PATHS: ${{ matrix.production }}
+          SERVICE_ACCOUNT: ${{ matrix.service_account }}
         run: |
           set -euo pipefail
           prefix=/opt/sudo-secretspec-test
@@ -55,14 +127,65 @@ jobs:
           TEST_TOKEN = { description = "synthetic", required = false }
           TOML
           test ! -e "$prefix"
-          test ! -e /usr/local/bin/sudo-secretspec
-          test ! -e /usr/local/libexec/sudo-secretspec
+          for path in $PRODUCTION_PATHS; do test ! -e "$path"; done
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            # GitHub's Ubuntu images make /usr/share and /opt world-writable.
+            # The installer must refuse that before changing anything. Then
+            # restore the distribution modes on this throwaway machine.
+            sudo chmod 0755 /usr/share
+            # The runner's own sudo drop-in has a mode visudo rejects, and the
+            # installer validates the whole configuration.
+            if sudo test -e /etc/sudoers.d/runner; then
+              sudo chmod 0440 /etc/sudoers.d/runner
+            fi
+            sudo chmod 0777 /opt
+            # The log belongs to the runner user, so the unprivileged redirect is intended.
+            # shellcheck disable=SC2024
+            if sudo "$bootstrap" install --non-interactive --declarations "$spec" --operator "$USER" > "$RUNNER_TEMP/refused.log" 2>&1; then
+              echo "installer accepted a world-writable /opt" >&2
+              exit 1
+            fi
+            cat "$RUNNER_TEMP/refused.log"
+            grep -F 'unsafe protected directory metadata /opt' "$RUNNER_TEMP/refused.log"
+            test ! -e "$prefix"
+            test ! -e "$SUDOERS_FILE"
+            if getent passwd _sudo_secretspec_test; then exit 1; fi
+            sudo chmod 0755 /opt
+            # The image's ACLs on /opt would be inherited by the vault, which
+            # the broker refuses.
+            getfacl -p /opt
+            sudo setfacl --remove-all --remove-default /opt
+          fi
           sudo "$bootstrap" install --non-interactive --declarations "$spec" --operator "$USER"
           printf '%s' synthetic-value | "$client" set TEST_TOKEN --reason "lifecycle test"
           test "$("$client" get TEST_TOKEN --reason "lifecycle test")" = synthetic-value
           "$client" template-check --reason "lifecycle test"
           "$client" audit-verify
           "$client" doctor
+          export SUDO_SECRETSPEC_CLIENT="$client"
+          export SUDO_SECRETSPEC_CONFIG="$prefix/etc/sudo-secretspec.toml"
+          account_test() {
+            SUDO_SECRETSPEC_EXPECT_SERVICE_USER="$1" \
+            SUDO_SECRETSPEC_EXPECT_SERVICE_GROUP="$SERVICE_ACCOUNT" \
+              "$RUNNER_TEMP/venv/bin/pytest" tests/sudo_postinstall/test_service_account.py -q -rs
+          }
+          account_test "$SERVICE_ACCOUNT" | tee "$RUNNER_TEMP/account.log"
+          if grep -E '[0-9]+ skipped' "$RUNNER_TEMP/account.log"; then exit 1; fi
+          # A wrong expected name must fail the tests (exit 1), not skip them.
+          rc=0
+          account_test _sudo_secretspec_wrong > "$RUNNER_TEMP/account-wrong.log" 2>&1 || rc=$?
+          cat "$RUNNER_TEMP/account-wrong.log"
+          test "$rc" -eq 1
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            "$RUNNER_TEMP/venv/bin/pytest" tests/sudo_postinstall/test_postinstall.py -q -rs |
+              tee "$RUNNER_TEMP/postinstall.log"
+            # An inert suite skips every test; that must not pass here.
+            if grep -F 'needs a live boundary' "$RUNNER_TEMP/postinstall.log"; then exit 1; fi
+            SUDO_SECRETSPEC_SESSION_TEST=1 \
+              "$RUNNER_TEMP/venv/bin/pytest" tests/sudo_postinstall/test_sudo_session.py -q -rs -s |
+              tee "$RUNNER_TEMP/session.log"
+            if grep -E '[0-9]+ skipped' "$RUNNER_TEMP/session.log"; then exit 1; fi
+          fi
           {
             sudo "$bootstrap" install --non-interactive --declarations "$spec" --operator "$USER"
           } > "$RUNNER_TEMP/upgrade.log"
@@ -82,6 +205,27 @@ jobs:
           fi
           test ! -e "$client"
           test ! -e "$prefix/sudo-secretspec"
-          test ! -e /usr/local/bin/sudo-secretspec
-          test ! -e /usr/local/libexec/sudo-secretspec
-          test ! -e /private/etc/sudoers.d/sudo-secretspec-test
+          for path in $PRODUCTION_PATHS; do test ! -e "$path"; done
+          test ! -e "$SUDOERS_FILE"
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            # A configuration that fails validation stops the install with no
+            # policy left behind. The invalid file exists only inside this root
+            # shell.
+            rc=0
+            # The log belongs to the runner user, so the unprivileged redirect is intended.
+            # shellcheck disable=SC2016,SC2024
+            sudo bash -c '
+              invalid=/etc/sudoers.d/zz-ci-invalid
+              trap "rm -f $invalid" EXIT
+              (umask 0227 && echo "this is not a sudoers line (" > "$invalid")
+              "$@"
+            ' bash "$bootstrap" install --non-interactive --declarations "$spec" --operator "$USER" \
+              > "$RUNNER_TEMP/invalid.log" 2>&1 || rc=$?
+            cat "$RUNNER_TEMP/invalid.log"
+            test "$rc" -ne 0
+            grep -F 'sudoers configuration failed validation' "$RUNNER_TEMP/invalid.log"
+            test ! -e "$SUDOERS_FILE"
+            test ! -e /etc/sudoers.d/zz-ci-invalid
+            leftover=$(sudo find /etc/sudoers.d -name '*sudo-secretspec*')
+            test -z "$leftover"
+          fi

@@ -169,8 +169,15 @@ in
         message = "The active sudo-secretspec broker and its SecretSpec CLI must declare the same package version. Select both from one fork release.";
       }
       {
-        assertion = config.security.sudo.enable;
-        message = "services.sudo-secretspec needs security.sudo.enable (the boundary is sudo).";
+        assertion = config.security.sudo.enable || config.security.sudo-rs.enable;
+        message = "services.sudo-secretspec needs security.sudo.enable or security.sudo-rs.enable (the boundary is sudo).";
+      }
+      {
+        # Earlier sudo-rs releases cannot read the whole policy.
+        assertion =
+          !config.security.sudo-rs.enable
+          || lib.versionAtLeast config.security.sudo-rs.package.version "0.2.13";
+        message = "services.sudo-secretspec needs sudo-rs 0.2.13 or newer.";
       }
       {
         assertion = lib.hasPrefix "/etc/" configPath;
@@ -268,9 +275,11 @@ in
     # `extraConfig` with `mkAfter` (or a later `mkOrder`): whichever sorts
     # later wins. That is an availability-only risk (a later rule could
     # re-prompt for a verb), never an escalation — it cannot add a grant this
-    # module did not already emit. There is no `timestamp_timeout=0` line and
-    # no `doctor` grant on NixOS: the former has no client path to attach to,
-    # the latter refuses on NixOS.
+    # module did not already emit. The broker line sets `timestamp_timeout=0`.
+    # There is no client line (no client path to attach it to) and no `doctor`
+    # grant (it refuses on NixOS).
     security.sudo.extraConfig = lib.mkAfter (builtins.readFile sudoersText);
+    # sudo-rs has its own option; only the enabled implementation reads its copy.
+    security.sudo-rs.extraConfig = lib.mkAfter (builtins.readFile sudoersText);
   };
 }
