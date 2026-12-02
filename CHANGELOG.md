@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- A broker killed between its audit `attempt` and its outcome no longer leaves
+  the backup stuck on an unfinished attempt (0.21.1-sudo.13+). Each broker call
+  now holds a lock file (`.inflight/<transaction>` in the vault) from before its
+  attempt until its outcome is recorded; when the next broker call finds a lock
+  nobody holds for an attempt with no outcome, it appends an `unknown` outcome
+  through the normal chained ledger append and removes the file. `SIGKILL` and a
+  reboot are covered; a broker that gets `SIGTERM`, `SIGHUP` or `SIGINT` records
+  `unknown` itself and exits `128` plus the signal. Attempts written before this
+  version have no lock file and are never touched, so they stay unfinished and
+  still need the offline anchor. `doctor` reports an unsettled lock file as the
+  advisory `INFLIGHT_STALE`, backups skip `.inflight`, and
+  `SUDO_SECRETSPEC_CLIENT` lets a launcher that is not a known agent record its
+  client family.
+
 - A backup refused for an audit ledger condition no longer keeps hammering
   (0.21.1-sudo.13+). When the same audit error repeats (an unfinished audit
   attempt, a broken chain or head, an unusable anchor), the watcher waits 60

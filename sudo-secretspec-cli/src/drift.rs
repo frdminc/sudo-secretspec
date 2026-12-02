@@ -123,6 +123,7 @@ impl Layout {
 const ADVISORY_CODES: &[&str] = &[
     "LEGACY_VAULT_CLUTTER",
     "PENDING_ROLLBACK",
+    "INFLIGHT_STALE",
     "CLIENT_DUPLICATE",
     "SUDOERS_NEIGHBOUR_IGNORED",
     "SUDOERS_NEIGHBOUR_SKIPPED",
@@ -1327,6 +1328,10 @@ pub fn inspect_for_host(host: Host, layout: &Layout, opts: &InspectOptions) -> R
         // vault is the only directory the service user owns. See the
         // `XDG_STATE_HOME` note in `broker::execute`.
         ".state",
+        // In-flight markers: one locked file per running broker call, kept so a
+        // broker killed between its attempt and its outcome can be proven dead
+        // (`inflight`). `INFLIGHT_STALE` below reports the leftovers.
+        crate::inflight::DIR_NAME,
     ];
     if let Ok(entries) = fs::read_dir(&layout.vault) {
         for entry in entries.flatten() {
@@ -1381,6 +1386,39 @@ pub fn inspect_for_host(host: Host, layout: &Layout, opts: &InspectOptions) -> R
                 );
             }
         }
+    }
+
+    // A marker whose broker is gone is settled by the next broker call (its
+    // attempt is recorded as `unknown`). One still here after MIN_AGE means no
+    // broker has run since, or the ledger cannot be written; either way the
+    // operator should know an attempt may be open.
+    const INFLIGHT_REPORT_CAP: usize = 10;
+    let stale = crate::inflight::stale_markers(&layout.vault, crate::inflight::MIN_AGE);
+    for marker in stale.iter().take(INFLIGHT_REPORT_CAP) {
+        findings.push(finding(
+            "INFLIGHT_STALE",
+            Some(&marker.path),
+            format!(
+                "a broker call is no longer running ({}, {}s old); \
+                 the next broker call records the attempt as unknown",
+                if marker.detail.is_empty() {
+                    "no detail"
+                } else {
+                    &marker.detail
+                },
+                marker.age.as_secs()
+            ),
+        ));
+    }
+    if stale.len() > INFLIGHT_REPORT_CAP {
+        findings.push(finding(
+            "INFLIGHT_STALE",
+            Some(&layout.vault.join(crate::inflight::DIR_NAME)),
+            format!(
+                "{} more abandoned in-flight markers not listed",
+                stale.len() - INFLIGHT_REPORT_CAP
+            ),
+        ));
     }
 
     // A broker that stalls while it holds a ledger's write lock blocks every
@@ -1722,6 +1760,60 @@ service_group = "{group}"
         assert!(
             findings_for(&report, &control).contains(&"METADATA_MISMATCH"),
             "control entry must still be judged: {:?}",
+            report.findings
+        );
+    }
+
+    #[test]
+    fn a_stale_inflight_marker_is_advisory_and_a_live_one_is_not_reported() {
+        let tmp = tempdir().unwrap();
+        let vault = tmp.path().join("vault");
+        fs::create_dir_all(&vault).unwrap();
+        fs::set_permissions(&vault, fs::Permissions::from_mode(0o700)).unwrap();
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(300);
+
+        let dead = uuid::Uuid::new_v4();
+        let live = uuid::Uuid::new_v4();
+        // Both are old enough to be examined; only the one nobody holds is stale.
+        let dead_marker =
+            crate::inflight::Marker::acquire(&vault, dead, "source-get claude pid=7").unwrap();
+        let dead_path = dead_marker.path().to_path_buf();
+        drop(dead_marker);
+        let live_marker = crate::inflight::Marker::acquire(&vault, live, "source-get").unwrap();
+        for path in [&dead_path, &live_marker.path().to_path_buf()] {
+            fs::OpenOptions::new()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(old)
+                .unwrap();
+        }
+
+        let report = inspect(&layout_for_vault(tmp.path(), &vault), &Default::default());
+
+        assert_eq!(findings_for(&report, &dead_path), ["INFLIGHT_STALE"]);
+        assert!(
+            findings_for(&report, live_marker.path()).is_empty(),
+            "{:?}",
+            report.findings
+        );
+        let finding = report
+            .findings
+            .iter()
+            .find(|f| f.code == "INFLIGHT_STALE")
+            .unwrap();
+        assert!(finding.advisory, "a stale marker must not fail doctor");
+        assert!(
+            finding.detail.contains("source-get claude pid=7"),
+            "{}",
+            finding.detail
+        );
+        assert!(
+            !report
+                .findings
+                .iter()
+                .any(|f| f.code == "UNEXPECTED_RUNTIME_ENTRY"),
+            "the marker directory is part of the runtime layout: {:?}",
             report.findings
         );
     }
