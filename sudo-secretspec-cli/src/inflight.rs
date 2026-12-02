@@ -41,13 +41,15 @@
 //! only writes a byte to a pipe (all it may safely do); a thread reads the pipe
 //! and, if an attempt is open, appends the `unknown` event itself and exits with
 //! `128 + signal`. It shares one mutex with [`Tracked::finish`], so exactly one
-//! terminal event is written per transaction.
+//! terminal event is written per transaction. A signal that arrives after the
+//! terminal event is recorded still ends the process with `128 + signal`, so a
+//! caller may see a failure for an operation the ledger records as done.
 
 use std::ffi::c_int;
 use std::fs::{self, DirBuilder, File, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::{Mutex, Once, PoisonError};
@@ -101,17 +103,35 @@ fn flock(file: &File, operation: c_int) -> io::Result<()> {
 
 /// Create (if needed) and validate `<vault>/.inflight`: a real directory, owned
 /// by this process's effective user, with no group or world access.
+/// Run `f` with the umask forced to `0o077`, then put the old one back. sudo
+/// combines its own `umask=0077` with the caller's (no `umask_override`), so a
+/// caller with umask `0777` would otherwise create these as mode `0000`.
+fn with_private_umask<T>(f: impl FnOnce() -> T) -> T {
+    // SAFETY: umask has no preconditions; the old value is restored below.
+    let old = unsafe { libc::umask(0o077) };
+    let result = f();
+    // SAFETY: as above.
+    unsafe { libc::umask(old) };
+    result
+}
+
 fn ensure_dir(vault: &Path) -> io::Result<PathBuf> {
     let dir = vault.join(DIR_NAME);
-    match DirBuilder::new().mode(0o700).create(&dir) {
+    match with_private_umask(|| DirBuilder::new().mode(0o700).create(&dir)) {
         Ok(()) => {}
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
         Err(e) => return Err(e),
     }
-    let meta = fs::symlink_metadata(&dir)?;
+    let mut meta = fs::symlink_metadata(&dir)?;
     // SAFETY: geteuid has no preconditions.
     let euid = unsafe { libc::geteuid() };
-    if !meta.is_dir() || meta.uid() != euid || meta.mode() & 0o077 != 0 {
+    // Ours but not exactly 0700 (an earlier call under a hostile umask, or a
+    // careless chmod): repair it rather than fail every operation.
+    if meta.is_dir() && meta.uid() == euid && meta.mode() & 0o7777 != 0o700 {
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
+        meta = fs::symlink_metadata(&dir)?;
+    }
+    if !meta.is_dir() || meta.uid() != euid || meta.mode() & 0o7777 != 0o700 {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             format!(
@@ -131,12 +151,14 @@ impl Marker {
     pub fn acquire(vault: &Path, transaction: uuid::Uuid, detail: &str) -> io::Result<Marker> {
         let dir = ensure_dir(vault)?;
         let path = dir.join(transaction.to_string());
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(&path)?;
+        let mut file = with_private_umask(|| {
+            OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(&path)
+        })?;
         // Blocking, on purpose: a scanner (`reap`, `doctor`) may hold the lock
         // for an instant while it probes a file it found mid-creation, and
         // failing the broker for that would be a self-inflicted outage.
@@ -171,6 +193,13 @@ struct Candidate {
 /// file named by a canonical transaction UUID (and, with `owner`, owned by that
 /// user) are ignored: nothing here follows a symlink or touches a stranger.
 fn candidates(dir: &Path, owner: Option<u32>, min_age: Duration) -> io::Result<Vec<Candidate>> {
+    // A symlinked directory is followed by `read_dir`; refuse it.
+    match fs::symlink_metadata(dir) {
+        Ok(meta) if meta.is_dir() => {}
+        Ok(_) => return Ok(Vec::new()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    }
     let entries = match fs::read_dir(dir) {
         Ok(entries) => entries,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -191,7 +220,8 @@ fn candidates(dir: &Path, owner: Option<u32>, min_age: Duration) -> io::Result<V
         let Ok(meta) = fs::symlink_metadata(&path) else {
             continue;
         };
-        if !meta.is_file() || owner.is_some_and(|uid| meta.uid() != uid) {
+        // One name only: a hardlink to some other file is not a marker.
+        if !meta.is_file() || meta.nlink() != 1 || owner.is_some_and(|uid| meta.uid() != uid) {
             continue;
         }
         let age = meta
@@ -221,10 +251,10 @@ fn probe(path: &Path, owner: Option<u32>) -> io::Result<Option<File>> {
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)?;
     let meta = file.metadata()?;
-    if !meta.is_file() || owner.is_some_and(|uid| meta.uid() != uid) {
+    if !meta.is_file() || meta.nlink() != 1 || owner.is_some_and(|uid| meta.uid() != uid) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            "in-flight marker is not a regular file owned by the service user",
+            "in-flight marker is not a single-name regular file owned by the service user",
         ));
     }
     match flock(&file, libc::LOCK_EX | libc::LOCK_NB) {
@@ -243,14 +273,23 @@ pub struct Reaped {
     pub removed: usize,
     /// Markers skipped because a live process still holds them.
     pub live: usize,
+    /// Markers that could not be settled (left in place for the next call).
+    pub failed: usize,
+    /// The first such failure.
+    pub first_error: Option<String>,
 }
+
+/// Failures after which one call stops, so a broken ledger costs bounded time.
+const MAX_FAILURES: usize = 3;
 
 /// Settle the markers of dead brokers: append `unknown` for their open attempts
 /// and remove them. At most [`SCAN_CAP`] markers are examined per call.
 ///
 /// Never touches an attempt without a marker, and never a marker whose lock is
-/// held. Stops at the first ledger error and reports it; the marker stays, so
-/// the next call retries.
+/// held. A marker that cannot be settled stays (the next call retries) and does
+/// not stop the others; after [`MAX_FAILURES`] failures the call gives up, so a
+/// broken ledger costs bounded time. Only a directory that cannot be read at
+/// all is an `Err`.
 pub fn reap(vault: &Path, service_uid: u32, min_age: Duration) -> io::Result<Reaped> {
     let dir = vault.join(DIR_NAME);
     let mut summary = Reaped::default();
@@ -258,34 +297,55 @@ pub fn reap(vault: &Path, service_uid: u32, min_age: Duration) -> io::Result<Rea
         .into_iter()
         .take(SCAN_CAP)
     {
-        let Some(locked) = (match probe(&candidate.path, Some(service_uid)) {
-            Ok(file) => file,
-            // Vanished between listing and opening: another reaper or the
-            // broker's own release got there first.
-            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(e),
-        }) else {
-            summary.live += 1;
-            continue;
-        };
-
-        // The lock is ours, so the holder is dead or finished. Ask the ledger
-        // only now: a settled transaction needs nothing, and an open one is
-        // provably abandoned.
-        let open = audit::unterminated_attempt(vault, Some(service_uid), candidate.transaction)
-            .map_err(io::Error::other)?;
-        if let Some(mut request) = open {
-            request.phase = Outcome::Unknown;
-            request.result_code = Some(UNKNOWN_RESULT);
-            audit::append_event(vault, request).map_err(io::Error::other)?;
-            summary.marked_unknown += 1;
-        } else {
-            summary.removed += 1;
+        match settle(vault, service_uid, &candidate) {
+            Ok(Settled::Marked) => summary.marked_unknown += 1,
+            Ok(Settled::Removed) => summary.removed += 1,
+            Ok(Settled::Live) => summary.live += 1,
+            Ok(Settled::Gone) => {}
+            Err(e) => {
+                summary.failed += 1;
+                summary.first_error.get_or_insert_with(|| e.to_string());
+                if summary.failed >= MAX_FAILURES {
+                    break;
+                }
+            }
         }
-        let _ = fs::remove_file(&candidate.path);
-        drop(locked);
     }
     Ok(summary)
+}
+
+enum Settled {
+    Marked,
+    Removed,
+    Live,
+    Gone,
+}
+
+fn settle(vault: &Path, service_uid: u32, candidate: &Candidate) -> io::Result<Settled> {
+    let locked = match probe(&candidate.path, Some(service_uid)) {
+        Ok(Some(file)) => file,
+        Ok(None) => return Ok(Settled::Live),
+        // Vanished between listing and opening: another reaper or the
+        // broker's own release got there first.
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Settled::Gone),
+        Err(e) => return Err(e),
+    };
+    // The lock is ours, so the holder is dead or finished. Ask the ledger only
+    // now: a settled transaction needs nothing, and an open one is provably
+    // abandoned.
+    let open = audit::unterminated_attempt(vault, Some(service_uid), candidate.transaction)
+        .map_err(io::Error::other)?;
+    let outcome = if let Some(mut request) = open {
+        request.phase = Outcome::Unknown;
+        request.result_code = Some(UNKNOWN_RESULT);
+        audit::append_event(vault, request).map_err(io::Error::other)?;
+        Settled::Marked
+    } else {
+        Settled::Removed
+    };
+    let _ = fs::remove_file(&candidate.path);
+    drop(locked);
+    Ok(outcome)
 }
 
 /// A marker whose holder is gone, as `doctor` reports it.
@@ -300,22 +360,26 @@ pub struct Stale {
 /// Markers at least `min_age` old whose lock is free, without changing
 /// anything: each probe lock is released at once, and nothing is read from the
 /// ledger or removed. A directory that cannot be read yields nothing.
-pub fn stale_markers(vault: &Path, min_age: Duration) -> Vec<Stale> {
+pub fn stale_markers(vault: &Path, owner: Option<u32>, min_age: Duration) -> Vec<Stale> {
     let dir = vault.join(DIR_NAME);
-    let Ok(found) = candidates(&dir, None, min_age) else {
+    let Ok(found) = candidates(&dir, owner, min_age) else {
         return Vec::new();
     };
     let mut stale = Vec::new();
     for candidate in found {
-        let Ok(Some(file)) = probe(&candidate.path, None) else {
+        let Ok(Some(mut file)) = probe(&candidate.path, owner) else {
             continue;
         };
-        let detail = fs::read_to_string(&candidate.path)
-            .unwrap_or_default()
+        // Read from the descriptor just validated, never by path again, and
+        // keep only a short printable line: this text reaches a root terminal.
+        let mut head = Vec::new();
+        let _ = (&mut file).take(256).read_to_end(&mut head);
+        let detail = String::from_utf8_lossy(&head)
             .lines()
             .next()
             .unwrap_or_default()
             .chars()
+            .filter(|c| !c.is_control())
             .take(120)
             .collect();
         drop(file);
@@ -481,6 +545,15 @@ fn install() -> io::Result<()> {
         }
     }
     let (read_fd, write_fd) = (fds[0], fds[1]);
+    // Non-blocking: a flood of signals must fill the pipe and be dropped, never
+    // block the handler inside a thread that holds the terminal-event mutex.
+    // SAFETY: `write_fd` was just created by `pipe`.
+    let status_flags = unsafe { libc::fcntl(write_fd, libc::F_GETFL) };
+    if status_flags < 0
+        || unsafe { libc::fcntl(write_fd, libc::F_SETFL, status_flags | libc::O_NONBLOCK) } < 0
+    {
+        return Err(io::Error::last_os_error());
+    }
     PIPE_WRITE.store(write_fd, Ordering::Relaxed);
 
     std::thread::Builder::new()
@@ -501,6 +574,15 @@ fn install() -> io::Result<()> {
         })?;
 
     for signal in HANDLED {
+        // A signal the launcher ignored on purpose (`nohup` and SIGHUP) stays
+        // ignored, as it was before this handler existed.
+        // SAFETY: an all-zero `sigaction` is valid; a null new action only reads.
+        let mut previous: libc::sigaction = unsafe { std::mem::zeroed() };
+        if unsafe { libc::sigaction(signal, std::ptr::null(), &mut previous) } == 0
+            && previous.sa_sigaction == libc::SIG_IGN
+        {
+            continue;
+        }
         // SAFETY: an all-zero `sigaction` is valid; the fields are set below.
         let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
         action.sa_sigaction = on_signal as extern "C" fn(c_int) as libc::sighandler_t;
@@ -524,7 +606,6 @@ mod tests {
     use super::*;
     use crate::audit::{ClientFamily, sha256_hex};
     use std::io::{BufRead, BufReader};
-    use std::os::unix::fs::PermissionsExt;
     use std::process::{Command, Stdio};
 
     const CHILD_DIR: &str = "INFLIGHT_TEST_CHILD_VAULT";
@@ -652,7 +733,8 @@ mod tests {
             Reaped {
                 marked_unknown: 0,
                 removed: 0,
-                live: 1
+                live: 1,
+                ..Default::default()
             }
         );
         assert!(pending(&vault, tx).is_some(), "a live attempt was settled");
@@ -669,7 +751,8 @@ mod tests {
             Reaped {
                 marked_unknown: 1,
                 removed: 0,
-                live: 0
+                live: 0,
+                ..Default::default()
             }
         );
         assert!(pending(&vault, tx).is_none());
@@ -768,7 +851,8 @@ mod tests {
             Reaped {
                 marked_unknown: 0,
                 removed: 1,
-                live: 0
+                live: 0,
+                ..Default::default()
             }
         );
         assert_eq!(audit::verify(&vault, Some(uid())).unwrap().count, 2);
@@ -838,10 +922,24 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let vault = vault(tmp.path());
         let dir = ensure_dir(&vault).unwrap();
+        // Ours but too open: repaired to exactly 0700.
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
-
-        let error = Marker::acquire(&vault, uuid::Uuid::new_v4(), "x").unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        Marker::acquire(&vault, uuid::Uuid::new_v4(), "x").unwrap();
+        assert_eq!(fs::metadata(&dir).unwrap().mode() & 0o7777, 0o700);
+        // Not a directory at all: refused.
+        let other = tmp.path().join("other");
+        fs::create_dir(&other).unwrap();
+        fs::write(other.join(DIR_NAME), "x").unwrap();
+        let error = Marker::acquire(&other, uuid::Uuid::new_v4(), "x").unwrap_err();
+        assert!(
+            matches!(
+                error.kind(),
+                io::ErrorKind::PermissionDenied
+                    | io::ErrorKind::AlreadyExists
+                    | io::ErrorKind::NotADirectory
+            ),
+            "{error:?}"
+        );
     }
 
     #[test]
@@ -853,14 +951,14 @@ mod tests {
         let _held = Marker::acquire(&vault, live, "source-get claude pid=1").unwrap();
         drop(Marker::acquire(&vault, dead, "source-get claude pid=2").unwrap());
 
-        let stale = stale_markers(&vault, Duration::ZERO);
+        let stale = stale_markers(&vault, None, Duration::ZERO);
         assert_eq!(stale.len(), 1);
         assert_eq!(stale[0].transaction, dead);
         assert_eq!(stale[0].detail, "source-get claude pid=2");
         // Read-only: both files are still there, and nothing was settled.
         assert!(vault.join(DIR_NAME).join(dead.to_string()).exists());
         assert!(
-            stale_markers(&vault, MIN_AGE).is_empty(),
+            stale_markers(&vault, None, MIN_AGE).is_empty(),
             "young ones are not stale"
         );
     }
@@ -873,6 +971,128 @@ mod tests {
             reap(&vault, uid(), Duration::ZERO).unwrap(),
             Reaped::default()
         );
-        assert!(stale_markers(&vault, Duration::ZERO).is_empty());
+        assert!(stale_markers(&vault, None, Duration::ZERO).is_empty());
+    }
+
+    /// Child of the umask test: the umask is process-wide, so it is changed in
+    /// a process of its own rather than under the other tests.
+    #[test]
+    fn umask_child() {
+        let Ok(dir) = std::env::var("INFLIGHT_TEST_UMASK_VAULT") else {
+            return;
+        };
+        // SAFETY: umask has no preconditions; this process exits soon after.
+        unsafe { libc::umask(0o777) };
+        let marker = Marker::acquire(Path::new(&dir), uuid::Uuid::new_v4(), "x")
+            .expect("a umask of 0777 must not break marker creation");
+        drop(marker);
+    }
+
+    #[test]
+    fn a_hostile_umask_does_not_disable_the_markers() {
+        let tmp = tempfile::tempdir().unwrap();
+        let vault = vault(tmp.path());
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "inflight::tests::umask_child",
+                "--test-threads=1",
+            ])
+            .env("INFLIGHT_TEST_UMASK_VAULT", &vault)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success(), "the child could not create a marker");
+        let dir = vault.join(DIR_NAME);
+        assert_eq!(fs::metadata(&dir).unwrap().mode() & 0o7777, 0o700);
+        let file = fs::read_dir(&dir).unwrap().next().unwrap().unwrap().path();
+        assert_eq!(fs::metadata(file).unwrap().mode() & 0o7777, 0o600);
+        // An earlier bad mode is repaired, not fatal.
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o000)).unwrap();
+        Marker::acquire(&vault, uuid::Uuid::new_v4(), "x").unwrap();
+        assert_eq!(fs::metadata(&dir).unwrap().mode() & 0o7777, 0o700);
+    }
+
+    #[test]
+    fn a_symlinked_directory_and_a_hardlinked_marker_are_not_trusted() {
+        let tmp = tempfile::tempdir().unwrap();
+        let vault = vault(tmp.path());
+        let elsewhere = tmp.path().join("elsewhere");
+        fs::create_dir(&elsewhere).unwrap();
+        let tx = uuid::Uuid::new_v4();
+        fs::write(elsewhere.join(tx.to_string()), "root-only file contents").unwrap();
+        std::os::unix::fs::symlink(&elsewhere, vault.join(DIR_NAME)).unwrap();
+        assert!(stale_markers(&vault, None, Duration::ZERO).is_empty());
+        assert_eq!(
+            reap(&vault, uid(), Duration::ZERO).unwrap(),
+            Reaped::default()
+        );
+        assert!(Marker::acquire(&vault, uuid::Uuid::new_v4(), "x").is_err());
+        fs::remove_file(vault.join(DIR_NAME)).unwrap();
+
+        // A marker name that is a second name for another file is ignored.
+        let dir = ensure_dir(&vault).unwrap();
+        let secret = tmp.path().join("secret");
+        fs::write(&secret, "private").unwrap();
+        fs::hard_link(&secret, dir.join(tx.to_string())).unwrap();
+        assert!(stale_markers(&vault, None, Duration::ZERO).is_empty());
+    }
+
+    #[test]
+    fn doctor_detail_is_one_short_printable_line() {
+        let tmp = tempfile::tempdir().unwrap();
+        let vault = vault(tmp.path());
+        let tx = uuid::Uuid::new_v4();
+        let long = format!("\x1b[31mred\x07 {}\nsecond line", "a".repeat(500));
+        drop(Marker::acquire(&vault, tx, &long).unwrap());
+        let stale = stale_markers(&vault, None, Duration::ZERO);
+        assert_eq!(stale.len(), 1);
+        assert!(stale[0].detail.chars().all(|c| !c.is_control()));
+        assert!(stale[0].detail.len() <= 120 * 4 && !stale[0].detail.contains("second"));
+    }
+
+    #[test]
+    fn one_unsettleable_marker_does_not_stop_the_others() {
+        let tmp = tempfile::tempdir().unwrap();
+        let vault = vault(tmp.path());
+        let bad = uuid::Uuid::new_v4();
+        let good = uuid::Uuid::new_v4();
+        audit::append_event(&vault, request(good, Outcome::Attempt, None)).unwrap();
+        let dir = ensure_dir(&vault).unwrap();
+        // A directory named like a transaction cannot be probed as a marker.
+        let marker = Marker::acquire(&vault, good, "x").unwrap();
+        drop(marker);
+        fs::create_dir(dir.join(bad.to_string())).unwrap();
+        let summary = reap(&vault, uid(), Duration::ZERO).unwrap();
+        assert_eq!(summary.marked_unknown, 1, "{summary:?}");
+        assert!(pending(&vault, good).is_none());
+    }
+
+    #[test]
+    fn a_signal_flood_cannot_block_the_handler() {
+        let mut fds = [0 as c_int; 2];
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        let flags = unsafe { libc::fcntl(fds[1], libc::F_GETFL) };
+        assert!(flags >= 0);
+        assert_eq!(
+            unsafe { libc::fcntl(fds[1], libc::F_SETFL, flags | libc::O_NONBLOCK) },
+            0
+        );
+        // Far more bytes than any pipe buffer holds: a blocking write would hang.
+        let byte = 15u8;
+        let mut would_block = false;
+        for _ in 0..200_000 {
+            let n = unsafe { libc::write(fds[1], (&raw const byte).cast(), 1) };
+            if n < 0 {
+                would_block = io::Error::last_os_error().kind() == io::ErrorKind::WouldBlock;
+                break;
+            }
+        }
+        assert!(would_block, "the pipe must refuse, not block");
+        unsafe {
+            libc::close(fds[0]);
+            libc::close(fds[1]);
+        }
     }
 }

@@ -13,6 +13,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::path::Path;
 
 use clap::Parser;
 use sha2::{Digest, Sha256};
@@ -661,6 +662,20 @@ fn classify_terminal(
 // Operations
 // ---------------------------------------------------------------------------
 
+/// Point the engine's JSONL sink at `<vault>/.state`, once and only if it is
+/// not already there (see the note in [`execute`]).
+fn set_state_home(vault: &Path) {
+    let wanted = vault.join(".state");
+    if std::env::var_os("XDG_STATE_HOME").as_deref() == Some(wanted.as_os_str()) {
+        return;
+    }
+    // SAFETY: called from `run` before any thread is started, and only again
+    // when a test calls `execute` directly; the value never changes after.
+    unsafe {
+        std::env::set_var("XDG_STATE_HOME", wanted);
+    }
+}
+
 fn run(broker: &Broker) -> Result<(), i32> {
     purge_ambient_env();
     // Resolve the selector again on the privileged side, then authenticate the
@@ -709,15 +724,27 @@ fn run(broker: &Broker) -> Result<(), i32> {
             // own. A failure here must not fail the operation: the reaper
             // retries on the next call, and the ledger is untouched by it.
             match crate::inflight::reap(&cfg.vault, service_uid, crate::inflight::MIN_AGE) {
-                Ok(done) if done.marked_unknown > 0 => eprintln!(
-                    "broker: marked {} abandoned attempt(s) unknown",
-                    done.marked_unknown
-                ),
-                Ok(_) => {}
+                Ok(done) => {
+                    if done.marked_unknown > 0 {
+                        eprintln!(
+                            "broker: marked {} abandoned attempt(s) unknown",
+                            done.marked_unknown
+                        );
+                    }
+                    if let Some(e) = &done.first_error {
+                        eprintln!(
+                            "broker: warning: {} abandoned attempt(s) could not be settled: {e}",
+                            done.failed
+                        );
+                    }
+                }
                 Err(e) => eprintln!("broker: warning: cannot settle abandoned attempts: {e}"),
             }
             // Polite kills (SIGTERM, SIGHUP, SIGINT) settle the open attempt
             // before exiting; SIGKILL is covered by the marker taken below.
+            // The environment is written here, while the process still has one
+            // thread: the signal thread started next must never see a writer.
+            set_state_home(&cfg.vault);
             if let Err(e) = crate::inflight::install_signal_watcher() {
                 eprintln!("broker: cannot install signal handling: {e}");
                 return Err(2);
@@ -1007,10 +1034,10 @@ fn execute(
     // allows `.state` for exactly this reason; everything else in the vault
     // stays on the strict allowlist.
     //
-    // SAFETY: single-threaded broker process; no concurrent env readers.
-    unsafe {
-        std::env::set_var("XDG_STATE_HOME", cfg.vault.join(".state"));
-    }
+    // Already set by `run` before its signal thread started; writing the
+    // environment again once a second thread exists would race a concurrent
+    // `getenv`. Tests, which call this directly, still get it set here.
+    set_state_home(&cfg.vault);
 
     let manifest = cfg.vault.join("secretspec.toml");
     let db = cfg.vault.join("secrets.db");

@@ -1393,7 +1393,11 @@ pub fn inspect_for_host(host: Host, layout: &Layout, opts: &InspectOptions) -> R
     // broker has run since, or the ledger cannot be written; either way the
     // operator should know an attempt may be open.
     const INFLIGHT_REPORT_CAP: usize = 10;
-    let stale = crate::inflight::stale_markers(&layout.vault, crate::inflight::MIN_AGE);
+    let stale = crate::inflight::stale_markers(
+        &layout.vault,
+        uid_for_user(&layout.service_user),
+        crate::inflight::MIN_AGE,
+    );
     for marker in stale.iter().take(INFLIGHT_REPORT_CAP) {
         findings.push(finding(
             "INFLIGHT_STALE",
