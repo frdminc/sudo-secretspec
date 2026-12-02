@@ -12,8 +12,9 @@ reason to switch runners.
 (`bin/ci-capacity-fallback`; contract `ade-ci-fallback-dispatch/v1` in
 `docs/ci-runners.md` section G) decides where one job on one head commit runs,
 and it holds the spend approval and budget. Its order is: two hosted attempts; a
-local run, when the job allows one and the router admits it; after a cooldown,
-one more hosted attempt; then WarpBuild.
+local run in an isolated VM, when the job allows one and the router chooses it
+(`run_local_isolated_vm`); after a cooldown, one more hosted attempt; then
+WarpBuild.
 
 ## Eligible jobs
 
@@ -23,13 +24,20 @@ one more hosted attempt; then WarpBuild.
 | `sdks.yml` | `Swift SDK` only | `swift` | allowed, see [Local leg](#local-leg) |
 | `test-boundary.yml` | install-to-purge lifecycle | `lifecycle` | never: it installs and purges a real boundary |
 
+The lifecycle job is a three-row matrix on hosted runners (macOS, Ubuntu 24.04
+and Ubuntu 26.04 with `sudo-rs`), with a 45-minute limit. A fallback run keeps
+the macOS row alone: the guard job filters the rows, so the Ubuntu rows never
+run on WarpBuild. Whether the macOS leg fits the 25-minute fallback limit has not
+been measured; a run that does not fit ends at the limit.
+
 Release, signing, publishing and attestation jobs always stay on GitHub-hosted
 runners. So does any job with a secret, a deployment environment or a write
 permission, any `pull_request_target` job, and every job on `sudo-main`, `main`,
 a release branch or a tag. None of these has a local or WarpBuild fallback.
 
-GitHub-hosted Intel macOS (`macos-15-intel`, `macos-26-intel`) is not a
-substitute or a fallback tier: the evidence these jobs need is arm64. The router
+GitHub-hosted Intel macOS (`macos-15-intel`, `macos-26-intel` and the x64
+`macos-15-large`, `macos-26-large`, `macos-latest-large`) is not a substitute or
+a fallback tier: the evidence the eligible jobs above need is arm64. The router
 keys its records on repository, head commit and job, and ignores the runner label
 of a job's own records when it decides about that job, so an Intel result
 recorded under the same job could be read as the arm64 one. Do not record an
@@ -60,15 +68,20 @@ BG_CI_PLATFORM=macos BG_CI_JOB=tests-macos bgrun COMMAND
   Never run the head of a fork pull request. `bgrun` is not isolated: the command
   and its build scripts run on the operator's Mac, under the operator's account.
 - Pass the router what it cannot see:
-  `ci-capacity-fallback decide ... --branch BRANCH --event pull_request
-  --attested-not-fork --attested-no-secrets --attested-no-environment
-  --attested-read-only` (use the real event). It refuses a local run for a head
+  `ci-capacity-fallback decide ... --dry-run --branch BRANCH --event
+  pull_request --attested-not-fork --attested-no-secrets
+  --attested-no-environment --attested-read-only` (use the real event;
+  `--dry-run` because a live `decide` that allows WarpBuild claims a dispatch,
+  see [Dispatch](#dispatch)). It refuses a local run for a head
   not attested as not a fork, for `pull_request_target`, and for a hosted-only
   branch. It checks the branch and event only when you pass them and takes your
   word on fork status; you still check the author.
-- `load-watch ci route` answers `wait denied` for a detached `HEAD`, for a
-  checked-out branch named `sudo-main`, `main`, `release/*` or `release-*`, and
-  for a branch tracking another repository. These checks read only the local
+- Once the job has two recorded `failure` or `cancelled` results or a `slow`
+  mark (the next point), `load-watch ci route` answers `wait denied` for a
+  detached `HEAD`, for a checked-out branch named `sudo-main`, `main`,
+  `release/*` or `release-*`, and for a branch tracking another repository.
+  Before that it answers `ci` whatever the branch, and after it a load or memory
+  pressure check can still answer `wait load` or `wait pressure`. These checks read only the local
   branch name and its tracking remote, never where the commit came from: a branch
   that tracks nothing passes, and so does a fork pull request's head on a branch
   that tracks `origin`. The fork and author rules above are always yours to check.
@@ -79,10 +92,12 @@ BG_CI_PLATFORM=macos BG_CI_JOB=tests-macos bgrun COMMAND
   not record a result as anything else to open it.
 - `local 16` is not a capacity verdict, and the only local run the router itself
   chooses is an isolated VM (`run_local_isolated_vm`), which `bgrun` is not. Use
-  this route only after `decide`, run with the options above and `--dry-run`,
-  reports `hosted_capacity_attempts` of 2 or more for this head and lists nothing
-  in `local_ui_prediction.reasons` except `isolated-vm-unavailable` and
-  `missing-host-pressure`. Never pass `--vm-available` for a `bgrun` run.
+  this route only after `decide`, run with the options above, reports
+  `hosted_capacity_attempts` of exactly 2 for this head, with action
+  `cooldown_wait` or `retry_hosted_final`, and lists nothing in
+  `local_ui_prediction.reasons` except `isolated-vm-unavailable` and
+  `missing-host-pressure`. At 3 attempts, or once a dispatch is claimed, the
+  hosted attempts are used up and the local leg is not the next step. Never pass `--vm-available` for a `bgrun` run.
 - `bgrun` takes this route only for a repository in `load-watch` CI mode, and only
   when `load-watch ci route` answers `local 16`.
 - Without `BG_CI_JOB`, `bgrun` names the job after the command text, so the
@@ -131,13 +146,20 @@ gh api -H 'X-GitHub-Api-Version: 2022-11-28' \
 ```
 
 Take the command from `ci-capacity-fallback dispatch-plan` (its `--job` sets
-`fallback_job`, and `--source-sha` sets `source_sha`), after the router has
-allowed the spend.
+`fallback_job`, and `--source-sha` sets `source_sha`; like the router checks
+above it comes with djbclark-ade PR 1168). It runs nothing and authorizes no
+spend, so run it before a live `decide`, which does the claiming below: it
+refuses a branch, label, job or time limit the opt-in list does not allow.
 
 Neither `decide` nor `dispatch-plan` checks that the branch has these inputs, so
 check that first. A `decide` without `--dry-run` that allows the spend claims the
 dispatch even if the branch lacks them. When GitHub then rejects the dispatch,
-the claim and its estimated cost stay for that head and job.
+the claim and its estimated cost stay for that head and job. A claim has no
+expiry and the CLI has no command that releases one: a later `decide` for the
+same head and job answers `noop_already_dispatched`, so a stuck claim needs a new
+head. A WarpBuild dispatch picked by hand from `present_options` records no
+claim, so nothing there limits repeats: apply the concurrency limit and the
+spend cap yourself.
 
 `scripts/ci-fallback-guard.sh` refuses the run unless the branch still points at
 `expected_sha`, the label is the approved one, the time limit is 1 to 25 minutes,
