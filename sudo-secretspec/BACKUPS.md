@@ -22,6 +22,26 @@ anchor is retained inside encrypted snapshots; the historical count is public
 health metadata. Without such offline evidence, an unresolved attempt still
 blocks capture.
 
+### Unfinished audit attempts (0.21.1-sudo.13+ for the behaviour described)
+
+The broker writes an `attempt` event before it reads or changes anything and a
+`success`, `failure` or `unknown` event when it finishes. A broker process which
+is killed in between (a caller timeout, a `kill`, a reboot) leaves an attempt with
+no outcome. The ledger cannot say what happened to it and nothing may guess: the
+event stays, unchanged, and capture refuses a vault holding one the anchor does
+not list (`AUDIT_NEW_UNFINISHED_OPERATION`). Every capture keeps failing, and
+the last good snapshot stays the last one, until an operator acts. The ledger
+records the operation, the secret names and the time, but not the caller's
+process, so it cannot show which caller was killed.
+
+Today the only resolution is a new offline anchor (`build_offline_anchor` in the
+helper, run by an operator against a protected image of the vault) which lists
+the interrupted attempts, installed as `audit_anchor` in the protected
+configuration. It records the attempts as honestly incomplete history and never
+changes a byte of the ledger. Automatic acknowledgement is deliberately not
+offered: a service that learned exceptions from the live vault would let a
+process which can kill the broker, or write the ledger, hide its own attempts.
+
 Capture remembers its last audit verification (0.21.1-sudo.12+) in
 `audit-verified.json` in the state directory, readable by root only. A captured
 audit database identical to that one is not verified again. In a changed one,
@@ -218,6 +238,15 @@ moves, the watcher checks up to 1 MiB against the last capture. A larger file,
 a failed check, or different content triggers a prompt capture.
 After a failed capture, the watcher retries on new changes after two quiet seconds,
 or after 30 seconds of continuous writes. A successful capture restores audit batching.
+If the same audit ledger error comes back (0.21.1-sudo.13+: an unfinished attempt,
+a broken chain or head, or an unusable anchor), further change-triggered captures
+wait 60 seconds, then 120, doubling up to 30 minutes. The hourly capture still runs.
+A success, a different error, or a replaced anchor file ends the wait; other errors
+keep the schedule above. An unfinished attempt is retried once, a second later, in
+case its operation was still running, and waits 15 minutes before backing off, so a
+long prompt does not delay captures; a broken chain, head or anchor is not
+retried inside the capture. A failed capture contacts the mirror only to deliver
+a snapshot it lacks.
 
 The directory's parent must be owned by the executing user and not writable by
 others, and no other user may be able to replace any directory above it. A

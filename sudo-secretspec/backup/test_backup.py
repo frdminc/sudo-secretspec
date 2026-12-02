@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import select
 import shutil
 import signal
@@ -329,6 +330,47 @@ class CaptureTests(unittest.TestCase):
             watcher.close()
 
 
+class CaptureFailurePolicyTests(unittest.TestCase):
+    def test_audit_ledger_errors_are_persistent(self):
+        for code in ('AUDIT_CHAIN_INVALID', 'AUDIT_HEAD_INVALID', 'AUDIT_ANCHOR_INVALID',
+                     'AUDIT_ANCHOR_PREFIX_MISMATCH', 'AUDIT_ANCHOR_PARENT_UNPROTECTED',
+                     'AUDIT_ANCHOR_TOO_LARGE', 'VAULT_MISSING', 'VAULT_INCOMPLETE'):
+            self.assertTrue(backup.persistent_capture_error(code), code)
+
+    def test_changes_during_a_capture_are_transient(self):
+        for code in ('VAULT_CHANGED_DURING_CAPTURE', 'AUDIT_SNAPSHOT_MISMATCH',
+                     'CAPTURE_IMAGE_CHANGED', 'OperationalError', 'OUT_OF_MEMORY',
+                     'AUDIT_UNFINISHED_OPERATION', 'AUDIT_NEW_UNFINISHED_OPERATION'):
+            self.assertFalse(backup.persistent_capture_error(code), code)
+
+    def test_only_ledger_conditions_back_off(self):
+        for code in ('AUDIT_UNFINISHED_OPERATION', 'AUDIT_NEW_UNFINISHED_OPERATION',
+                     'AUDIT_CHAIN_INVALID', 'AUDIT_HEAD_INVALID', 'AUDIT_ANCHOR_INVALID'):
+            self.assertTrue(backup.ledger_capture_error(code), code)
+        for code in ('VAULT_CHANGED_DURING_CAPTURE', 'AUDIT_SNAPSHOT_MISMATCH', 'LOW_DISK_SPACE',
+                     'VAULT_MISSING', 'OperationalError', 'OUT_OF_MEMORY'):
+            self.assertFalse(backup.ledger_capture_error(code), code)
+
+    def test_every_audit_code_raised_by_capture_is_classified_on_purpose(self):
+        source = Path(backup.__file__).read_text()
+        raised = set(re.findall(r"BackupError\('(AUDIT_[A-Z_]+)'", source))
+        # Not raised by capture: a transient mismatch, and the offline recovery tool.
+        other = {'AUDIT_SNAPSHOT_MISMATCH', 'AUDIT_CHANGED_DURING_ANCHOR'}
+        for code in raised - other:
+            self.assertTrue(backup.persistent_capture_error(code)
+                            or code in backup.IN_FLIGHT_CAPTURE_ERRORS, code)
+
+    def test_backoff_starts_at_the_second_identical_failure_and_is_capped(self):
+        self.assertEqual([backup.capture_backoff(n) for n in range(0, 9)],
+                         [0, 0, 60, 120, 240, 480, 960, 1800, 1800])
+        self.assertEqual(backup.capture_backoff(10 ** 6), backup.CAPTURE_BACKOFF_CAP_SECONDS)
+
+    def test_anchor_stamp_tolerates_a_missing_or_malformed_setting(self):
+        for cfg in ({}, {'audit_anchor': None}, {'audit_anchor': ''}, {'audit_anchor': '/nonexistent/a'},
+                    {'audit_anchor': 'a\0b'}, {'audit_anchor': 7}):
+            self.assertIsNone(backup.anchor_stamp(cfg), cfg)
+
+
 @unittest.skipUnless(shutil.which('age') and shutil.which('age-keygen'), 'age executables required')
 class EncryptionHistoryTests(CaptureTests):
     def setUp(self):
@@ -449,6 +491,67 @@ class EncryptionHistoryTests(CaptureTests):
         self.assertEqual(self.b.status['mirror_error'], 'MIRROR_FAILED')
         self.assertEqual(self.b.mirror_head(), other_root)
         self.assertEqual(self.b.status['commit'], local_head)
+
+    def test_unfinished_audit_attempt_is_retried_once_within_a_capture(self):
+        self.assertTrue(self.b.once())
+        append_event(self.vault / 'broker-audit.sqlite3', 'attempt', str(uuid.uuid4()))
+        with patch.object(backup, 'restricted_capture', wraps=backup.restricted_capture) as capture, \
+                patch.object(backup.time, 'sleep') as sleep:
+            self.assertFalse(self.b.once())
+        self.assertEqual(capture.call_count, 2)
+        sleep.assert_called_once_with(1)
+        self.assertTrue(self.b.capture_attempted)
+        self.assertEqual(self.b.capture_failure, 'AUDIT_UNFINISHED_OPERATION')
+        self.assertEqual(self.b.status['capture_error'], 'AUDIT_UNFINISHED_OPERATION')
+
+    def test_operation_finishing_during_the_retry_delay_is_not_a_failure(self):
+        self.assertTrue(self.b.once())
+        ledger = self.vault / 'broker-audit.sqlite3'
+        in_flight = str(uuid.uuid4())
+        append_event(ledger, 'attempt', in_flight)
+        with patch.object(backup.time, 'sleep',
+                          side_effect=lambda seconds: append_event(ledger, 'success', in_flight)):
+            self.assertTrue(self.b.once())
+        self.assertIsNone(self.b.capture_failure)
+        self.assertIsNone(self.b.status['capture_error'])
+
+    def test_change_during_capture_is_still_retried(self):
+        error = backup.BackupError('VAULT_CHANGED_DURING_CAPTURE')
+        with patch.object(backup, 'restricted_capture', side_effect=error) as capture, \
+                patch.object(backup.time, 'sleep'):
+            self.assertFalse(self.b.once())
+        self.assertEqual(capture.call_count, 3)
+        self.assertEqual(self.b.capture_failure, 'VAULT_CHANGED_DURING_CAPTURE')
+
+    def test_success_and_busy_lock_report_no_failure(self):
+        self.assertTrue(self.b.once())
+        self.assertTrue(self.b.capture_attempted)
+        self.assertIsNone(self.b.capture_failure)
+        with open(self.b.state / 'backup.lock', 'a') as lock:
+            backup.fcntl.flock(lock, backup.fcntl.LOCK_EX | backup.fcntl.LOCK_NB)
+            self.assertFalse(self.b.once())
+        self.assertFalse(self.b.capture_attempted)
+        self.assertIsNone(self.b.capture_failure)
+
+    def test_failed_capture_does_not_contact_a_current_mirror(self):
+        self.assertTrue(self.b.once())
+        self.assertEqual(self.b.status['mirrored_commit'], self.b.status['commit'])
+        append_event(self.vault / 'broker-audit.sqlite3', 'attempt', str(uuid.uuid4()))
+        with patch.object(self.b, 'git_run', wraps=self.b.git_run) as git:
+            self.assertFalse(self.b.once())
+        self.assertFalse(any(call.args[0] in ('ls-remote', 'push') for call in git.call_args_list))
+
+    def test_failed_capture_still_delivers_a_snapshot_the_mirror_lacks(self):
+        with patch.dict(self.cfg, remote=None):
+            self.assertTrue(self.b.once())
+        commit = self.b.status['commit']
+        self.assertNotEqual(self.b.status.get('mirrored_commit'), commit)
+        append_event(self.vault / 'broker-audit.sqlite3', 'attempt', str(uuid.uuid4()))
+        self.b.cfg['remote'] = str(self.remote)
+        self.b.init_repo()
+        self.assertFalse(self.b.once())
+        self.assertEqual(self.b.status['capture_error'], 'AUDIT_UNFINISHED_OPERATION')
+        self.assertEqual(self.b.status['mirrored_commit'], commit)
 
     def test_missing_vault_preserves_last_good_history(self):
         self.assertTrue(self.b.once())
