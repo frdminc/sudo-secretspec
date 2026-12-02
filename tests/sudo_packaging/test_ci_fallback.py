@@ -87,7 +87,11 @@ def guard(tmp_path, responses=None, **env):
 
 def gh_calls(tmp_path):
     log = tmp_path / "gh.log"
-    return [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
+    return (
+        [json.loads(line) for line in log.read_text().splitlines()]
+        if log.exists()
+        else []
+    )
 
 
 def commit(*parents):
@@ -140,7 +144,8 @@ def test_accepted_fallback(tmp_path):
 
 
 @pytest.mark.parametrize(
-    "name", ["EXPECTED_SHA", "RUNNER_LABEL", "TIMEOUT_MINUTES", "FALLBACK_JOB", "SOURCE_SHA"]
+    "name",
+    ["EXPECTED_SHA", "RUNNER_LABEL", "TIMEOUT_MINUTES", "FALLBACK_JOB", "SOURCE_SHA"],
 )
 def test_one_input_alone_is_refused(tmp_path, name):
     inputs = {**FALLBACK, "SOURCE_SHA": MERGE}
@@ -201,7 +206,11 @@ def test_refused_fallback_selects_nothing(tmp_path, change):
 
 @pytest.mark.parametrize(
     "others",
-    [[], [pull(state="closed")], [pull(merge_commit_sha=BASE), pull(head={"sha": BASE, "repo": None})]],
+    [
+        [],
+        [pull(state="closed")],
+        [pull(merge_commit_sha=BASE), pull(head={"sha": BASE, "repo": None})],
+    ],
 )
 def test_accepted_source_commit(tmp_path, others):
     responses = {COMMIT_PATH: commit(BASE, SHA), PULLS_PATH: [*others, pull()]}
@@ -219,8 +228,14 @@ def test_accepted_source_commit(tmp_path, others):
     [
         pytest.param({PULLS_PATH: [pull()]}, id="commit-api-fails"),
         pytest.param({COMMIT_PATH: commit(BASE, SHA)}, id="pulls-api-fails"),
-        pytest.param({COMMIT_PATH: {"message": "no"}, PULLS_PATH: [pull()]}, id="commit-unreadable"),
-        pytest.param({COMMIT_PATH: commit(BASE, SHA), PULLS_PATH: {"message": "no"}}, id="pulls-unreadable"),
+        pytest.param(
+            {COMMIT_PATH: {"message": "no"}, PULLS_PATH: [pull()]},
+            id="commit-unreadable",
+        ),
+        pytest.param(
+            {COMMIT_PATH: commit(BASE, SHA), PULLS_PATH: {"message": "no"}},
+            id="pulls-unreadable",
+        ),
         *[
             pytest.param({COMMIT_PATH: commit(*parents), PULLS_PATH: [pull()]}, id=name)
             for name, parents in [
@@ -237,12 +252,18 @@ def test_accepted_source_commit(tmp_path, others):
                 ("no-pull-request", []),
                 ("closed", [pull(state="closed")]),
                 ("head-moved", [pull(head={"sha": BASE, "repo": {"full_name": REPO}})]),
-                ("fork-head", [pull(head={"sha": SHA, "repo": {"full_name": "other/repo"}})]),
+                (
+                    "fork-head",
+                    [pull(head={"sha": SHA, "repo": {"full_name": "other/repo"}})],
+                ),
                 ("deleted-head", [pull(head={"sha": SHA, "repo": None})]),
                 ("other-base", [pull(base={"repo": {"full_name": "upstream/repo"}})]),
                 ("other-merge", [pull(merge_commit_sha=BASE)]),
                 ("no-merge", [pull(merge_commit_sha=None)]),
-                ("split-across-two", [pull(merge_commit_sha=BASE), pull(state="closed")]),
+                (
+                    "split-across-two",
+                    [pull(merge_commit_sha=BASE), pull(state="closed")],
+                ),
             ]
         ],
     ],
@@ -281,8 +302,20 @@ def test_source_commit_refused_before_any_api_call(tmp_path, change):
 
 def git(repo, *args):
     return subprocess.run(
-        ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@example.invalid",
-         "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null", *args],
+        [
+            "git",
+            "-C",
+            str(repo),
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+            *args,
+        ],
         check=True,
         capture_output=True,
         text=True,
@@ -311,14 +344,22 @@ def needed(tmp_path, changes, moves=()):
     git(repo, "commit", "-q", "--allow-empty", "-m", "head")
     head = git(repo, "rev-parse", "HEAD")
     return subprocess.run(
-        ["bash", str(NEEDED), base, head], cwd=repo, check=True, capture_output=True, text=True
+        ["bash", str(NEEDED), base, head],
+        cwd=repo,
+        check=True,
+        capture_output=True,
+        text=True,
     ).stdout.strip()
 
 
 @pytest.mark.parametrize(
     "changes",
     [
-        ["CHANGELOG.md", "skills/secretspec/scripts/a.py", "tests/sudo_postinstall/test_a.py"],
+        [
+            "CHANGELOG.md",
+            "skills/secretspec/scripts/a.py",
+            "tests/sudo_postinstall/test_a.py",
+        ],
         ["packaging/release.py", "justfile", ".github/workflows/sudo-release.yml"],
         ["sudo-secretspec-cli/src/main.rs", "nix/module.nix"],
         ["docs/a name with spaces.ts"],
@@ -359,8 +400,15 @@ def test_move_into_skipped_directory_keeps_macos(tmp_path):
 
 def test_macos_kept_when_diff_fails(tmp_path):
     done = subprocess.run(
-        ["bash", str(NEEDED), "0" * 40, "1" * 40], check=False, cwd=tmp_path, capture_output=True, text=True,
-        env={"PATH": os.environ["PATH"], "GIT_CEILING_DIRECTORIES": str(tmp_path.parent)},
+        ["bash", str(NEEDED), "0" * 40, "1" * 40],
+        check=False,
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        env={
+            "PATH": os.environ["PATH"],
+            "GIT_CEILING_DIRECTORIES": str(tmp_path.parent),
+        },
     )
     assert done.returncode == 0
     assert done.stdout.strip() == "true"
@@ -377,7 +425,9 @@ def workflow(name):
 def job_blocks(text):
     # Every two-space key under jobs: starts a job, however it is spelled.
     body = text.split("\njobs:\n", 1)[1]
-    parts = re.split(r"^  ([^\s#][^\n]*?):[ \t]*(?:#[^\n]*)?\n", body, flags=re.MULTILINE)
+    parts = re.split(
+        r"^  ([^\s#][^\n]*?):[ \t]*(?:#[^\n]*)?\n", body, flags=re.MULTILINE
+    )
     return dict(zip(parts[1::2], parts[2::2]))
 
 
@@ -405,7 +455,9 @@ def test_fallback_job_and_source_wiring(name):
     # Only the fallback job tests the proven merge; the guard keeps the dispatched ref.
     ref = f"ref: ${{{{ needs.{guard_job}.outputs.source || github.sha }}}}"
     assert re.findall(r"^\s*(ref: .+)$", text, re.MULTILINE) == [ref]
-    first_step = re.split(r"\n *- ", jobs[fallback_job].split("uses: actions/checkout@", 1)[1])[0]
+    first_step = re.split(
+        r"\n *- ", jobs[fallback_job].split("uses: actions/checkout@", 1)[1]
+    )[0]
     assert ref in first_step
     # Reusable-workflow callers grant contents: read, so nothing more may be asked.
     assert text.count("permissions:") == 1
@@ -469,7 +521,11 @@ def test_fallback_job_has_one_repository_wide_slot(name):
     text = workflow(name)
     block = job_blocks(text)[fallback_job]
     runner = f"needs.{guard_job}.outputs.runner"
-    assert re.search(rf"^    runs-on: \$\{{\{{ {re.escape(runner)} \|\| [^}}]+\}}\}}$", block, re.MULTILINE)
+    assert re.search(
+        rf"^    runs-on: \$\{{\{{ {re.escape(runner)} \|\| [^}}]+\}}\}}$",
+        block,
+        re.MULTILINE,
+    )
     found = re.findall(r"^    concurrency:\n((?:      .*\n)+)", block, re.MULTILINE)
     fixed = f"'warp-macos-fallback-{job_id}'"
     own = f"format('hosted-{job_id}-{{0}}-{{1}}', github.run_id, strategy.job-index)"
@@ -499,16 +555,32 @@ def test_only_the_three_test_workflows_accept_a_runner():
 @pytest.mark.parametrize(
     "name",
     [
-        "dotnet-package.yml", "ffi-build.yml", "go-embed.yml", "jvm-package.yml", "node-addon.yml",
-        "php-ext.yml", "python-wheels.yml", "ruby-gems.yml", "swift-package.yml", "sdks.yml",
-        "test.yml", "test-boundary.yml",
+        "dotnet-package.yml",
+        "ffi-build.yml",
+        "go-embed.yml",
+        "jvm-package.yml",
+        "node-addon.yml",
+        "php-ext.yml",
+        "python-wheels.yml",
+        "ruby-gems.yml",
+        "swift-package.yml",
+        "sdks.yml",
+        "test.yml",
+        "test-boundary.yml",
     ],
 )
 def test_only_pull_request_runs_are_cancelled(name):
     text = workflow(name)
-    block = re.search(r"^concurrency:\n  group: (.+)\n  cancel-in-progress: (.+)\n", text, re.MULTILINE)
+    block = re.search(
+        r"^concurrency:\n  group: (.+)\n  cancel-in-progress: (.+)\n",
+        text,
+        re.MULTILINE,
+    )
     assert block, name
-    assert "github.event_name == 'pull_request' && github.event.pull_request.number || github.run_id" in block[1]
+    assert (
+        "github.event_name == 'pull_request' && github.event.pull_request.number || github.run_id"
+        in block[1]
+    )
     assert block[2] == "${{ github.event_name == 'pull_request' }}"
     # Only the workflows with a fallback job separate their groups by it.
     assert block[1].endswith("-${{ inputs.fallback_job }}") == (name in ELIGIBLE)
@@ -526,7 +598,10 @@ def lifecycle_rows(tmp_path, fallback_runner):
         re.MULTILINE,
     )
     assert found
-    script = "".join(line[10:] if line.strip() else "\n" for line in found[1].splitlines(keepends=True))
+    script = "".join(
+        line[10:] if line.strip() else "\n"
+        for line in found[1].splitlines(keepends=True)
+    )
     out = tmp_path / "out"
     out.write_text("")
     done = subprocess.run(
@@ -543,7 +618,7 @@ def lifecycle_rows(tmp_path, fallback_runner):
     assert done.returncode == 0, done.stderr
     lines = out.read_text().splitlines()
     assert len(lines) == 1 and lines[0].startswith("rows=")
-    return json.loads(lines[0][len("rows="):])
+    return json.loads(lines[0][len("rows=") :])
 
 
 def test_lifecycle_rows_are_the_hosted_matrix_unless_a_fallback_runs(tmp_path):
@@ -584,13 +659,21 @@ def test_lifecycle_matrix_comes_only_from_the_guard():
     assert "rows: ${{ steps.rows.outputs.rows }}" in job_blocks(text)["guard"]
     # Hosted values are PR 21's: the matrix runner and a 45 minute limit.
     assert "    runs-on: ${{ needs.guard.outputs.runner || matrix.runner }}\n" in block
-    assert "    timeout-minutes: ${{ fromJSON(needs.guard.outputs.minutes || '45') }}\n" in block
-    assert "    name: install to purge (${{ matrix.os }})${{ needs.guard.outputs.runner && ' [warp fallback]' || '' }}\n" in block
+    assert (
+        "    timeout-minutes: ${{ fromJSON(needs.guard.outputs.minutes || '45') }}\n"
+        in block
+    )
+    assert (
+        "    name: install to purge (${{ matrix.os }})${{ needs.guard.outputs.runner && ' [warp fallback]' || '' }}\n"
+        in block
+    )
 
 
 def test_a_fallback_run_never_writes_the_rust_cache():
     block = job_blocks(workflow("test-boundary.yml"))["lifecycle"]
-    found = re.findall(r"uses: Swatinem/rust-cache@[0-9a-f]{40}.*\n((?:        .*\n)+)", block)
+    found = re.findall(
+        r"uses: Swatinem/rust-cache@[0-9a-f]{40}.*\n((?:        .*\n)+)", block
+    )
     assert len(found) == 1
     assert "          save-if: ${{ !needs.guard.outputs.runner }}\n" in found[0]
 
@@ -607,7 +690,13 @@ def test_the_rows_step_reads_the_guards_accepted_runner_and_nothing_else():
     # The runner is what the guard script accepted, never a raw input, and the
     # rows step comes after the guard so it can read that output.
     assert "        run: bash scripts/ci-fallback-guard.sh\n" in by_id["fallback"]
-    env = re.search(r"^        env:\n((?:          .*\n)+)", by_id["rows"], re.MULTILINE)
-    assert env and env[1] == "          FALLBACK_RUNNER: ${{ steps.fallback.outputs.runner }}\n"
+    env = re.search(
+        r"^        env:\n((?:          .*\n)+)", by_id["rows"], re.MULTILINE
+    )
+    assert (
+        env
+        and env[1]
+        == "          FALLBACK_RUNNER: ${{ steps.fallback.outputs.runner }}\n"
+    )
     assert "inputs." not in by_id["rows"]
     assert guard_block.index("id: fallback") < guard_block.index("id: rows")
