@@ -161,6 +161,9 @@ jobs:
           "$RUNNER_TEMP/venv/bin/pip" install --quiet --require-hashes --no-deps \
             -r tests/sudo_postinstall/requirements-ci.txt
       - uses: Swatinem/rust-cache@c8037a86dde8214a8310e9f54a8fc61ab362aa31 # v2
+        with:
+          # A fallback run reads the cache and never writes one (.github/CI-FALLBACK.md).
+          save-if: ${{ !needs.guard.outputs.runner }}
       - name: Build the test-boundary binary
         run: cargo build --release --locked -p sudo-secretspec-cli --features test-boundary
       - name: Verify the release guard rejects the test-boundary binary

@@ -513,3 +513,83 @@ def test_only_pull_request_runs_are_cancelled(name):
     # Only the workflows with a fallback job separate their groups by it.
     assert block[1].endswith("-${{ inputs.fallback_job }}") == (name in ELIGIBLE)
     assert ("fallback_job" in block[1]) == (name in ELIGIBLE)
+
+
+def lifecycle_rows(tmp_path, fallback_runner):
+    """Run the guard's row-choosing step the way the workflow does and return its rows."""
+    if shutil.which("jq") is None:
+        pytest.skip("jq is not installed")
+    text = workflow("test-boundary.yml")
+    found = re.search(
+        r"^      - name: Choose lifecycle rows\n(?:        .*\n|\n)*?        run: \|\n((?:          .*\n|\n)+)",
+        text,
+        re.MULTILINE,
+    )
+    assert found
+    script = "".join(line[10:] if line.strip() else "\n" for line in found[1].splitlines(keepends=True))
+    out = tmp_path / "out"
+    out.write_text("")
+    done = subprocess.run(
+        ["bash", "-c", script],
+        env={
+            "PATH": os.environ["PATH"],
+            "GITHUB_OUTPUT": str(out),
+            "FALLBACK_RUNNER": fallback_runner,
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert done.returncode == 0, done.stderr
+    lines = out.read_text().splitlines()
+    assert len(lines) == 1 and lines[0].startswith("rows=")
+    return json.loads(lines[0][len("rows="):])
+
+
+def test_lifecycle_rows_are_the_hosted_matrix_unless_a_fallback_runs(tmp_path):
+    hosted = lifecycle_rows(tmp_path, "")
+    assert [(row["os"], row["runner"]) for row in hosted] == [
+        ("macos", "macos-latest"),
+        ("linux", "ubuntu-24.04"),
+        ("linux-sudo-rs", "ubuntu-26.04"),
+    ]
+    # A fallback run keeps the macOS row alone: Linux never runs on the paid runner.
+    fallback = lifecycle_rows(tmp_path, RUNNER)
+    assert fallback == hosted[:1]
+    assert fallback[0]["os"] == "macos"
+
+
+def test_every_lifecycle_row_has_every_key_the_steps_read(tmp_path):
+    text = workflow("test-boundary.yml")
+    used = set(re.findall(r"matrix\.([a-z_]+)", text))
+    assert used >= {"os", "runner", "sudo", "service_account", "sudoers", "production"}
+    for row in lifecycle_rows(tmp_path, ""):
+        assert used <= set(row), row["os"]
+        assert all(isinstance(row[key], str) and row[key] for key in used)
+
+
+def test_lifecycle_matrix_comes_only_from_the_guard():
+    text = workflow("test-boundary.yml")
+    block = job_blocks(text)["lifecycle"]
+    # A literal include row would be re-added to a filtered matrix, and a job-level
+    # `if` cannot read `matrix`, so the guard is the only filter.
+    assert re.search(
+        r"^      matrix:\n        include: \$\{\{ fromJSON\(needs\.guard\.outputs\.rows\) \}\}\n",
+        block,
+        re.MULTILINE,
+    )
+    assert "      fail-fast: false\n" in block
+    assert not re.search(r"^    if:", block, re.MULTILINE)
+    assert len(re.findall(r"^\s*os: ", text, re.MULTILINE)) == 0
+    assert "rows: ${{ steps.rows.outputs.rows }}" in job_blocks(text)["guard"]
+    # Hosted values are PR 21's: the matrix runner and a 45 minute limit.
+    assert "    runs-on: ${{ needs.guard.outputs.runner || matrix.runner }}\n" in block
+    assert "    timeout-minutes: ${{ fromJSON(needs.guard.outputs.minutes || '45') }}\n" in block
+    assert "    name: install to purge (${{ matrix.os }})${{ needs.guard.outputs.runner && ' [warp fallback]' || '' }}\n" in block
+
+
+def test_a_fallback_run_never_writes_the_rust_cache():
+    block = job_blocks(workflow("test-boundary.yml"))["lifecycle"]
+    found = re.findall(r"uses: Swatinem/rust-cache@[0-9a-f]{40}.*\n((?:        .*\n)+)", block)
+    assert len(found) == 1
+    assert "          save-if: ${{ !needs.guard.outputs.runner }}\n" in found[0]
