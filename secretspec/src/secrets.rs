@@ -8136,10 +8136,28 @@ impl Secrets {
         command: Vec<String>,
         config_env: ConfigEnv,
     ) -> Result<i32> {
+        self.run_command_with_overlay(command, config_env, None)
+    }
+
+    /// A trusted launcher supplies a complete scoped snapshot. Null entries
+    /// reserve declared names even when the broker supplies no value.
+    pub(crate) fn run_command_with_overlay(
+        &self,
+        command: Vec<String>,
+        config_env: ConfigEnv,
+        overlay: Option<BTreeMap<String, Option<SecretString>>>,
+    ) -> Result<i32> {
         if command.is_empty() {
             return Err(SecretSpecError::Io(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "No command specified. Usage: secretspec run -- <command> [args...]",
+            )));
+        }
+
+        if cfg!(not(unix)) && overlay.is_some() {
+            return Err(SecretSpecError::Io(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "Broker launch overlays require a Unix process environment",
             )));
         }
 
@@ -8149,24 +8167,87 @@ impl Secrets {
         // child's inherited stdin untouched.
         // `validation_result` owns the temp files for `as_path` secrets and
         // must stay alive until the child process has terminated.
-        let resolution = self
-            .validate_audited(false, Materialize::Run)
-            .and_then(|result| result.map_err(validation_failure))
-            .and_then(|mut validated| {
-                let matcher =
-                    crate::redaction::Matcher::new(std::mem::take(&mut validated.redactions))?;
-                let values = validated
-                    .resolved
-                    .secrets
-                    .iter()
-                    .map(|(key, secret)| {
-                        secret
-                            .try_as_env_value_for(key)
-                            .map(|value| (key.clone(), value.to_owned()))
-                    })
-                    .collect::<Result<Vec<_>>>()?;
-                Ok((validated, child_env_from(env::vars_os(), values), matcher))
-            });
+        let resolution = (|| {
+            if let Some(overlay) = &overlay {
+                let invalid_overlay = |message| {
+                    SecretSpecError::Io(io::Error::new(io::ErrorKind::InvalidInput, message))
+                };
+                if !Path::new(&command[0]).is_absolute() {
+                    return Err(invalid_overlay(
+                        "Broker launch overlays require an absolute target path".into(),
+                    ));
+                }
+                let affected = self
+                    .profile_secret_names_unscoped(None)?
+                    .into_iter()
+                    .chain(self.scope_excluded_names()?)
+                    .collect::<HashSet<_>>();
+                let overlap = overlay
+                    .keys()
+                    .filter(|name| affected.contains(*name))
+                    .map(String::as_str)
+                    .collect::<Vec<_>>();
+                if !overlap.is_empty() {
+                    return Err(invalid_overlay(format!(
+                        "Overlapping declared names: {}",
+                        overlap.join(", ")
+                    )));
+                }
+                for (name, value) in overlay {
+                    if name.is_empty() || name.contains(['=', '\0']) {
+                        return Err(invalid_overlay("Invalid broker environment name".into()));
+                    }
+                    if name == "PATH"
+                        || name.starts_with("LD_")
+                        || name.starts_with("DYLD_")
+                        || config_env.removed_names().contains(&name.as_str())
+                    {
+                        return Err(invalid_overlay(format!(
+                            "Broker snapshot contains a launch control name: {name}"
+                        )));
+                    }
+                    if env::var_os(name).is_some() {
+                        return Err(invalid_overlay(format!(
+                            "Broker name is already present in the resolver environment: {name}"
+                        )));
+                    }
+                    if value
+                        .as_ref()
+                        .is_some_and(|value| value.expose_secret().contains('\0'))
+                    {
+                        return Err(invalid_overlay(format!(
+                            "Broker value cannot be delivered as an environment variable: {name}"
+                        )));
+                    }
+                }
+            }
+
+            let mut validated = self
+                .validate_audited(false, Materialize::Run)?
+                .map_err(validation_failure)?;
+            if let Some(overlay) = &overlay {
+                validated
+                    .redactions
+                    .extend(overlay.values().filter_map(|value| {
+                        value
+                            .as_ref()
+                            .map(|value| SecretBytes::from_utf8(value.expose_secret()))
+                    }));
+            }
+            let matcher =
+                crate::redaction::Matcher::new(std::mem::take(&mut validated.redactions))?;
+            let values = validated
+                .resolved
+                .secrets
+                .iter()
+                .map(|(key, secret)| {
+                    secret
+                        .try_as_env_value_for(key)
+                        .map(|value| (key.clone(), value.to_owned()))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            Ok((validated, child_env_from(env::vars_os(), values), matcher))
+        })();
         let (validation_result, env_vars, matcher) = match resolution {
             Ok(v) => v,
             Err(e) => {
@@ -8216,6 +8297,12 @@ impl Secrets {
         let mut cmd = Command::new(&command[0]);
         cmd.args(&command[1..]);
         cmd.envs(&env_vars);
+        for (name, value) in overlay.iter().flatten() {
+            match value {
+                Some(value) => cmd.env(name, value.expose_secret()),
+                None => cmd.env_remove(name),
+            };
+        }
         // `env_remove` overrides inheritance, so a scope-excluded secret the
         // parent exported is unset in the child rather than merely left out of
         // the overlay. No-ops when no scope is active (`excluded` is empty).

@@ -6299,6 +6299,176 @@ BINARY = { description = "binary" }
     assert!(sink.is_empty(), "export must not emit anything on failure");
 }
 
+#[cfg(all(unix, feature = "sops"))]
+#[test]
+fn run_overlay_isolates_share_resolution_and_redacts_both_sources() {
+    use crate::secrets::ConfigEnv;
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::{Command, Stdio};
+
+    if let Some(root) = std::env::var_os("RUN_OVERLAY_FIXTURE").map(PathBuf::from) {
+        let config = Config::try_from(root.join("share/secretspec.toml").as_path()).unwrap();
+        let spec = Secrets::new(
+            config,
+            None,
+            Some(format!(
+                "sops://{}",
+                root.join("share/fixture.json").display()
+            )),
+            None,
+        );
+        let snapshot = [
+            (
+                "BROKER_FIXTURE".into(),
+                Some("synthetic-broker-value".into()),
+            ),
+            ("BROKER_EXCLUDED".into(), None),
+        ]
+        .into();
+        let status = spec
+            .run_command_with_overlay(
+                vec![
+                    "/bin/sh".into(),
+                    "-ec".into(),
+                    r#"read -r line
+[ "$line" = fixture-stdin ]
+[ "$1" = -- ]
+[ "$PWD" = "$RUN_OVERLAY_FIXTURE/app" ]
+[ "$BROKER_FIXTURE" = synthetic-broker-value ]
+[ -z "${BROKER_EXCLUDED+x}" ]
+[ "$(/bin/cat "$SHARE_FILE")" = synthetic-share-content ]
+printf '%s' "$SHARE_FILE" > "$RUN_OVERLAY_FIXTURE/lease-path"
+printf '%s:%s\n' "$BROKER_FIXTURE" "$(/bin/cat "$SHARE_FILE")"
+printf '%s:%s\n' "$BROKER_FIXTURE" "$(/bin/cat "$SHARE_FILE")" >&2
+exit 42"#
+                        .into(),
+                    "fixture-target".into(),
+                    "--".into(),
+                ],
+                ConfigEnv::Inherit,
+                Some(snapshot),
+            )
+            .unwrap();
+        assert_eq!(status, 42);
+        return;
+    }
+
+    let fixture = TempDir::new().unwrap();
+    let root = fixture.path().canonicalize().unwrap();
+    for dir in ["share", "app", "bin"] {
+        fs::create_dir(root.join(dir)).unwrap();
+    }
+    fs::write(root.join("share/fixture.json"), "{}").unwrap();
+    fs::write(
+        root.join("share/secretspec.toml"),
+        r#"[project]
+name = "fixture"
+revision = "1.0"
+[profiles.default]
+SHARE_FILE = { description = "Synthetic material", as_path = true }
+"#,
+    )
+    .unwrap();
+    let helper = root.join("bin/sops");
+    fs::write(
+        &helper,
+        r#"#!/bin/sh
+set -eu
+[ -z "${BROKER_FIXTURE+x}${BROKER_EXCLUDED+x}" ]
+[ "$SOPS_AGE_KEY_FILE" = "fixture-identity" ]
+printf invoked > "$RUN_OVERLAY_FIXTURE/provider-ran"
+printf '%s\n' '{"SHARE_FILE":"synthetic-share-content"}'
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&helper, fs::Permissions::from_mode(0o700)).unwrap();
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "tests::run_overlay_isolates_share_resolution_and_redacts_both_sources",
+            "--nocapture",
+        ])
+        .env_clear()
+        .env("PATH", root.join("bin"))
+        .env("HOME", &root)
+        .env("RUN_OVERLAY_FIXTURE", &root)
+        .env("SOPS_AGE_KEY_FILE", "fixture-identity")
+        .current_dir(root.join("app"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"fixture-stdin\n")
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(root.join("provider-ran").exists());
+    for stream in [output.stdout, output.stderr] {
+        let stream = String::from_utf8(stream).unwrap();
+        assert!(stream.contains("[REDACTED]:[REDACTED]"));
+        assert!(!stream.contains("synthetic-broker-value"));
+        assert!(!stream.contains("synthetic-share-content"));
+    }
+    let lease_path = fs::read_to_string(root.join("lease-path")).unwrap();
+    assert!(!Path::new(&lease_path).exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn run_overlay_refuses_missing_declarations_and_ambient_broker_values() {
+    use crate::secrets::ConfigEnv;
+
+    let _env = scrub_resolution_env();
+    let fixture = TempDir::new().unwrap();
+    let config = toml::from_str(
+        r#"[project]
+name = "fixture"
+revision = "1.0"
+[profiles.default]
+OPTIONAL_SHARE = { description = "Optional material", required = false }
+"#,
+    )
+    .unwrap();
+    let spec = Secrets::new(
+        config,
+        None,
+        Some(format!("file:{}", fixture.path().join("store").display())),
+        None,
+    );
+    let marker = fixture.path().join("target-ran");
+    let command = vec!["/usr/bin/touch".into(), marker.to_str().unwrap().into()];
+    let refused = |name, value| {
+        spec.run_command_with_overlay(
+            command.clone(),
+            ConfigEnv::Inherit,
+            Some([(name, value)].into()),
+        )
+        .unwrap_err()
+        .to_string()
+    };
+    let overlap = refused("OPTIONAL_SHARE".into(), None);
+    assert!(overlap.contains("Overlapping declared names: OPTIONAL_SHARE"));
+
+    let _stale = EnvVarGuard::set("BROKER_EXCLUDED", "synthetic-stale-value");
+    let ambient = refused("BROKER_EXCLUDED".into(), None);
+    assert!(ambient.contains("Broker name is already present"));
+    assert!(!ambient.contains("synthetic-stale-value"));
+    let launch_control = refused("LD_PRELOAD".into(), Some("synthetic-loader-value".into()));
+    assert!(launch_control.contains("Broker snapshot contains a launch control name"));
+    assert!(!launch_control.contains("synthetic-loader-value"));
+    assert!(!marker.exists());
+}
+
 #[cfg(unix)]
 #[test]
 fn test_run_cleans_up_as_path_temp_files() {
