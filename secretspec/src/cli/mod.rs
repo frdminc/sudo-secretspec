@@ -20,6 +20,8 @@ use std::sync::{Arc, Mutex};
 
 mod claude;
 mod completion;
+#[cfg(all(unix, feature = "broker-test-adapter"))]
+mod broker_snapshot;
 mod config_show;
 mod docker;
 mod git;
@@ -336,6 +338,10 @@ enum Commands {
         /// Child configuration overrides: inherit ambient values or clear them (0.22+)
         #[arg(long, value_enum, default_value = "inherit")]
         config_env: ConfigEnv,
+        /// Operator-owned fixture policy for the disposable broker.
+        #[cfg(all(unix, feature = "broker-test-adapter"))]
+        #[arg(long, hide = true)]
+        broker_test_policy: Option<std::path::PathBuf>,
         /// Command and arguments to run
         #[arg(trailing_var_arg = true, value_hint = ValueHint::CommandWithArguments, add = clap_complete::ArgValueCompleter::new(completion::RunCompleter))]
         command: Vec<String>,
@@ -1759,7 +1765,13 @@ pub fn main() -> Result<()> {
             profile,
             scope,
             config_env,
+            #[cfg(all(unix, feature = "broker-test-adapter"))]
+            broker_test_policy,
         } => {
+            #[cfg(all(unix, feature = "broker-test-adapter"))]
+            let snapshot = broker_test_policy
+                .map(|path| broker_snapshot::load(&path, command.first(), cli.reason.as_deref()))
+                .transpose()?;
             let mut app = load_secrets(&cli.file, &cli.reason, &caller)?;
             if let Some(p) = provider {
                 app.set_provider(p);
@@ -1768,6 +1780,11 @@ pub fn main() -> Result<()> {
                 app.set_profile(p);
             }
             apply_scope(&mut app, scope);
+            #[cfg(all(unix, feature = "broker-test-adapter"))]
+            if let Some(snapshot) = snapshot {
+                let status = app.run_with_test_snapshot(command, snapshot).into_diagnostic()?;
+                std::process::exit(status);
+            }
             app.run_with_config_env(command, config_env)
                 .into_diagnostic()
                 .wrap_err("Failed to run command")?;

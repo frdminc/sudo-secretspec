@@ -8139,6 +8139,16 @@ impl Secrets {
         self.run_command_with_overlay(command, config_env, None)
     }
 
+    #[cfg(all(unix, feature = "broker-test-adapter"))]
+    pub(crate) fn run_with_test_snapshot(
+        &self,
+        command: Vec<String>,
+        snapshot: BTreeMap<String, Option<SecretString>>,
+    ) -> Result<i32> {
+        self.ensure_reason_for(AuditAction::Run, None)?;
+        self.run_command_with_overlay(command, ConfigEnv::Clear, Some(snapshot))
+    }
+
     /// A trusted launcher supplies a complete scoped snapshot. Null entries
     /// reserve declared names even when the broker supplies no value.
     pub(crate) fn run_command_with_overlay(

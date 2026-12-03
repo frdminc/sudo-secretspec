@@ -126,6 +126,16 @@ enum Cmd {
         #[arg(long)]
         reason: String,
     },
+    #[cfg(feature = "test-boundary")]
+    #[command(hide = true)]
+    ScopedSnapshot {
+        #[arg(long, value_parser = sudo_secretspec_cli::broker::parse_scope)]
+        scope: String,
+        #[arg(long)]
+        reason: String,
+        #[arg(long)]
+        target: OsString,
+    },
     Run {
         /// Resolve only this scope from the protected manifest (0.21.1-sudo.8+).
         #[arg(long, value_parser = sudo_secretspec_cli::broker::parse_scope)]
@@ -391,6 +401,12 @@ fn main() {
             reason,
         } => lifecycle_restore(selector, name, &to, force, all, &reason),
         Cmd::Destroy { name, reason } => lifecycle_destroy(selector, &name, &reason),
+        #[cfg(feature = "test-boundary")]
+        Cmd::ScopedSnapshot { scope, reason, target } => {
+            let error = scoped_run_command(selector, &reason, Some(&scope), &target).exec();
+            eprintln!("cannot invoke broker: {error}");
+            std::process::exit(2);
+        }
         Cmd::Run {
             reason,
             scope,
@@ -1271,17 +1287,7 @@ fn run_target(selector: Option<&str>, reason: &str, scope: Option<&str>, command
         std::process::exit(2);
     }
 
-    let mut broker = pool_command(selector, "source-export", true);
-    broker
-        .arg("--client")
-        .arg(detect_client())
-        .arg("--reason-sha256")
-        .arg(reason_digest_or_exit(reason))
-        .arg("--command-basename")
-        .arg(sudo_secretspec_cli::audit::command_basename(&target[0]));
-    if let Some(scope) = scope {
-        broker.arg("--scope").arg(scope);
-    }
+    let mut broker = scoped_run_command(selector, reason, scope, &target[0]);
     let output = broker.output().unwrap_or_else(|e| {
         eprintln!("cannot invoke broker: {e}");
         std::process::exit(2);
@@ -1302,6 +1308,26 @@ fn run_target(selector: Option<&str>, reason: &str, scope: Option<&str>, command
     let err = cmd.exec();
     eprintln!("cannot exec target: {err}");
     std::process::exit(127);
+}
+
+fn scoped_run_command(
+    selector: Option<&str>,
+    reason: &str,
+    scope: Option<&str>,
+    target: &std::ffi::OsStr,
+) -> Command {
+    let mut broker = pool_command(selector, "source-export", true);
+    broker
+        .arg("--client")
+        .arg(detect_client())
+        .arg("--reason-sha256")
+        .arg(reason_digest_or_exit(reason))
+        .arg("--command-basename")
+        .arg(sudo_secretspec_cli::audit::command_basename(target));
+    if let Some(scope) = scope {
+        broker.arg("--scope").arg(scope);
+    }
+    broker
 }
 
 fn apply_run_environment(cmd: &mut Command, output: &[u8]) -> Result<(), serde_json::Error> {

@@ -119,6 +119,7 @@ windows-sys = { workspace = true, features = [
 ] }
 
 [features]
+broker-test-adapter = ["cli", "sops"]
 default = ["cli", "keyring", "kdbx", "keeper", "gcsm", "awssm", "awsps", "vault", "openbao", "bws", "akv", "aac", "infisical", "doppler", "bw", "age", "ejson", "scaleway", "sops", "kubernetes", "cloudflare", "setec", "sqlite"]
 cli = ["dep:clap_complete", "dep:clap_complete_nushell", "dep:is_executable", "dep:dunce"]
 keyring = ["dep:keyring", "dep:whoami", "dep:security-framework"]
