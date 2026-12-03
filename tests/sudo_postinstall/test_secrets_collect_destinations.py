@@ -206,7 +206,8 @@ class Fixture:
                     # getpass flushes typed-ahead input, so type only after the prompt shows.
                     if pending and pending[0][0].encode() in seen[mark:]:
                         mark = len(seen)
-                        os.write(master, pending.pop(0)[1])
+                        answer = pending.pop(0)[1]
+                        os.write(master, answer() if callable(answer) else answer)
                 elif proc.poll() is not None:
                     break
             rc = proc.wait(timeout=max(0.1, deadline - time.monotonic()))

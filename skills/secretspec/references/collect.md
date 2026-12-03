@@ -33,6 +33,68 @@ Always pass `--destination`. Omitting it stores to the managed broker (the
 behaviour of earlier releases), which is never a substitute for another target.
 A failed preflight or store stops there; no other destination is tried.
 
+### Guarded SOPS writes (0.21.1-sudo.13+, unreleased)
+
+Use guarded mode when you have independently authenticated the full public
+recipient list for one existing SOPS JSON file. Put one recipient on each line
+of an approvals file outside the share and any enclosing checkout. Keep the
+identity and SOPS executable outside that checkout too. Use the installed
+collector, a private file containing one native age identity, and a trusted
+static SOPS 3.13.3 binary for unprivileged x86-64 or arm64 Linux. Independently
+verify the binary’s SHA-256 before passing it to the collector. Guarded inputs
+must be regular files that other users cannot write or replace.
+
+For a neutral example, `/absolute/share/secretspec.toml` contains:
+
+```toml
+[project]
+name = "example"
+revision = "1.0"
+
+[providers]
+archive = "sops://encrypted/{project}.{profile}.json?sops_config=.sops.yaml"
+
+[profiles.staging]
+API_TOKEN = { description = "Service API token", providers = ["archive"] }
+```
+
+The share’s `.sops.yaml` contains one exact rule whose `age` entry is a
+single-quoted, comma-separated list of the full approved public recipients:
+
+```yaml
+creation_rules:
+  - path_regex: '^encrypted/example\.staging\.json$'
+    age: 'REPLACE_WITH_THE_APPROVED_PUBLIC_RECIPIENTS'
+```
+
+Bootstrap the encrypted file separately. With the file in place, run the
+collector from the operator’s terminal:
+
+```sh
+SOPS_AGE_KEY_FILE=/absolute/private/identity.txt \
+  python3 -I "$S" --destination sops --manifest /absolute/share/secretspec.toml \
+  --profile staging --provider archive --approved-recipients /absolute/private/approved.txt \
+  --sops-binary /absolute/tools/sops --sops-sha256 "$VERIFIED_SOPS_SHA256" \
+  --secret 'API_TOKEN=Service API token' --receipt /absolute/private/result.json
+```
+
+Add `--preflight` with a fresh receipt path to check without taking any input.
+Guarded mode accepts native X25519 and native hybrid post-quantum age, including
+mixed reader sets. It refuses plugins, SSH recipients, non-age key types,
+custom plaintext selectors, identity commands, filesystem aliases and other
+SOPS/age or loader environment overrides. Use direct profile declarations,
+one provider alias, and top-level credential names. Guarded clipboard,
+notification, macOS and dynamically linked SOPS are unavailable in this
+version. The regular collector retains its existing behavior.
+
+Each write checks the confirmed manifest, rule, approvals and ciphertext,
+rotates the data key in private staging, and sends the new value to SOPS on
+stdin. The collector checks freshly encrypted data and readers before
+atomically replacing the file. A concurrent guarded writer may be refused,
+and a stale confirmation requires a new collection. Serialize other edits
+to the share with collection. If a later credential fails, receipts still
+report earlier, fully published credentials individually.
+
 Every manifest, extended manifest, user configuration, broker settings file,
 SOPS rules file and existing encrypted file that the preflight consults must be
 read completely (at most 4,000,000 bytes of UTF-8) and, for configuration,

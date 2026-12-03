@@ -102,11 +102,13 @@ import hashlib
 import importlib.util
 import json
 import os
+from pathlib import Path
 import pwd
 import re
 import shutil
 import signal
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -638,6 +640,318 @@ class Destination(NamedTuple):
         if self.kind != "managed":
             d.update(manifest=self.manifest, profile=self.profile, provider=self.provider)
         return d
+
+
+def _guard_refused(message, code="guarded_sops_unverified"):
+    return PreflightError(message, code)
+
+
+def _guard_directory(path):
+    """Check replacement permissions up to the root, including on sticky directories."""
+    if path.resolve(strict=True) != path:
+        raise _guard_refused("Guarded paths must be absolute and cannot traverse symlinks.")
+    private = False
+    for directory in reversed((path, *path.parents)):
+        info = directory.stat()
+        if (not stat.S_ISDIR(info.st_mode) or info.st_uid not in (0, os.geteuid())
+                or (not private and info.st_mode & 0o022 and not info.st_mode & stat.S_ISVTX)):
+            raise _guard_refused("A guarded path has a directory another user can replace.")
+        if info.st_uid == os.geteuid() and not info.st_mode & 0o077:
+            private = True
+
+
+def _guard_read(path, label, *, private=False, limit=SETTINGS_LIMIT):
+    try:
+        _guard_directory(path.parent)
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        raise _guard_refused(f"The guarded {label} does not exist.") from None
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(stream.fileno())
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid not in (0, os.geteuid())
+                or info.st_mode & 0o022
+                or (private and (info.st_uid != os.geteuid() or info.st_mode & 0o077))):
+            raise _guard_refused(f"The {label} is not a trusted regular file.")
+        content = stream.read(limit + 1)
+    if len(content) > limit:
+        raise _guard_refused(f"The {label} exceeds the guarded size limit.")
+    return content
+
+
+def _guard_static_elf(binary):
+    """Qualify only native 64-bit ELF without a dynamic linker or dependency table."""
+    architectures = {"x86_64": 62, "aarch64": 183}
+    try:
+        header = struct.unpack_from("<16sHHIQQQIHHHHHH", binary)
+        offset, width, count = header[5], header[9], header[10]
+        return (binary.startswith(b"\x7fELF\x02\x01\x01") and header[1] == 2
+                and header[2] == architectures.get(os.uname().machine)
+                and width == 56 and 0 < count < 128 and offset >= 64
+                and offset + width * count <= len(binary)
+                and all(struct.unpack_from("<I", binary, pos)[0] not in (2, 3)
+                        for pos in range(offset, offset + width * count, width)))
+    except struct.error:
+        return False
+
+
+def _guard_recipients(entries):
+    for entry in entries:
+        if not isinstance(entry, str):
+            raise _guard_refused("Expected native X25519 or native hybrid age recipients.")
+        prefix, _, data = entry.rpartition("1")
+        length, padding = {"age": (58, 4), "age1pq": (1952, 2)}.get(prefix, (0, 0))
+        if (not length or len(data) != length or not _age_checksum_holds(entry)
+                or _BECH32.index(data[-7]) & ((1 << padding) - 1)):
+            raise _guard_refused("Expected native X25519 or native hybrid age recipients.")
+    if not entries or len(set(entries)) != len(entries):
+        raise _guard_refused("Expected a nonempty list of distinct approved recipients.")
+    return frozenset(entries)
+
+
+def _guard_json(source):
+    def unique(pairs):
+        result = dict(pairs)
+        if len(result) != len(pairs):
+            raise _guard_refused("Guarded SOPS JSON has a duplicate field.")
+        return result
+
+    return json.loads(source, object_pairs_hook=unique)
+
+
+def _guard_envelope(content):
+    document = _guard_json(content)
+    meta = document.get("sops") if isinstance(document, dict) else None
+    if not isinstance(meta, dict) or not isinstance(meta.get("age"), list):
+        raise _guard_refused("Expected an existing SOPS JSON envelope with age recipients.")
+    for field, value in meta.items():
+        if field in {"age", "mac", "lastmodified", "version"}:
+            continue
+        if field == "unencrypted_suffix" and value == "_unencrypted":
+            continue
+        if field in {"kms", "gcp_kms", "azure_kv", "hc_vault", "pgp"} and value == []:
+            continue
+        raise _guard_refused("Guarded SOPS does not support extra key types, key groups or selectors.")
+    entries = meta["age"]
+    if any(not isinstance(entry, dict) or set(entry) != {"recipient", "enc"}
+           or not isinstance(entry["enc"], str) or not entry["enc"] for entry in entries):
+        raise _guard_refused("Expected complete SOPS age wraps.")
+    return _guard_recipients([entry["recipient"] for entry in entries]), document
+
+
+def _guard_manifest(dest, manifest, names):
+    document = _parse_toml(dest.manifest, manifest.decode("utf-8"))
+    project = document.get("project")
+    if (set(document) != {"project", "providers", "profiles"} or not isinstance(project, dict)
+            or set(project) - {"name", "revision", "description"}
+            or not isinstance(project.get("name"), str) or not _PLAIN_NAME.fullmatch(project["name"])):
+        raise _guard_refused("Guarded SOPS requires a named project without extensions or overrides.")
+    providers, profiles = document["providers"], document["profiles"]
+    if not isinstance(providers, dict) or set(providers) != {dest.provider}:
+        raise _guard_refused("Guarded SOPS needs one direct provider alias.")
+    uri = providers[dest.provider]
+    if not isinstance(uri, str):
+        raise _guard_refused("Guarded SOPS needs a direct SOPS URI without cache or alias settings.")
+    path, _, query = uri.partition("?")
+    expanded = path.replace("{project}", project["name"]).replace("{profile}", dest.profile)
+    if (not re.fullmatch(r"sops://(?:[A-Za-z0-9_][A-Za-z0-9_-]*/)*[A-Za-z0-9_][A-Za-z0-9_.-]*\.json", expanded)
+            or query not in {"sops_config=.sops.yaml", "sops_config=.sops.yaml&format=json",
+                              "format=json&sops_config=.sops.yaml"}):
+        raise _guard_refused("Guarded SOPS needs a relative JSON URI with sops_config=.sops.yaml.")
+    selected = profiles.get(dest.profile) if isinstance(profiles, dict) else None
+    if not isinstance(selected, dict):
+        raise _guard_refused("Guarded SOPS needs the requested profile declared in the manifest.")
+    missing = []
+    for name in names:
+        if (not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name)
+                or name == "sops" or name.endswith("_unencrypted")):
+            raise _guard_refused("Guarded SOPS needs top-level encrypted credential names.")
+        secret = selected.get(name)
+        if (not isinstance(secret, dict) or set(secret) - {"description", "required", "providers"}
+                or secret.get("providers") != [dest.provider]):
+            missing.append(name)
+    if missing:
+        raise PreflightError("Requested names are not declared directly for the guarded alias: "
+                             + ", ".join(missing), "not_declared", tuple(missing))
+    return project["name"], uri, expanded.removeprefix("sops://")
+
+
+class _GuardedFiles(NamedTuple):
+    route: Route
+    manifest: bytes
+    rules: bytes
+    approvals: bytes
+    ciphertext: bytes
+    parent: tuple[int, int]
+
+
+class GuardedSops:
+    """One existing age-only SOPS JSON file and a confirmed input snapshot."""
+
+    def __init__(self, dest, args, names, resources):
+        self.dest = dest
+        self.names = names
+        self.manifest = Path(dest.manifest)
+        self.share = self.manifest.parent
+        checkout = next((parent for parent in (self.share, *self.share.parents)
+                         if (parent / ".git").exists()), self.share)
+        self.approval = Path(args.approved_recipients)
+        identity = Path(os.environ.get("SOPS_AGE_KEY_FILE", ""))
+        binary = Path(args.sops_binary)
+        if sys.platform != "linux" or os.geteuid() == 0:
+            raise _guard_refused("Guarded SOPS currently needs an unprivileged Linux process.")
+        if any((key.startswith("SOPS_") and key != "SOPS_AGE_KEY_FILE")
+               or key.startswith(("LD_", "DYLD_", "AGE_")) or key == "AGEDEBUG"
+               for key in os.environ):
+            raise _guard_refused("Clear SOPS, age and loader overrides except SOPS_AGE_KEY_FILE.")
+        for path in (self.approval, identity, binary):
+            if not path.is_absolute() or path.is_relative_to(checkout) or is_broker_path(str(path)):
+                raise _guard_refused("Keep the approvals, identity and SOPS binary at absolute paths outside the share.")
+        _guard_directory(Path("/tmp"))
+        private = Path(resources.enter_context(tempfile.TemporaryDirectory(prefix="secrets-collect-", dir="/tmp")))
+        key = _guard_read(identity, "age identity", private=True).decode("ascii")
+        records = [line for line in key.splitlines() if line and not line.startswith("#")]
+        if (len(records) != 1 or not re.fullmatch(r"AGE-SECRET-KEY-(?:PQ-)?1[0-9A-Z]+", records[0])
+                or not _age_checksum_holds(records[0].lower())):
+            raise _guard_refused("Guarded SOPS needs a private file with one native age identity.")
+        key_copy = private / "identity"
+        key_copy.touch(mode=0o600)
+        key_copy.write_text(records[0] + "\n", encoding="ascii")
+        raw = _guard_read(binary, "SOPS executable", limit=128 * 1024 * 1024)
+        if (hashlib.sha256(raw).hexdigest() != args.sops_sha256 or not _guard_static_elf(raw)):
+            raise _guard_refused("The SOPS executable digest or native static Linux format did not match.")
+        self.binary = private / "sops"
+        self.binary.write_bytes(raw)
+        self.binary.chmod(0o700)
+        self.env = {"HOME": str(private), "XDG_CONFIG_HOME": str(private), "PATH": str(private),
+                    "TMPDIR": str(private), "LC_ALL": "C", "SOPS_AGE_KEY_FILE": str(key_copy)}
+        version = self._sops("version", "--version", directory=private)
+        if version.splitlines()[:1] != [b"sops 3.13.3"]:
+            raise _guard_refused("Guarded mode is qualified for SOPS 3.13.3.")
+        self.expected = self._read()
+        with tempfile.TemporaryDirectory(dir=private) as temp:
+            stage, relative = self._stage(Path(temp), self.expected)
+            self._sops("decrypt", "--config", ".sops.yaml", "decrypt", relative, directory=stage, output=False)
+        self.recheck()
+
+    def _sops(self, operation, *args, directory, value=None, output=True):
+        proc = subprocess.run([self.binary, "--disable-version-check", *args], cwd=directory,
+                              env=self.env, input=value if value is not None else b"",
+                              stdout=subprocess.PIPE if output else subprocess.DEVNULL,
+                              stderr=subprocess.DEVNULL, timeout=30)
+        if proc.returncode:
+            raise _guard_refused(f"Guarded SOPS {operation} failed (exit {proc.returncode}).")
+        return proc.stdout
+
+    def _read(self):
+        if is_broker_path(str(self.manifest)):
+            raise _guard_refused("The guarded manifest reaches managed broker storage.", "broker_storage")
+        manifest = _guard_read(self.manifest, "manifest")
+        project, uri, relative = _guard_manifest(self.dest, manifest, self.names)
+        target, rules = self.share / relative, self.share / ".sops.yaml"
+        for path in (target, rules):
+            if is_broker_path(str(path)):
+                raise _guard_refused("The guarded route reaches managed broker storage.", "broker_storage")
+        approvals = _guard_read(self.approval, "approval list")
+        approved = _guard_recipients(approvals.decode("ascii").splitlines())
+        rule = _guard_read(rules, "exact-path rules")
+        lines = [line for line in rule.decode("ascii").splitlines()
+                 if line.strip() and not line.lstrip().startswith("#")]
+        exact = relative.replace(".", r"\.")
+        if (len(lines) != 3 or lines[:2] != ["creation_rules:", f"  - path_regex: '^{exact}$'"]):
+            raise _guard_refused("Guarded SOPS needs one exact-path age-only creation rule.")
+        age = re.fullmatch(r"    age: '([^']+)'", lines[2])
+        if not age or _guard_recipients([key.strip(" ") for key in age[1].split(",")]) != approved:
+            raise _guard_refused("The creation rule readers differ from the approved readers.")
+        ciphertext = _guard_read(target, "encrypted target")
+        readers, _ = _guard_envelope(ciphertext)
+        if readers != approved:
+            raise _guard_refused("The encrypted file readers differ from the approved readers.")
+        route = _route(self.dest, uri, hashlib.sha256(manifest).hexdigest(), project)
+        if route.target != str(target) or route.rules != str(rules) or not route.exists or route.overrides:
+            raise _guard_refused("The collector resolved a different or unsupported SOPS route.")
+        verified = tuple(sorted(approved))
+        route = route._replace(recipients=verified, existing=verified)
+        parent = target.parent.stat()
+        return _GuardedFiles(route, manifest, rule, approvals, ciphertext, (parent.st_dev, parent.st_ino))
+
+    def _stage(self, stage, snapshot):
+        relative = Path(snapshot.route.target).relative_to(self.share)
+        target = stage / relative
+        target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        target.touch(mode=0o600, exist_ok=False)
+        target.write_bytes(snapshot.ciphertext)
+        exact = relative.as_posix().replace(".", r"\.")
+        readers = ",".join(snapshot.approvals.decode("ascii").splitlines())
+        (stage / ".sops.yaml").write_text(f"creation_rules:\n  - path_regex: '^{exact}$'\n"
+                                         f"    age: '{readers}'\n", encoding="ascii")
+        return stage, relative
+
+    def recheck(self):
+        if self._read() != self.expected:
+            raise _guard_refused("The confirmed guarded inputs changed. Recheck them and start again.",
+                                 "guarded_sops_changed")
+        return self.expected.route
+
+    def lines(self):
+        route = self.expected.route
+        readers = self.expected.approvals.splitlines()
+        pq = sum(key.startswith(b"age1pq1") for key in readers)
+        return [f"Guarded encrypted file: {route.target}", f"Exact-path rule: {route.rules}",
+                f"Approved readers: {len(readers) - pq} X25519, {pq} native hybrid PQ."]
+
+    def store(self, name, value):
+        target = Path(self.expected.route.target)
+        published = False
+        try:
+            fd = os.open(target.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    raise _guard_refused("Another guarded writer holds the target lock.") from None
+                info = os.fstat(fd)
+                if (info.st_dev, info.st_ino) != self.expected.parent:
+                    raise _guard_refused("The guarded target directory changed.")
+                self.recheck()
+                approved = _guard_recipients(self.expected.approvals.decode("ascii").splitlines())
+                with tempfile.TemporaryDirectory(prefix=".secrets-collect-", dir=target.parent) as temp:
+                    stage, relative = self._stage(Path(temp), self.expected)
+                    staged = stage / relative
+                    # Rotate in private staging before handing the value to SOPS.
+                    # The replacement wraps use the approved age recipient strings.
+                    self._sops("rotation", "--config", ".sops.yaml", "rotate", "--in-place", relative,
+                               directory=stage, output=False)
+                    rotated, rotated_doc = _guard_envelope(_guard_read(staged, "rotated file"))
+                    old_wraps = {entry["enc"] for entry in _guard_json(self.expected.ciphertext)["sops"]["age"]}
+                    new_wraps = {entry["enc"] for entry in rotated_doc["sops"]["age"]}
+                    if rotated != approved or old_wraps & new_wraps:
+                        raise _guard_refused("Rotation did not replace all wraps for the approved readers.")
+                    self._sops("write", "--config", ".sops.yaml", "set", "--value-stdin", relative,
+                               f'["{name}"]', directory=stage, value=json.dumps(value).encode("utf-8"), output=False)
+                    content = _guard_read(staged, "staged write")
+                    readers, document = _guard_envelope(content)
+                    encrypted = document.get(name)
+                    if (readers != approved or document["sops"]["age"] != rotated_doc["sops"]["age"]
+                            or not isinstance(encrypted, str) or not encrypted.startswith("ENC[")):
+                        raise _guard_refused("The staged write failed its encryption or reader check.")
+                    clear = self._sops("staged recheck", "--config", ".sops.yaml", "decrypt", relative, directory=stage)
+                    decoded = _guard_json(clear)
+                    if not isinstance(decoded, dict) or decoded.get(name) != value:
+                        raise _guard_refused("The staged write did not verify.")
+                    staged.chmod(0o600)
+                    with staged.open("rb") as stream:
+                        os.fsync(stream.fileno())
+                    self.recheck()
+                    os.replace(staged, target.name, dst_dir_fd=fd)
+                    published = True
+                    os.fsync(fd)
+                    self.expected = self.expected._replace(ciphertext=content)
+            finally:
+                os.close(fd)
+        except (PreflightError, OSError, ValueError, subprocess.TimeoutExpired) as error:
+            detail = str(error) if isinstance(error, PreflightError) else "Guarded SOPS could not finish the write."
+            raise StoreError(detail, unknown=published) from None
+        return False
 
 
 class Receipt:
@@ -1265,6 +1579,13 @@ def send_notice(command: str, role: str, progress: Progress, reason: str) -> Non
 
 def refusal(a: argparse.Namespace, tty: bool) -> str | None:
     """Why the destination options are unusable, or None. Nothing has been read yet."""
+    guard_flags = (a.approved_recipients, a.sops_binary, a.sops_sha256)
+    if any(flag is not None for flag in guard_flags):
+        if not all(guard_flags) or a.destination != "sops":
+            return ("--approved-recipients, --sops-binary and --sops-sha256 must be used together "
+                    "with --destination sops")
+        if a.clipboard or a.notify_to or a.declare:
+            return "guarded SOPS supports hidden terminal input without clipboard, notification or declaration"
     extras = [flag for flag, given in (("--manifest", a.manifest), ("--profile", a.profile),
                                        ("--provider", a.provider), ("--preflight", a.preflight),
                                        ("--receipt", a.receipt)) if given is not None
@@ -1343,6 +1664,13 @@ def main() -> int:
     ap.add_argument("--provider", help="project or sops: the provider alias to write through")
     ap.add_argument("--preflight", action="store_true",
                     help="check the destination and names only; read no value or clipboard")
+    ap.add_argument("--approved-recipients", metavar="FILE",
+                    help="opt in to guarding an existing SOPS file with an independently verified "
+                         "public age recipient list outside the share")
+    ap.add_argument("--sops-binary", metavar="FILE",
+                    help="absolute path of the trusted static Linux SOPS executable for guarded mode")
+    ap.add_argument("--sops-sha256", metavar="HEX",
+                    help="independently verified SHA-256 of the guarded SOPS executable")
     ap.add_argument("--receipt", metavar="FILE",
                     help="write names and statuses to this new file (absolute path, in a "
                          "directory only you can write)")
@@ -1351,7 +1679,8 @@ def main() -> int:
     state: list[Progress] = []
     rc = 1
     try:
-        rc = _run(a, state)
+        with contextlib.ExitStack() as resources:
+            rc = _run(a, state, resources)
     except SystemExit as e:
         rc = e.code if isinstance(e.code, int) else 1
         if state and state[0].reason is None:
@@ -1392,7 +1721,7 @@ def main() -> int:
     return rc
 
 
-def _run(a: argparse.Namespace, state: list[Progress]) -> int:
+def _run(a: argparse.Namespace, state: list[Progress], resources: contextlib.ExitStack) -> int:
     tty = sys.stdin.isatty()
     why = refusal(a, tty)
     if why:
@@ -1456,11 +1785,19 @@ def _run(a: argparse.Namespace, state: list[Progress]) -> int:
         progress.notification = "skipped"
 
     route: "Route | None" = None
+    guarded = None
     if dest.explicit:
         print(f"Destination: {dest.describe()}")
         print(f"Names: {', '.join(names)}")
         try:
-            route = preflight(dest, names, a.reason, a.declare)
+            if a.approved_recipients:
+                try:
+                    guarded = GuardedSops(dest, a, names, resources)
+                    route = guarded.expected.route
+                except (OSError, ValueError, subprocess.TimeoutExpired):
+                    raise _guard_refused("Could not verify the guarded files, identity or SOPS executable.") from None
+            else:
+                route = preflight(dest, names, a.reason, a.declare)
         except KeyboardInterrupt:
             progress.outcome, progress.reason = "preflight_failed", "cancelled"
             print("\nAborted — nothing was read or stored.", file=sys.stderr)
@@ -1471,7 +1808,7 @@ def _run(a: argparse.Namespace, state: list[Progress]) -> int:
                 progress.status[name] = "not_declared"
             print(f"PREFLIGHT FAILED: {e}\nNothing was read or stored.", file=sys.stderr)
             return 1
-        for line in route.lines() if route else []:
+        for line in guarded.lines() if guarded else route.lines() if route else []:
             print(line)
         print("Preflight passed.")
         if a.preflight:
@@ -1524,7 +1861,7 @@ def _run(a: argparse.Namespace, state: list[Progress]) -> int:
             print(f"  ✓ {name} accepted\n")
 
         print(f"Ready to store in {dest.describe()}:")
-        for line in route.lines() if route else []:
+        for line in guarded.lines() if guarded else route.lines() if route else []:
             print(f"  {line}")
         for name, _ in collected:
             print(f"  {name}")
@@ -1550,7 +1887,13 @@ def _run(a: argparse.Namespace, state: list[Progress]) -> int:
 
         if route is not None:  # the configuration may have changed while values were entered
             try:
-                again = preflight(dest, names, a.reason, a.declare)
+                if guarded:
+                    try:
+                        again = guarded.recheck()
+                    except (OSError, ValueError):
+                        raise _guard_refused("Could not recheck the guarded inputs.") from None
+                else:
+                    again = preflight(dest, names, a.reason, a.declare)
             except PreflightError as e:
                 progress.reason = e.code
                 print(f"PREFLIGHT FAILED before storing: {e}\nNothing was stored.",
@@ -1577,7 +1920,8 @@ def _run(a: argparse.Namespace, state: list[Progress]) -> int:
                     send_notice(notifier, a.notify_to, progress, a.reason)
                 return 1
             try:
-                if store(name, value, a.reason, dest):
+                warning = guarded.store(name, value) if guarded else store(name, value, a.reason, dest)
+                if warning:
                     progress.warned.append(name)
                     print(f"  WARNING: the engine reported a warning after writing {name}; its "
                           "text is withheld. Verify the destination.", file=sys.stderr)
