@@ -105,6 +105,7 @@ import os
 from pathlib import Path
 import pwd
 import re
+import secrets
 import shutil
 import signal
 import stat
@@ -784,6 +785,18 @@ class _GuardedFiles(NamedTuple):
     parent: tuple[int, int]
 
 
+def _guard_independent_paths(share, paths):
+    share = share.resolve(strict=True)
+    checkouts = (share, *(parent for parent in share.parents if os.path.lexists(parent / ".git")))
+    for path in paths:
+        resolved = path.resolve(strict=True) if path.is_absolute() else path
+        if (not path.is_absolute()
+                or any(resolved.is_relative_to(root) or path.is_relative_to(root) for root in checkouts)
+                or is_broker_path(str(path))):
+            raise _guard_refused("Keep the approvals, identity and SOPS binary at absolute paths "
+                                 "outside the share and all enclosing checkouts.")
+
+
 class GuardedSops:
     """One existing age-only SOPS JSON file and a confirmed input snapshot."""
 
@@ -792,8 +805,6 @@ class GuardedSops:
         self.names = names
         self.manifest = Path(dest.manifest)
         self.share = self.manifest.parent
-        checkout = next((parent for parent in (self.share, *self.share.parents)
-                         if (parent / ".git").exists()), self.share)
         self.approval = Path(args.approved_recipients)
         identity = Path(os.environ.get("SOPS_AGE_KEY_FILE", ""))
         binary = Path(args.sops_binary)
@@ -803,9 +814,7 @@ class GuardedSops:
                or key.startswith(("LD_", "DYLD_", "AGE_")) or key == "AGEDEBUG"
                for key in os.environ):
             raise _guard_refused("Clear SOPS, age and loader overrides except SOPS_AGE_KEY_FILE.")
-        for path in (self.approval, identity, binary):
-            if not path.is_absolute() or path.is_relative_to(checkout) or is_broker_path(str(path)):
-                raise _guard_refused("Keep the approvals, identity and SOPS binary at absolute paths outside the share.")
+        _guard_independent_paths(self.share, (self.approval, identity, binary))
         _guard_directory(Path("/tmp"))
         private = Path(resources.enter_context(tempfile.TemporaryDirectory(prefix="secrets-collect-", dir="/tmp")))
         key = _guard_read(identity, "age identity", private=True).decode("ascii")
@@ -899,7 +908,7 @@ class GuardedSops:
         return [f"Guarded encrypted file: {route.target}", f"Exact-path rule: {route.rules}",
                 f"Approved readers: {len(readers) - pq} X25519, {pq} native hybrid PQ."]
 
-    def store(self, name, value):
+    def store(self, name, value, receipt=None):
         target = Path(self.expected.route.target)
         published = False
         try:
@@ -942,6 +951,8 @@ class GuardedSops:
                     with staged.open("rb") as stream:
                         os.fsync(stream.fileno())
                     self.recheck()
+                    if receipt:
+                        receipt.check_directory()
                     os.replace(staged, target.name, dst_dir_fd=fd)
                     published = True
                     os.fsync(fd)
@@ -992,15 +1003,18 @@ class Receipt:
     def _temp(self) -> str:
         fd, tmp = tempfile.mkstemp(prefix=".receipt-", dir=os.path.dirname(self.path))  # 0600
         try:
-            with os.fdopen(fd, "w", encoding="utf-8") as f:
-                json.dump(self.data, f, indent=2)
-                f.write("\n")
-                f.flush()
-                os.fsync(f.fileno())
+            self._write_temp(fd)
         except BaseException:
             os.unlink(tmp)
             raise
         return tmp
+
+    def _write_temp(self, fd):
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(self.data, f, indent=2)
+            f.write("\n")
+            f.flush()
+            os.fsync(f.fileno())
 
     def save(self) -> bool:
         """Replace the file durably; False (after a warning) when that could not be done."""
@@ -1021,6 +1035,86 @@ class Receipt:
             print(f"  WARNING: could not update the receipt ({type(e).__name__})", file=sys.stderr)
         else:
             self.failed = False
+        return not self.failed
+
+
+class GuardedReceipt(Receipt):
+    """Durable updates are relative to the originally verified directory."""
+
+    def __init__(self, path, data, directory):
+        super().__init__(path, data)
+        self.parent = Path(os.path.dirname(path))
+        self.name = os.path.basename(path)
+        self.directory = directory
+        self.last_trusted = []
+
+    @classmethod
+    def create(cls, path, data, resources):
+        if not os.path.isabs(path) or os.path.basename(path) in {"", ".", ".."}:
+            raise ValueError("--receipt needs an absolute path to a new file")
+        try:
+            parent = Path(os.path.dirname(path))
+            _guard_directory(parent)
+            directory = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            resources.callback(os.close, directory)
+            receipt = cls(path, data, directory)
+            receipt._commit(create=True)
+        except FileExistsError:
+            raise ValueError("the receipt file already exists; use a new path") from None
+        except (OSError, PreflightError):
+            raise ValueError("cannot pin a private, trusted guarded receipt directory") from None
+        return receipt
+
+    def check_directory(self):
+        if self.failed:
+            raise OSError("The guarded receipt directory is no longer trusted.")
+        try:
+            _guard_directory(self.parent)
+            pinned = os.fstat(self.directory)
+            current = self.parent.lstat()
+            if (pinned.st_uid == os.geteuid() and not pinned.st_mode & 0o022
+                    and (pinned.st_dev, pinned.st_ino) == (current.st_dev, current.st_ino)):
+                return
+        except (OSError, PreflightError):
+            pass
+        if self.last_trusted:
+            self._failed_update()
+        raise OSError("The guarded receipt directory is no longer trusted.")
+
+    def _commit(self, *, create=False):
+        self.check_directory()
+        temp = f".receipt-{secrets.token_hex(16)}"
+        fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=self.directory)
+        try:
+            self._write_temp(fd)
+            self.check_directory()
+            if create:
+                os.link(temp, self.name, src_dir_fd=self.directory, dst_dir_fd=self.directory,
+                        follow_symlinks=False)
+            else:
+                os.replace(temp, self.name, src_dir_fd=self.directory, dst_dir_fd=self.directory)
+                temp = None
+        finally:
+            if temp:
+                with contextlib.suppress(FileNotFoundError):
+                    os.unlink(temp, dir_fd=self.directory)
+        os.fsync(self.directory)
+        self.check_directory()
+        self.last_trusted = [(entry["name"], entry["status"]) for entry in self.data["secrets"]]
+
+    def _failed_update(self):
+        if not self.failed:
+            self.failed = True
+            statuses = ", ".join(f"{name}={status}" for name, status in self.last_trusted)
+            print("  WARNING: the guarded receipt could not be safely updated. "
+                  f"Last trusted receipt statuses: {statuses}.", file=sys.stderr)
+
+    def save(self):
+        if not self.failed:
+            try:
+                self._commit()
+            except OSError:
+                self._failed_update()
         return not self.failed
 
 
@@ -1678,9 +1772,9 @@ def main() -> int:
 
     state: list[Progress] = []
     rc = 1
+    resources = contextlib.ExitStack()
     try:
-        with contextlib.ExitStack() as resources:
-            rc = _run(a, state, resources)
+        rc = _run(a, state, resources)
     except SystemExit as e:
         rc = e.code if isinstance(e.code, int) else 1
         if state and state[0].reason is None:
@@ -1694,22 +1788,23 @@ def main() -> int:
             state[0].reason = "cancelled"
         print("\nInterrupted.", file=sys.stderr)
     finally:
-        # A person may already have copied the value when a run ends before reading it.
-        if (a.clipboard and rc != 0 and not (_clear_done or _clear_failed)
-                and not (state and state[0].reason == "validation_failed")):
+        with resources:
+            # A person may already have copied the value when a run ends before reading it.
+            if (a.clipboard and rc != 0 and not (_clear_done or _clear_failed)
+                    and not (state and state[0].reason == "validation_failed")):
+                if state:
+                    state[0].clipboard = "not_cleared"
+                print("The clipboard was NOT cleared and may still hold the copied value. If one was "
+                      f"copied, overwrite it now ({overwrite_hint()}).", file=sys.stderr)
             if state:
-                state[0].clipboard = "not_cleared"
-            print("The clipboard was NOT cleared and may still hold the copied value. If one was "
-                  f"copied, overwrite it now ({overwrite_hint()}).", file=sys.stderr)
-        if state:
-            progress = state[0]
-            old = signal.pthread_sigmask(signal.SIG_BLOCK, _CANCEL_SIGNALS)
-            try:
-                final = 3 if rc == 0 and _clear_failed else rc
-                progress.finish(final)
-                progress.save()
-            finally:
-                signal.pthread_sigmask(signal.SIG_SETMASK, old)
+                progress = state[0]
+                old = signal.pthread_sigmask(signal.SIG_BLOCK, _CANCEL_SIGNALS)
+                try:
+                    final = 3 if rc == 0 and _clear_failed else rc
+                    progress.finish(final)
+                    progress.save()
+                finally:
+                    signal.pthread_sigmask(signal.SIG_SETMASK, old)
     if rc == 0 and _clear_failed:
         what = "dry run, nothing stored" if a.dry_run else "stored"
         print(f"{what}, but the clipboard was NOT cleared: overwrite it yourself, exit 3",
@@ -1774,7 +1869,10 @@ def _run(a: argparse.Namespace, state: list[Progress], resources: contextlib.Exi
     progress = Progress(names, dest)
     if a.receipt:
         try:
-            progress.receipt = Receipt.create(a.receipt, progress.as_dict())
+            if a.approved_recipients:
+                progress.receipt = GuardedReceipt.create(a.receipt, progress.as_dict(), resources)
+            else:
+                progress.receipt = Receipt.create(a.receipt, progress.as_dict())
         except ValueError as e:
             print(f"refusing: {e}", file=sys.stderr)
             return 2
@@ -1815,7 +1913,9 @@ def _run(a: argparse.Namespace, state: list[Progress], resources: contextlib.Exi
             progress.outcome = "preflight_ok"
             return 0
     progress.phase = "collect"
-    progress.save()
+    if not progress.save() and guarded:
+        progress.reason = "receipt_failed"
+        return 1
 
     print(f"{len(specs)} value(s) to collect, stored in {dest.describe()}")
     if a.yes:
@@ -1920,7 +2020,8 @@ def _run(a: argparse.Namespace, state: list[Progress], resources: contextlib.Exi
                     send_notice(notifier, a.notify_to, progress, a.reason)
                 return 1
             try:
-                warning = guarded.store(name, value) if guarded else store(name, value, a.reason, dest)
+                warning = (guarded.store(name, value, progress.receipt) if guarded
+                           else store(name, value, a.reason, dest))
                 if warning:
                     progress.warned.append(name)
                     print(f"  WARNING: the engine reported a warning after writing {name}; its "
@@ -1938,9 +2039,13 @@ def _run(a: argparse.Namespace, state: list[Progress], resources: contextlib.Exi
                 return 1
             stored.append(name)
             progress.status[name] = "stored"
-            progress.save()
+            saved = progress.save()
             inflight = None
             print(f"  stored {name}")
+            if guarded and not saved:
+                progress.reason = "receipt_failed"
+                report_partial(stored, [n for n, _ in collected if n not in stored])
+                return 1
 
         notifying = True
         if a.notify_to:

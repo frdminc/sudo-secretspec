@@ -60,6 +60,79 @@ def test_guarded_manifest_starts_from_the_requested_project_profile_and_alias():
             collector._guard_manifest(destination, manifest.encode(), ["A"])
 
 
+@pytest.mark.parametrize("marker", ["directory", "gitfile"])
+def test_trusted_inputs_must_be_outside_every_enclosing_checkout(tmp_path, monkeypatch, marker):
+    outer = tmp_path / "checkout"
+    share = outer / "nested" / "share"
+    share.mkdir(parents=True)
+    (outer / ".git").mkdir()
+    nested_marker = share / ".git"
+    if marker == "gitfile":
+        nested_marker.write_text("gitdir: fixture/metadata\n")
+    else:
+        nested_marker.mkdir()
+    outside = tmp_path / "operator"
+    outside.mkdir()
+    independent = tuple(outside / name for name in ("approved", "identity", "sops"))
+    for path in independent:
+        path.write_text("disposable fixture\n")
+    monkeypatch.setattr(collector, "BROKER_CONFIGS", ())
+    collector._guard_independent_paths(share, independent)
+    for index, path in enumerate(independent):
+        inside = outer / path.name
+        inside.write_text("disposable checkout fixture\n")
+        link = outside / f"{path.name}-shortcut"
+        link.symlink_to(inside)
+        for candidate in (inside, link):
+            inputs = (*independent[:index], candidate, *independent[index + 1:])
+            with pytest.raises(collector.PreflightError, match="all enclosing checkouts"):
+                collector._guard_independent_paths(share, inputs)
+
+
+def test_guarded_receipt_refuses_a_symlinked_parent(tmp_path):
+    tmp_path = tmp_path.resolve()
+    parent = tmp_path / "private"
+    parent.mkdir(mode=0o700)
+    alias = tmp_path / "alias"
+    alias.symlink_to(parent, target_is_directory=True)
+    data = collector.Progress(["A"], collector.Destination("sops")).as_dict()
+    with contextlib.ExitStack() as resources, pytest.raises(ValueError, match="trusted guarded receipt"):
+        collector.GuardedReceipt.create(str(alias / "receipt.json"), data, resources)
+    assert not list(parent.iterdir())
+
+
+def test_guarded_receipt_pins_its_directory_and_reports_last_trusted_status(tmp_path, monkeypatch, capsys):
+    tmp_path = tmp_path.resolve()
+    parent = tmp_path / "private"
+    parent.mkdir(mode=0o700)
+    path = parent / "receipt.json"
+    state = collector.Progress(["A", "B"], collector.Destination("sops"))
+    with contextlib.ExitStack() as resources:
+        receipt = collector.GuardedReceipt.create(str(path), state.as_dict(), resources)
+        replace = os.replace
+        replacements = []
+
+        def observe(source, target, **options):
+            replacements.append((source, target, options))
+            return replace(source, target, **options)
+
+        monkeypatch.setattr(collector.os, "replace", observe)
+        state.receipt = receipt
+        state.status["A"] = "stored"
+        assert state.save()
+        [(temporary, filename, options)] = replacements
+        assert temporary.startswith(".receipt-") and filename == "receipt.json"
+        assert options == {"src_dir_fd": receipt.directory, "dst_dir_fd": receipt.directory}
+        original = path.read_bytes()
+        moved = parent.rename(tmp_path / "moved")
+        parent.mkdir(mode=0o700)
+        state.status["B"] = "unknown"
+        assert not state.save()
+        assert "Last trusted receipt statuses: A=stored, B=pending" in capsys.readouterr().err
+        assert not path.exists() and (moved / path.name).read_bytes() == original
+        assert len(replacements) == 1
+
+
 @pytest.fixture
 def guarded(tmp_path):
     if sys.platform != "linux" or os.geteuid() == 0:
@@ -218,6 +291,63 @@ def test_rechecks_the_confirmed_inputs_before_storing(guarded, change):
     assert_no_value(transcript)
     assert fx.read_receipt()["reason"] == "guarded_sops_changed"
     assert fx.target.read_bytes() == (before + b"\n" if change == "ciphertext" else before)
+
+
+def test_receipt_directory_change_stops_guarded_publication(guarded):
+    fx, setup, args, _ = guarded
+    original = setup((False,))
+    moved = fx.tmp / "relocated"
+    # Only the receipt directory moves; the approvals, binary and identity stay put.
+    receipt_parent = fx.tmp / "receipts"
+    receipt_parent.mkdir(mode=0o700)
+    fx.receipt = receipt_parent / "receipt.json"
+
+    def move_receipt_then_confirm():
+        receipt_parent.rename(moved)
+        receipt_parent.mkdir(mode=0o700)
+        return b"y\n"
+
+    rc, transcript = fx.type(args(*typed_args("A")), typed_answers("A", confirm=move_receipt_then_confirm))
+    assert rc == 1 and "Last trusted receipt statuses: A=pending" in transcript
+    assert "NOT storing A" in transcript
+    assert_no_value(transcript)
+    assert fx.target.read_bytes() == original
+    assert not fx.receipt.exists()
+    assert json.loads((moved / fx.receipt.name).read_bytes())["secrets"] == [{"name": "A", "status": "pending"}]
+
+
+def test_rechecks_the_pinned_receipt_after_staging(guarded, monkeypatch, capsys):
+    fx, setup, _, _ = guarded
+    original = setup((True,))
+    parent = fx.tmp / "receipts"
+    parent.mkdir(mode=0o700)
+    monkeypatch.setattr(collector, "BROKER_CONFIGS", ())
+    monkeypatch.setenv("SOPS_AGE_KEY_FILE", str(fx.identity))
+    dest = collector.Destination("sops", str(fx.manifest), "staging", "archive", True)
+    progress = collector.Progress(["A"], dest)
+    opts = SimpleNamespace(approved_recipients=fx.approval, sops_binary=fx.sops_path, sops_sha256=fx.digest)
+    with contextlib.ExitStack() as resources:
+        receipt = collector.GuardedReceipt.create(str(parent / "receipt.json"), progress.as_dict(), resources)
+        progress.receipt = receipt
+        progress.status["A"] = "unknown"
+        assert progress.save()
+        writer = collector.GuardedSops(dest, opts, ["A"], resources)
+        sops = writer._sops
+
+        def relocate_after_recheck(operation, *args, **kwargs):
+            result = sops(operation, *args, **kwargs)
+            if operation == "staged recheck":
+                parent.rename(fx.tmp / "relocated")
+                parent.mkdir(mode=0o700)
+            return result
+
+        monkeypatch.setattr(writer, "_sops", relocate_after_recheck)
+        with pytest.raises(collector.StoreError) as error:
+            writer.store("A", VALUES["A"], receipt)
+        assert not error.value.unknown and fx.target.read_bytes() == original
+        assert not progress.save()
+        assert "Last trusted receipt statuses: A=unknown" in capsys.readouterr().err
+        assert not list(parent.iterdir())
 
 
 def test_refused_staged_write_leaves_prior_publication_intact(guarded, monkeypatch):

@@ -37,8 +37,9 @@ A failed preflight or store stops there; no other destination is tried.
 
 Use guarded mode when you have independently authenticated the full public
 recipient list for one existing SOPS JSON file. Put one recipient on each line
-of an approvals file outside the share and any enclosing checkout. Keep the
-identity and SOPS executable outside that checkout too. Use the installed
+of an approvals file outside the share and every enclosing checkout, including
+outer checkouts around nested repositories or submodules. Keep the identity and
+SOPS executable outside those checkouts too. Use the installed
 collector, a private file containing one native age identity, and a trusted
 static SOPS 3.13.3 binary for unprivileged x86-64 or arm64 Linux. Independently
 verify the binary’s SHA-256 before passing it to the collector. Guarded inputs
@@ -94,6 +95,10 @@ atomically replacing the file. A concurrent guarded writer may be refused,
 and a stale confirmation requires a new collection. Serialize other edits
 to the share with collection. If a later credential fails, receipts still
 report earlier, fully published credentials individually.
+
+Put guarded receipts in a trusted, non-symlinked directory you own. The
+collector pins that directory for the run. If the receipt cannot be updated
+safely, collection stops and reports the last trusted per-secret statuses.
 
 Every manifest, extended manifest, user configuration, broker settings file,
 SOPS rules file and existing encrypted file that the preflight consults must be
