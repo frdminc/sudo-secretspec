@@ -1,11 +1,14 @@
 # Peer provider v1 specification
 
-**Status:** Phase 0 specification (accepted). Phase 1 core library and Phase 2
-CLI/endpoint/relays/packaging live in `secretspec-peer/`.
+**Status:** Phase 0–2 implemented in-tree (`secretspec-peer/`). Phase 3
+Plektra wiring landed on the pilot repo; human pilot drill remains a separate
+gate. Phase 4 harden/upstream prep: design proposals and backlog below;
+**format 1.0 is not frozen**.
 **Date:** 2026-12-04
 **Scope:** Shared, multi-writer secrets for this fork and for any SecretSpec
-≥0.21 client that can load an external provider. Not upstream product docs
-until Phase 4.
+≥0.21 client that can load an external provider. Upstream product docs and
+protocol extensions are proposed in Phase 4 design notes, not claimed as
+shipped upstream behavior.
 **Decision source:** long-term CRDT path consult (Project store
 `docs/long-term-crdt-path-consult.md`). Maintainer accepted the verdict.
 **Supersedes:** in-tree `peersqlite://` prototype
@@ -14,9 +17,11 @@ until Phase 4.
 
 This document is the Phase 0 gate: envelope, merge rules, membership and
 policy (including revoke races), crypto composition, relay layout, IPC
-mapping, CLI UX, threat model, test-vector plan, and fixed names. Format
-**1.0** freezes only after external review in Phase 4; until then the draft
-version is **0**.
+mapping, CLI UX, threat model, test-vector plan, and fixed names. Draft
+implementations write envelope format **0**. Format **1.0** freezes only when
+the criteria in [§15](#15-format-10-freeze-criteria-phase-4) are all met;
+until then do **not** claim a 1.0 freeze, rewrite foreign ops, or bump the
+revision prefix to `peer1:`.
 
 Private, single-writer secrets stay on the in-tree `sqlite:` provider. This
 spec covers the shared store only.
@@ -60,8 +65,9 @@ OPENAI_API_KEY = { description = "…", providers = ["team"] }
     rotation keys.
 - Shared secrets use **single-provider routes** (`providers = ["team"]`).
   SecretSpec chains warn and continue on provider errors; a conflict must fail
-  closed rather than fall through to a private copy. Phase 4 proposes an
-  upstream route option to make fail-closed explicit.
+  closed rather than fall through to a private copy. Phase 4 drafts an
+  upstream route option
+  ([`upstream-fail-closed-routes.md`](./upstream-fail-closed-routes.md)).
 
 `secretspec-peer` owns storage, encryption, membership, and synchronization.
 `secretspec` talks to it only over `secretspec.provider/1` (JSON-RPC 2.0 over
@@ -544,9 +550,11 @@ Errors (protocol kinds only; no backend remediation text in error messages):
 `client.credential` may unlock a passphrase-protected local identity when the
 client advertises that capability.
 
-Known UX limit (documented, Phase 4 upstream proposal): endpoints must not
-embed backend detail in errors, so `secretspec run` can only say "conflict".
-Authors use `secretspec-peer status` for sibling authors and clocks.
+Known UX limit: endpoints must not embed backend detail in errors, so
+`secretspec run` can only say "conflict". Authors use `secretspec-peer
+status` for sibling authors and clocks. Phase 4 drafts an additive upstream
+diagnostic capability
+([`upstream-provider-diagnostics.md`](./upstream-provider-diagnostics.md)).
 
 ---
 
@@ -607,7 +615,7 @@ membership, sync problems, and conflicts.
 | Shared passphrase forgery | Forbidden by §5.3. |
 | Timestamp / clock poisoning changes served value | HLC is not authority for conflict detection; causality is parent graphs. |
 | Revoke race applies a removed member's write | Quarantine (§6.4). |
-| Chain fall-through hides `conflict` | Single-provider routes; docs; Phase 4 upstream fail-closed option. |
+| Chain fall-through hides `conflict` | Single-provider routes; docs; Phase 4 upstream fail-closed proposal. |
 | Companion root broker loads peer code from Homebrew prefix | Peer stays out of process; broker does not dlopen peer; no privileged install edits by default. |
 | Git history retains ciphertext after revoke | Expected; rotation debt; prefer private relays. |
 | Item paths / frontiers visible on the relay | Accepted in v1 so every replica can enforce causality without decrypting (§4.2). A later revision may replace clear `item` with a keyed commitment if metadata privacy requires it; `parents` / `frontier` remain clear. |
@@ -698,7 +706,7 @@ Invalid inputs must not panic; they must not be accepted as verified ops.
 - Phase 2: `conformance/ipc` cases for the peer endpoint; scripted two-device
   + CI end-to-end gate from the consult.
 - Phase 3: Plektra pilot drills (real rotation + conflict).
-- Phase 4: external crypto review before format `1` freeze.
+- Phase 4: external crypto review before format `1` freeze; see §15–§16.
 
 ---
 
@@ -711,6 +719,10 @@ Invalid inputs must not panic; they must not be accepted as verified ops.
   directory claims; `setup` is explicit.
 - Companion broker stays on private `sqlite:` unless a future, separate
   decision introduces a root-owned peer claim for a concrete use case.
+- Windows: IPC already supports Windows; the no-`bundled` rule is macOS-
+  oriented, so a Windows package MAY link a bundled SQLite for
+  `secretspec-peer` when system SQLite is unavailable (Phase 4 backlog,
+  §16). Document the choice in the Windows install path when it ships.
 
 ---
 
@@ -719,12 +731,11 @@ Invalid inputs must not panic; they must not be accepted as verified ops.
 - [x] Decision recorded and accepted.
 - [x] PR #34 closed/parked; reference branch retained.
 - [x] This specification landed in-repo.
-- [ ] Maintainer sign-off on this PR.
+- [x] Maintainer sign-off (Phases 1–2 shipped on `sudo-main`).
 - [ ] A reviewer other than the author reads §4.2–§4.6 (clear causal
       metadata + key history), §5 (crypto composition), §6.4 (revoke races),
-      and §7.1 (atomic relay publish).
-
-Phase 1 starts only after those two remaining checks.
+      and §7.1 (atomic relay publish) — still required before format 1.0
+      (rolled into §15).
 
 ---
 
@@ -737,3 +748,51 @@ Phase 1 starts only after those two remaining checks.
 - Endpoint precedent: `privileged-endpoint-proto/`
 - Revision contract notes: `secret-revisions.md`
 - Fork packaging rules: `FORK-AI.md`, `AGENTS.md`
+- Phase 4 upstream drafts: [`upstream-provider-diagnostics.md`](./upstream-provider-diagnostics.md), [`upstream-fail-closed-routes.md`](./upstream-fail-closed-routes.md)
+
+---
+
+## 15. Format 1.0 freeze criteria (Phase 4)
+
+Envelope major version **1** and revision prefix `peer1:` are frozen only
+when **all** of the following are true. Meeting a subset is not a freeze.
+
+| # | Criterion | Notes |
+|---|---|---|
+| 1 | **External crypto / threat review** of §4–§5 and §10 by someone other than the primary implementer | Written findings retained; blocking issues fixed or explicitly accepted. |
+| 2 | **Human pilot complete** for the shared store (real rotations by ≥2 people, one conflict drill, CI consuming the store) | Phase 3 gate; tracked separately from this harden-docs PR. |
+| 3 | **Golden vectors and property tests** green on the format-0 implementation that will become 1 | Including revoke-race and concurrent put/put cases from §11. |
+| 4 | **No open format-breaking TODOs** in envelope, merge, or membership that the freeze would have to revise | Checkpoints (§16) may land after 1.0 only if they are additive under the versioning rules in §4.1. |
+
+**Explicit non-claims until then:**
+
+- Do not advertise "peer format 1.0" in release notes, Homebrew caveats, or
+  upstream issues.
+- Do not rewrite or re-sign foreign ops to bump `format`.
+- Draft ops continue to use `format = 0` and `peer0:` revisions.
+- Opening or merging upstream protocol issues is **not** a freeze by itself.
+
+Phase 4 "done" for the harden/upstream-prep workstream means: this section is
+in-repo, upstream proposal texts are ready, and remaining engineering backlog
+is listed in §16. External review completion and actual upstream PR creation
+may remain checklist items for a human with org auth.
+
+---
+
+## 16. Phase 4 backlog (post-prep engineering)
+
+Tracked here so harden work does not silently expand into implementation in
+the prep PR. Prefer separate PRs per item.
+
+| Item | Intent | Out of scope for prep |
+|---|---|---|
+| **Hardware-backed identities** | age plugins such as `age-plugin-se` / `age-plugin-yubikey` (already out of process) for device seal keys; keep Ed25519 authorship keys policy-compatible with hardware where practical | No plugin wiring in the prep PR |
+| **Admin-signed checkpoints / compaction** | `checkpoint` op kind (§4.3) so replicas can truncate verified prefix history without weakening membership or conflict detection | No compaction implementation until format review allows it |
+| **Optional direct transport** | SSH first (batch-mode, non-interactive) for op exchange between reachable hosts; **iroh later** as a byte pipe / rendezvous only — never as a store-and-forward substitute for `dir:`/`git:`, and not Holepunch/Keet for v1 | No iroh or Holepunch code in Phase 4 prep |
+| **Windows packaging note** | Document and, when demanded, ship a Windows `secretspec-peer` build that may `bundled` SQLite; IPC claim paths already defined upstream | No Windows CI job required solely by the prep docs |
+| **Upstream proposals** | Land texts: diagnostics + fail-closed routes; open cachix/secretspec issues/PRs when interactive auth allows | Prep ships docs only |
+| **Companion / broker** | Keep root broker on private `sqlite:`; reconsider a root-owned peer claim only for a concrete use case | No broker integration in prep |
+
+v1 relays remain dumb `dir:` and `git:` object stores of signed ciphertext.
+Direct transports, if added, carry the same `.op` envelopes and never replace
+causal merge in the local replica.
