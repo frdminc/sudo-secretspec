@@ -238,6 +238,8 @@ pub mod onepassword;
 pub mod openbao;
 pub mod pass;
 pub mod passbolt;
+#[cfg(feature = "sqlite")]
+pub mod peersqlite;
 pub mod protonpass;
 #[cfg(feature = "scaleway")]
 pub mod scaleway;
@@ -245,8 +247,6 @@ pub mod scaleway;
 pub mod setec;
 #[cfg(feature = "sops")]
 pub mod sops;
-#[cfg(feature = "sqlite")]
-pub mod peersqlite;
 #[cfg(feature = "sqlite")]
 pub mod sqlite;
 pub mod systemd_credential;

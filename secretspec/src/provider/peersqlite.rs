@@ -330,9 +330,8 @@ impl PeerSqliteProvider {
             site
         };
 
-        tx.commit().map_err(|e| {
-            operation_error(format!("failed to commit peersqlite metadata: {e}"))
-        })?;
+        tx.commit()
+            .map_err(|e| operation_error(format!("failed to commit peersqlite metadata: {e}")))?;
         Ok(site)
     }
 
@@ -443,7 +442,14 @@ impl PeerSqliteProvider {
         Ok(())
     }
 
-    fn clock_beats(a_wall: i64, a_counter: i64, a_site: &str, b_wall: i64, b_counter: i64, b_site: &str) -> bool {
+    fn clock_beats(
+        a_wall: i64,
+        a_counter: i64,
+        a_site: &str,
+        b_wall: i64,
+        b_counter: i64,
+        b_site: &str,
+    ) -> bool {
         (a_wall, a_counter, a_site) > (b_wall, b_counter, b_site)
     }
 
@@ -659,9 +665,8 @@ impl PeerSqliteProvider {
     pub fn export_sealed_changes(&self, known_op_ids: &[String]) -> Result<Vec<u8>> {
         let passphrase = self.seal_passphrase_utf8()?;
         let changes = self.export_changes(known_op_ids)?;
-        let plaintext = serde_json::to_vec(&changes).map_err(|e| {
-            operation_error(format!("failed to serialize peersqlite changes: {e}"))
-        })?;
+        let plaintext = serde_json::to_vec(&changes)
+            .map_err(|e| operation_error(format!("failed to serialize peersqlite changes: {e}")))?;
         let secret = age::secrecy::SecretString::from(passphrase);
         let recipient = age::scrypt::Recipient::new(secret);
         age::encrypt(&recipient, &plaintext)
@@ -722,9 +727,7 @@ impl Provider for PeerSqliteProvider {
             )
             .optional()
             .map_err(|error| {
-                operation_error(format!(
-                    "failed to read peersqlite entry '{item}': {error}"
-                ))
+                operation_error(format!("failed to read peersqlite entry '{item}': {error}"))
             })?;
         match row {
             Some((Some(value), 0)) => Ok(Some(SecretBytes::from_vec(value))),
@@ -808,10 +811,7 @@ impl Provider for PeerSqliteProvider {
     fn uri(&self) -> String {
         let path = ProviderUrl::encode(&self.config.path.display().to_string());
         match &self.config.site {
-            Some(site) => format!(
-                "peersqlite:{path}?site={}",
-                ProviderUrl::encode_query(site)
-            ),
+            Some(site) => format!("peersqlite:{path}?site={}", ProviderUrl::encode_query(site)),
             None => format!("peersqlite:{path}"),
         }
     }
@@ -853,9 +853,7 @@ impl Provider for PeerSqliteProvider {
                 .query_row(params![item.as_ref()], |row| Ok((row.get(0)?, row.get(1)?)))
                 .optional()
                 .map_err(|error| {
-                    operation_error(format!(
-                        "failed to read peersqlite entry '{item}': {error}"
-                    ))
+                    operation_error(format!("failed to read peersqlite entry '{item}': {error}"))
                 })?;
             if let Some((Some(value), 0)) = row {
                 results.insert(name.to_string(), SecretBytes::from_vec(value));
@@ -893,10 +891,13 @@ mod tests {
 
     #[test]
     fn config_parses_site_and_rejects_unknown_query() {
-        let ok = PeerSqliteConfig::try_from(&provider_url("peersqlite:./team.db?site=alice")).unwrap();
+        let ok =
+            PeerSqliteConfig::try_from(&provider_url("peersqlite:./team.db?site=alice")).unwrap();
         assert_eq!(ok.path, PathBuf::from("./team.db"));
         assert_eq!(ok.site.as_deref(), Some("alice"));
-        assert!(PeerSqliteConfig::try_from(&provider_url("peersqlite:./t.db?history=true")).is_err());
+        assert!(
+            PeerSqliteConfig::try_from(&provider_url("peersqlite:./t.db?history=true")).is_err()
+        );
     }
 
     #[test]
