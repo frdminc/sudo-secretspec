@@ -82,10 +82,11 @@ Logical tables (names illustrative; Phase 1 owns the schema migration):
 
 | Table | Purpose |
 |---|---|
-| `ops` | Every accepted op envelope (ciphertext + outer metadata + verification status). |
-| `op_parents` | Parent edges for each op. |
+| `ops` | Every integrity-verified op envelope (clear metadata + ciphertext + verification status). |
+| `op_parents` | Parent edges for each op (from clear metadata). |
 | `heads` | Current head op id(s) per item address. |
-| `members` | Materialized membership from the admin DAG. |
+| `members` | Materialized *current* membership from the admin DAG. |
+| `device_keys` | Historical verifying keys from every accepted `member_add` (retained after remove; see §4.6). |
 | `policy` | Materialized reader/writer grants per project/profile pattern. |
 | `values` | Materialized plaintext (or tombstone) for items the local identity can decrypt, when heads are unique. |
 | `quarantine` | Ops held pending membership/policy clarification (see §6.4). |
@@ -112,7 +113,23 @@ Every op begins with a format version integer. Draft implementations write
 `0`. Format `1` is frozen only after Phase 4 review. A replica MUST reject
 ops with an unknown major version and MUST NOT rewrite foreign ops.
 
-### 4.2 Outer (signed) layer
+### 4.2 Envelope layers
+
+Every op is one signed envelope with three conceptual parts. **Causal and
+authorization metadata MUST NOT live only inside age ciphertext**: every
+enforcing replica must classify ops (including revoke races) without being a
+recipient of the secret value.
+
+| Layer | Visibility | Contents |
+|---|---|---|
+| **Clear signed metadata** | Readable by every replica that verifies the signature; covered by `op_id` and `signature` | Identity, kind, item address, `parents`, `frontier`, admin payloads, clocks |
+| **Encrypted payload** | Age recipients only | Secret `value` bytes for `put` (and optional non-causal hints) |
+| **Signature** | Public | Ed25519 over clear metadata + ciphertext digest + `op_id` |
+
+Item path strings in clear metadata are a deliberate metadata trade-off (see
+§10); they are not secret values. Secret material is only the `put` value.
+
+### 4.3 Clear signed metadata
 
 Fields (conceptual; encoding is CBOR or a length-prefixed binary form chosen
 in Phase 1 and locked by golden vectors):
@@ -121,62 +138,54 @@ in Phase 1 and locked by golden vectors):
 |---|---|
 | `format` | Envelope version. |
 | `store_id` | Store this op belongs to. |
-| `op_id` | Content id of this op (see §4.4). |
+| `op_id` | Content id of this op (see §4.5). |
 | `author_key_id` | Fingerprint of the Ed25519 device key that signs. |
-| `kind_class` | Coarse class: `item` or `admin` (so relays and replicas can route without decrypting). |
-| `ciphertext` | Age ciphertext of the inner layer. |
-| `ciphertext_digest` | Digest of `ciphertext` bound into the signature. |
-| `signature` | Ed25519 signature over a domain-separated canonical encoding of the outer fields **including** `op_id` and **excluding** `signature` itself. |
-
-Construction order (normative; avoids a digest fixed point):
-
-1. Assemble the unsigned outer fields **except** `op_id` and `signature`
-   (`format`, `store_id`, `author_key_id`, `kind_class`, `ciphertext`,
-   `ciphertext_digest`).
-2. Compute `op_id` = content address of that preimage (§4.4).
-3. Sign the canonical encoding of those fields **plus** `op_id`.
-4. Attach `signature`.
-
-Verification before any merge:
-
-1. `store_id` matches the local store.
-2. Recompute `op_id` from the preimage that excludes `op_id` and
-   `signature`; reject if it does not equal the stored `op_id`.
-3. `author_key_id` is known (member device or, for bootstrap, the initiator).
-4. Signature verifies under that key over the encoding that includes `op_id`.
-5. `ciphertext_digest` matches `ciphertext`.
-6. After decrypt (when the local identity is a recipient), the inner
-   `author_key_id` equals the outer `author_key_id`.
-
-Failed verification → drop (or quarantine with a clear status reason); never
-materialize.
-
-### 4.3 Inner (encrypted) layer
-
-Age-encrypted to the current recipient set for that op's visibility (§5, §6).
-Plaintext fields:
-
-| Field | Meaning |
-|---|---|
+| `kind_class` | Coarse class: `item` or `admin` (routing without full parse). |
 | `kind` | `put` \| `delete` \| `member_add` \| `member_remove` \| `policy_set` \| `checkpoint` (checkpoint is Phase 4). |
-| `item` | For item ops: `{project}/{profile}/{key}` (same convention as `sqlite:`). For admin ops: a dedicated admin address space, for example `_admin/members/<member_id>`. |
+| `item` | For item ops: `{project}/{profile}/{key}` (same convention as `sqlite:`). For admin ops: `_admin/members/<member_id>` or `_admin/policy/…`. |
 | `parents` | Ordered list of parent `op_id`s: the writer's local heads for **this same item** at write time. Empty only for the first op on an item. Same-item causality only. |
 | `frontier` | Authenticated **store-wide** causal context: the set of current head `op_id`s across **all** item addresses (including `_admin/…`) that this writer had accepted when creating the op. Used for cross-DAG happened-before (§6.4). May be empty only on the store's absolute genesis op. |
 | `hlc` | Hybrid logical clock `(wall_ms, counter, author_key_id)` for **display and optional tie-break only**. Not authority for conflict detection. |
-| `value` | Present for `put`: raw secret bytes. Absent for `delete` / admin ops as appropriate. |
-| `author_key_id` | MUST equal the outer signer. |
-| `recipients_epoch` | Identifier of the recipient set / policy generation used to seal this op (so decrypt failures can be diagnosed as "revoked" vs "corrupt"). |
+| `recipients_epoch` | Identifier of the recipient set / policy generation used to seal the encrypted payload (diagnose "revoked" vs "corrupt"). |
+| `admin_body` | For admin kinds only: cleartext membership/policy payload (member id, device key ids, role, reader/writer group updates). Not secret values; required so every replica can apply the admin DAG. |
+| `ciphertext` | Age ciphertext of §4.4; may be empty for admin ops and `delete` that carry no encrypted payload. |
+| `ciphertext_digest` | Digest of `ciphertext` (digest of empty when ciphertext is empty). |
+| `signature` | Ed25519 over a domain-separated canonical encoding of the clear fields **including** `op_id` and **excluding** `signature` itself. |
 
-### 4.4 Op identity
+Construction order (normative; avoids a digest fixed point):
 
-`op_id` is a content address of the **unsigned body**, not a digest of a
+1. Assemble the unsigned clear fields **except** `op_id` and `signature`
+   (everything in the table above except those two).
+2. Compute `op_id` = content address of that preimage (§4.5).
+3. Sign the canonical encoding of those fields **plus** `op_id`.
+4. Attach `signature`.
+
+### 4.4 Encrypted payload
+
+Age-encrypted to the recipient set for that item's readers (and writers who
+must decrypt values to continue work). **Does not carry `parents`,
+`frontier`, `kind`, or `item`.** Those are clear and signed (§4.3).
+
+| Field | Meaning |
+|---|---|
+| `value` | Present for `put`: raw secret bytes. Absent when ciphertext is empty. |
+| `author_key_id` | MUST equal the outer signer (binding check after decrypt). |
+
+Admin ops and `delete` MAY use empty ciphertext. Admin semantics are entirely
+in clear `admin_body` so replicas that are not value-recipients still enforce
+membership and policy.
+
+### 4.5 Op identity
+
+`op_id` is a content address of the **unsigned clear body**, not a digest of a
 structure that already contains `op_id`.
 
 Normative preimage (Phase 1 locks the exact canonical encoding in golden
 vectors):
 
-- Include: `format`, `store_id`, `author_key_id`, `kind_class`, `ciphertext`,
-  `ciphertext_digest` (domain-separated, length-prefixed or CBOR as chosen).
+- Include: all clear signed fields from §4.3 except `op_id` and `signature`
+  (including `parents`, `frontier`, `kind`, `item`, `admin_body`,
+  `ciphertext`, `ciphertext_digest`).
 - **Exclude:** `op_id` and `signature`.
 
 Then:
@@ -186,11 +195,39 @@ Then:
 
 Rules:
 
-- Same ciphertext and metadata ⇒ same `op_id` on every replica.
+- Same clear body and ciphertext ⇒ same `op_id` on every replica.
 - `op_id` contains no secret digest derived from `value`.
 - Relay paths use `op_id` only (§7).
 - Implementations MUST NOT define `op_id` as a hash of a payload that embeds
   `op_id` (that would require a digest fixed point).
+
+### 4.6 Verification and author-key history
+
+Verification before any merge (signature / integrity only — not yet
+authorization):
+
+1. `store_id` matches the local store.
+2. Recompute `op_id` from the preimage that excludes `op_id` and
+   `signature`; reject if it does not equal the stored `op_id`.
+3. `author_key_id` is present in the replica's **historical device-key
+   registry** (see below)—not merely among *current* members.
+4. Signature verifies under that key over the encoding that includes `op_id`.
+5. `ciphertext_digest` matches `ciphertext`.
+6. After decrypt (when the local identity is a recipient and ciphertext is
+   non-empty), the inner `author_key_id` equals the outer `author_key_id`.
+
+**Historical device-key registry.** When a verified `member_add` introduces
+device keys, the replica retains those verifying keys permanently (or until
+an explicit Phase-4 key-destruction checkpoint). `member_remove` ends
+*authorization* to write new post-revoke ops; it MUST NOT erase the keys
+needed to verify signatures on ops that still arrive later. A pre-revoke
+item op that is delivered after `member_remove` MUST still pass steps 1–5
+and then be classified under §6.4 (materialize, quarantine, or reject)—it
+MUST NOT be dropped solely because the author is no longer a current member.
+
+Unknown key (never added by any accepted `member_add`, except the bootstrap
+initiator) → drop as unverifiable. Failed integrity → drop (or quarantine
+with a clear status reason); never materialize a value from a bad envelope.
 
 ---
 
@@ -200,20 +237,21 @@ Primitives only: **age** (X25519 recipients; scrypt only for local identity
 wrapping, never as the shared-store seal) and **Ed25519** signatures. No
 novel ciphers.
 
-### 5.1 Encrypt-then-sign
+### 5.1 Sign clear causal metadata; encrypt values only
 
-1. Build the inner plaintext (§4.3), including same-item `parents` and the
-   store-wide `frontier`.
-2. Encrypt with age to the recipient set required by policy for that item
-   (readers ∪ writers who must decrypt to continue a causal chain, plus any
-   admin audit recipients defined in Phase 2—default: readers of that
-   profile).
-3. Build the outer unsigned body over the ciphertext (**without** `op_id` /
-   `signature`), compute `op_id = H(preimage)`, then sign the encoding that
-   includes `op_id` (§4.2, §4.4).
-4. Bind: store id, kind class, author key id, `op_id`, and ciphertext digest
-   are covered by the signature; inner author must match outer author after
-   decrypt.
+1. Build clear signed metadata (§4.3): `kind`, `item`, same-item `parents`,
+   store-wide `frontier`, `hlc`, `recipients_epoch`, and `admin_body` when
+   applicable.
+2. For `put`, encrypt only the value payload (§4.4) with age to the
+   recipient set required by policy (default: readers of that profile).
+   Admin and `delete` ops typically use empty ciphertext.
+3. Assemble the unsigned clear body including ciphertext fields (**without**
+   `op_id` / `signature`), compute `op_id = H(preimage)`, then sign the
+   encoding that includes `op_id` (§4.3, §4.5).
+4. Bind: store id, kind, item, parents, frontier, author key id, `op_id`, and
+   ciphertext digest are covered by the signature so every verifying replica
+   can enforce causality without decrypting; when ciphertext is present,
+   inner author must match outer author after decrypt.
 
 ### 5.2 Device identity
 
@@ -316,27 +354,36 @@ Join flow (CLI §9):
 
 Same-item `parents` alone cannot order a `member_remove` against that
 member's item writes: those ops live on separate addresses and graphs
-(§6.3). The authenticated `frontier` field (§4.3) supplies the missing
-cross-DAG context.
+(§6.3). The authenticated cleartext `frontier` field (§4.3) supplies the
+missing cross-DAG context. Because `parents` and `frontier` are in the
+signed clear layer, **every replica that can verify signatures can compute
+→**, including replicas that cannot decrypt the item's age payload.
 
-**Happened-before across the store.** For accepted ops A and B, write
-A → B (A happened before B) when either:
+**Happened-before across the store.** For integrity-verified ops A and B,
+write A → B (A happened before B) when either:
 
 1. **Same item:** A is a proper ancestor of B by following `parents` within
    that item's graph, or
 2. **Cross-DAG:** A equals some id in B.`frontier`, or A is a same-item
    ancestor of some id in B.`frontier`.
 
-Replicas compute this only from verified, decrypted (or admin-visible)
-fields. Delivery order must not change the relation once both ops are
-present.
+Delivery order must not change the relation once both ops are present.
 
-**Classifying an item op O authored by member M against a `member_remove` R
-of M:**
+**Import pipeline (order-independent):**
+
+1. Integrity-verify the envelope (§4.6), using the historical device-key
+   registry—even if the author was later removed.
+2. Buffer until same-item parents are present (ordinary causal buffering).
+3. Against each relevant `member_remove` R of the author, classify with →
+   below. Do **not** skip step 1 just because the author is not a current
+   member.
+
+**Classifying an item op O authored by (former) member M against a
+`member_remove` R of M:**
 
 | Relation | Meaning | Required behavior |
 |---|---|---|
-| O → R | Admin had accepted O (or an O-descendant head) when issuing remove | Treat O as **pre-revoke**: materialize under ordinary item merge rules if otherwise valid. |
+| O → R | Admin had accepted O (or an O-descendant head) when issuing remove | Treat O as **pre-revoke**: materialize under ordinary item merge rules if otherwise valid (decrypt when local identity is a recipient). |
 | R → O | Writer had accepted the remove before writing O | Treat O as **post-revoke**: reject authorization; do not materialize (O should not have been authored by an honest member). |
 | neither | Incomparable under → | Treat as **concurrent with revoke**: **quarantine** O; show in `status`; do not materialize into `values` until an admin accepts or rejects. |
 
@@ -353,9 +400,10 @@ Other cases:
 
 Quarantine is visible and actionable. It is never a silent drop (that would
 reintroduce lost rotations) and never a silent accept (that would ignore
-revoke). Phase 1 property tests MUST generate member_remove ∥ put pairs and
-assert classification matches the → relation above, independent of import
-order.
+revoke). Phase 1 property tests MUST generate member_remove ∥ put pairs,
+including **remove-before-put-delivery** (R imported first, then O), and
+assert classification matches the → relation above—pre-revoke ops still
+materialize—independent of import order.
 
 ### 6.5 Rotation debt
 
@@ -380,12 +428,31 @@ semantics and never receive the SQLite replica.
 ops/<prefix>/<op_id>.op
 ```
 
-- `<op_id>` is the content address (§4.4).
+- `<op_id>` is the content address (§4.5).
 - `<prefix>` is the first two hex characters of `op_id` (or an equivalent
   stable shard) to keep directories shallow.
 - File body is the exact op envelope bytes.
-- Writes are add-only: never overwrite an existing `op_id`. A conflicting
-  body for the same `op_id` is a hard error (hash collision or corruption).
+
+**Atomic publish (normative for `dir:`; git stages complete blobs):**
+
+1. Write the full envelope to a temporary file in the same directory
+   (for example `ops/<prefix>/<op_id>.op.tmp.<random>` or
+   `…/<op_id>.op.partial`).
+2. `fsync` the temp file (and, where required for durability, its directory).
+3. `rename` the temp file to `ops/<prefix>/<op_id>.op` (atomic replace on
+   the same filesystem).
+
+Readers MUST ignore `*.tmp.*` / `*.partial` names. Never publish by
+truncating or streaming directly into the final `.op` path.
+
+**Idempotent and corrupt recovery:**
+
+| Existing final `.op` | Action |
+|---|---|
+| Absent | Atomic publish as above. |
+| Present, verifies, `op_id` matches body | Treat as already published; no-op. |
+| Present but truncated, unreadable, or fails integrity / `op_id` check | Replace via the same temp + `fsync` + `rename` sequence with the correct full body. |
+| Present, verifies, but canonical body disagrees with the local envelope for that `op_id` | Hard error (content-address collision or bit flip after verify); do not silently overwrite a different valid body. |
 
 Optional sidecar (not required for v1 correctness): `tips/<store-id>.txt`
 listing recently advertised op ids for faster pull. Tips are advisory;
@@ -399,8 +466,9 @@ A filesystem directory (USB drive, Syncthing folder, shared volume):
 dir:/path/to/relay
 ```
 
-Pull = read new `ops/**/*.op` files. Push = write local not-yet-uploaded ops
-with exclusive create. No SQLite file is placed in this tree.
+Pull = read new `ops/**/*.op` files (skip temp/partial names). Push = atomic
+publish of local not-yet-uploaded ops (§7.1). No SQLite file is placed in
+this tree.
 
 ### 7.3 `git:` relay
 
@@ -522,7 +590,7 @@ membership, sync problems, and conflicts.
 |---|---|
 | Local device OS user running `secretspec-peer` | Trusted for that device's keys and replica. |
 | SecretSpec parent process | Trusted to speak the protocol; not trusted with raw device keys when unlock is separate. |
-| Relay operator (GitHub, folder host, Syncthing peer) | **Untrusted** for confidentiality and integrity of semantics. Sees ciphertext, op ids, approximate volume/timing. Cannot forge ops without a member signing key. Can delete or withhold ops (availability). |
+| Relay operator (GitHub, folder host, Syncthing peer) | **Untrusted** for confidentiality and integrity of semantics. Sees clear metadata (item paths, parents, frontiers, admin bodies), ciphertext, op ids, and approximate volume/timing. Cannot forge ops without a member signing key. Can delete or withhold ops (availability). |
 | Former member | May retain old plaintext; must not decrypt new epochs or author accepted ops after remove + replicas sync. |
 | Stolen device | Full compromise of that device identity until revoke propagates. |
 | Malicious current member | Can write values within their writer grants, withhold pushing, or seal to a stale recipient set; cannot forge another member's signature; cannot escalate to admin without admin key. |
@@ -540,7 +608,9 @@ membership, sync problems, and conflicts.
 | Revoke race applies a removed member's write | Quarantine (§6.4). |
 | Chain fall-through hides `conflict` | Single-provider routes; docs; Phase 4 upstream fail-closed option. |
 | Companion root broker loads peer code from Homebrew prefix | Peer stays out of process; broker does not dlopen peer; no privileged install edits by default. |
-| Git history retains ciphertext after revoke | Expected; rotation debt; prefer private relays; encrypted item names if metadata privacy requires (Phase 2 decision: item paths are currently plaintext in inner layer—outer may carry only hashed item id for relay metadata privacy in a later revision). |
+| Git history retains ciphertext after revoke | Expected; rotation debt; prefer private relays. |
+| Item paths / frontiers visible on the relay | Accepted in v1 so every replica can enforce causality without decrypting (§4.2). A later revision may replace clear `item` with a keyed commitment if metadata privacy requires it; `parents` / `frontier` remain clear. |
+| Crash mid-publish leaves a truncated `.op` | Atomic temp + fsync + rename; replace-if-corrupt for the same `op_id` (§7.1). |
 | Malicious member exfiltrates all readable secrets | Within grant by definition; detect via `log`; revoke + rotate. |
 
 ### 10.4 Non-goals (v1)
@@ -565,11 +635,13 @@ Under a path such as `secretspec-peer/vectors/` (exact crate layout in Phase
 
 1. **Envelope round-trip** — encode/decode draft format `0`; reject unknown
    version; reject bad signature; reject inner/outer author mismatch;
-   reject stored `op_id` that does not equal `H(preimage)` (§4.4).
+   reject stored `op_id` that does not equal `H(preimage)` (§4.5);
+   assert `parents` / `frontier` / `kind` / `item` are outside age
+   ciphertext.
 2. **Age seal** — fixed recipient keys; ciphertext decrypts to expected
-   inner plaintext; wrong identity fails.
-3. **Op id stability** — same unsigned body ⇒ same `op_id` on all platforms;
-   preimage excludes `op_id` and `signature`.
+   value; wrong identity fails; empty ciphertext for admin/`delete`.
+3. **Op id stability** — same unsigned clear body ⇒ same `op_id` on all
+   platforms; preimage excludes `op_id` and `signature`.
 4. **Merge graphs** — tabulated cases:
    - linear put/put/delete
    - concurrent put/put → two heads
@@ -577,11 +649,16 @@ Under a path such as `secretspec-peer/vectors/` (exact crate layout in Phase
    - concurrent put/delete → two heads
    - idempotent re-import
    - shuffled delivery orders → identical heads
-5. **Admin / frontier** — member_add then put by new member; member_remove
-   with O → R (pre-revoke apply); member_remove ∥ put (neither direction)
-   → quarantine; R → O → reject; fixtures assert the same classification
-   under every import permutation.
+5. **Admin / frontier / key history** — member_add then put by new member;
+   member_remove with O → R (pre-revoke apply) **including when R is
+   imported before O**; member_remove ∥ put → quarantine; R → O → reject;
+   verifying O after remove still uses retained device keys (§4.6);
+   fixtures assert the same classification under every import permutation
+   without decrypting admin ops.
 6. **Revision tokens** — `peer0:<op_id>` for single-head reads.
+7. **Relay publish** — crash after partial temp write leaves no final `.op`;
+   retry succeeds; corrupt final `.op` is replaced; divergent valid body
+   for same `op_id` errors.
 
 Vectors use **fake secrets** only (`test-value-a`, etc.). No production
 key material.
@@ -642,8 +719,9 @@ Invalid inputs must not panic; they must not be accepted as verified ops.
 - [x] PR #34 closed/parked; reference branch retained.
 - [x] This specification landed in-repo.
 - [ ] Maintainer sign-off on this PR.
-- [ ] A reviewer other than the author reads §5 (crypto composition) and §6.4
-      (revoke races).
+- [ ] A reviewer other than the author reads §4.2–§4.6 (clear causal
+      metadata + key history), §5 (crypto composition), §6.4 (revoke races),
+      and §7.1 (atomic relay publish).
 
 Phase 1 starts only after those two remaining checks.
 
