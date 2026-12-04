@@ -16,7 +16,10 @@ Status: shipped as a library provider + tests (vertical slice toward
 
 Two offline replicas can write different keys (Plektra-shaped
 `OPENAI_API_KEY` / `OPENROUTER_API_KEY`), exchange ops, and converge.
-Same-key concurrent edits converge deterministically. Sealed bundles omit
+Same-key concurrent edits converge deterministically. Local writes use a
+hybrid wall clock advanced past any observed op so a rotation after syncing
+an ahead peer still wins. Replica `site_id` / `next_counter` init is one
+immediate transaction (and heals a missing counter). Sealed bundles omit
 plaintext. Private `sqlite://` and shared `peersqlite://` compose as
 aliases.
 

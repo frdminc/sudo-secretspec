@@ -5,6 +5,8 @@
 //! replica is ordinary system SQLite (same linking rules as [`super::sqlite`]);
 //! convergence is application-level LWW-Register CRDT semantics in the spirit
 //! of cr-sqlite / Corrosion, without requiring a native loadable extension.
+//! Local writes use a hybrid wall clock advanced past any previously observed
+//! operation timestamp so a rotation after syncing an ahead peer still wins.
 //!
 //! Compose with private local stores through ordinary provider aliases:
 //!
@@ -264,7 +266,18 @@ impl PeerSqliteProvider {
     }
 
     fn ensure_site_id(&self, conn: &mut Connection) -> Result<String> {
-        let existing: Option<String> = conn
+        // Lookup + site_id/next_counter inserts must be atomic and serialized
+        // so a crash or concurrent first-open cannot leave a replica with a
+        // site identity but no counter (or two writers racing init).
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| {
+                operation_error(format!(
+                    "failed to start peersqlite metadata transaction: {e}"
+                ))
+            })?;
+
+        let existing: Option<String> = tx
             .query_row(
                 "SELECT value FROM local_meta WHERE key = 'site_id'",
                 [],
@@ -273,7 +286,7 @@ impl PeerSqliteProvider {
             .optional()
             .map_err(|e| operation_error(e.to_string()))?;
 
-        if let Some(existing) = existing {
+        let site = if let Some(existing) = existing {
             if let Some(wanted) = &self.config.site
                 && wanted != &existing
             {
@@ -283,24 +296,46 @@ impl PeerSqliteProvider {
                     self.config.path.display()
                 )));
             }
-            return Ok(existing);
-        }
+            let has_counter: bool = tx
+                .query_row(
+                    "SELECT 1 FROM local_meta WHERE key = 'next_counter'",
+                    [],
+                    |_| Ok(true),
+                )
+                .optional()
+                .map_err(|e| operation_error(e.to_string()))?
+                .unwrap_or(false);
+            if !has_counter {
+                // Heal replicas interrupted between historical non-atomic inserts.
+                tx.execute(
+                    "INSERT INTO local_meta (key, value) VALUES ('next_counter', '1')",
+                    [],
+                )
+                .map_err(|e| operation_error(e.to_string()))?;
+            }
+            existing
+        } else {
+            let site = self
+                .config
+                .site
+                .clone()
+                .unwrap_or_else(|| format!("site-{}", hex_site_id()));
+            tx.execute(
+                "INSERT INTO local_meta (key, value) VALUES ('site_id', ?1)",
+                params![site],
+            )
+            .map_err(|e| operation_error(e.to_string()))?;
+            tx.execute(
+                "INSERT INTO local_meta (key, value) VALUES ('next_counter', '1')",
+                [],
+            )
+            .map_err(|e| operation_error(e.to_string()))?;
+            site
+        };
 
-        let site = self
-            .config
-            .site
-            .clone()
-            .unwrap_or_else(|| format!("site-{}", hex_site_id()));
-        conn.execute(
-            "INSERT INTO local_meta (key, value) VALUES ('site_id', ?1)",
-            params![site],
-        )
-        .map_err(|e| operation_error(e.to_string()))?;
-        conn.execute(
-            "INSERT INTO local_meta (key, value) VALUES ('next_counter', '1')",
-            [],
-        )
-        .map_err(|e| operation_error(e.to_string()))?;
+        tx.commit().map_err(|e| {
+            operation_error(format!("failed to commit peersqlite metadata: {e}"))
+        })?;
         Ok(site)
     }
 
@@ -334,6 +369,23 @@ impl PeerSqliteProvider {
             .duration_since(std::time::UNIX_EPOCH)
             .map_err(|e| operation_error(format!("clock error: {e}")))?;
         i64::try_from(now.as_millis()).map_err(|_| operation_error("clock overflow"))
+    }
+
+    /// Hybrid wall timestamp for a new local op: at least wall-clock now, and
+    /// strictly greater than any previously observed op so a write after syncing
+    /// an ahead peer (or after local clock rollback) still rematerializes.
+    fn next_wall_ms(conn: &Connection) -> Result<i64> {
+        let now = Self::now_wall_ms()?;
+        // MAX() always returns a row; NULL when the op log is empty.
+        let max_observed: Option<i64> = conn
+            .query_row("SELECT MAX(wall_ms) FROM peer_ops", [], |row| row.get(0))
+            .map_err(|e| operation_error(e.to_string()))?;
+        match max_observed {
+            Some(observed) if observed >= now => observed
+                .checked_add(1)
+                .ok_or_else(|| operation_error("peersqlite wall clock overflow")),
+            _ => Ok(now),
+        }
     }
 
     fn clock_beats(a_wall: i64, a_counter: i64, a_site: &str, b_wall: i64, b_counter: i64, b_site: &str) -> bool {
@@ -436,7 +488,7 @@ impl PeerSqliteProvider {
     ) -> Result<()> {
         let site_id = self.site_id(conn)?;
         let counter = Self::allocate_counter(conn)?;
-        let wall_ms = Self::now_wall_ms()?;
+        let wall_ms = Self::next_wall_ms(conn)?;
         let op_id = format!("{site_id}:{counter}");
         let change = PeerChange {
             op_id,
@@ -1017,5 +1069,131 @@ mod tests {
             .unwrap();
         let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
+    }
+
+    #[test]
+    fn local_write_after_ahead_peer_sync_still_wins() {
+        // Peer ops stamped far ahead of local wall clock must not make a later
+        // local rotation appear to succeed while rematerialize keeps the old value.
+        let temp = TempDir::new().unwrap();
+        let alice = replica(temp.path().join("alice.db"), "alice");
+        let ahead = PeerChange {
+            op_id: "bob:1".into(),
+            item: "plektra/ci/OPENAI_API_KEY".into(),
+            value: Some(b"from-future-peer".to_vec()),
+            wall_ms: 9_000_000_000_000, // well ahead of current Unix ms
+            counter: 1,
+            site_id: "bob".into(),
+            deleted: false,
+        };
+        assert_eq!(alice.import_changes(&[ahead]).unwrap(), 1);
+        assert_eq!(
+            alice
+                .get(convention("OPENAI_API_KEY"))
+                .unwrap()
+                .unwrap()
+                .expose_secret(),
+            b"from-future-peer"
+        );
+
+        alice
+            .set(
+                convention("OPENAI_API_KEY"),
+                &SecretBytes::from_utf8("rotated-locally"),
+            )
+            .unwrap();
+        assert_eq!(
+            alice
+                .get(convention("OPENAI_API_KEY"))
+                .unwrap()
+                .unwrap()
+                .expose_secret(),
+            b"rotated-locally"
+        );
+
+        // Delete after an ahead tombstone from another site must also stick.
+        let tombstone = PeerChange {
+            op_id: "bob:2".into(),
+            item: "plektra/ci/OPENAI_API_KEY".into(),
+            value: None,
+            wall_ms: 9_000_000_000_001,
+            counter: 2,
+            site_id: "bob".into(),
+            deleted: true,
+        };
+        // Local rotation already beat bob:1; import a still-ahead delete then
+        // re-set so the hybrid clock advances again past that delete.
+        assert_eq!(alice.import_changes(&[tombstone]).unwrap(), 1);
+        assert!(alice.get(convention("OPENAI_API_KEY")).unwrap().is_none());
+        alice
+            .set(
+                convention("OPENAI_API_KEY"),
+                &SecretBytes::from_utf8("after-tombstone"),
+            )
+            .unwrap();
+        assert_eq!(
+            alice
+                .get(convention("OPENAI_API_KEY"))
+                .unwrap()
+                .unwrap()
+                .expose_secret(),
+            b"after-tombstone"
+        );
+    }
+
+    #[test]
+    fn metadata_init_is_atomic_and_heals_missing_counter() {
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join("team.db");
+        let alice = replica(path.clone(), "alice");
+        // Force first open / metadata creation.
+        assert_eq!(alice.site_identity().unwrap(), "alice");
+
+        // Simulate a historical crash: site_id present, next_counter gone.
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute("DELETE FROM local_meta WHERE key = 'next_counter'", [])
+                .unwrap();
+            let site: String = conn
+                .query_row(
+                    "SELECT value FROM local_meta WHERE key = 'site_id'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(site, "alice");
+            let counter = conn
+                .query_row(
+                    "SELECT value FROM local_meta WHERE key = 'next_counter'",
+                    [],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()
+                .unwrap();
+            assert!(counter.is_none());
+        }
+
+        // Re-open must heal and allow writes.
+        alice
+            .set(convention("OPENAI_API_KEY"), &SecretBytes::from_utf8("ok"))
+            .unwrap();
+        assert_eq!(
+            alice
+                .get(convention("OPENAI_API_KEY"))
+                .unwrap()
+                .unwrap()
+                .expose_secret(),
+            b"ok"
+        );
+
+        let conn = Connection::open(&path).unwrap();
+        let counter: String = conn
+            .query_row(
+                "SELECT value FROM local_meta WHERE key = 'next_counter'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(counter, "2"); // allocated 1 for the write, next is 2
     }
 }

@@ -59,7 +59,9 @@ Library APIs on `PeerSqliteProvider`:
 
 Concurrent offline edits to **different** keys always converge. Concurrent
 edits to the **same** key resolve deterministically by `(wall_ms, counter,
-site_id)` last-write-wins.
+site_id)` last-write-wins. Local writes advance a hybrid wall clock past any
+previously observed operation so a rotation or delete after syncing an ahead
+peer still rematerializes.
 
 ## Provider credentials
 
