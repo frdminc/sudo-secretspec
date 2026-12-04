@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- New `peersqlite://` provider (0.22+): shared SQLite-shaped secret replicas
+  that merge offline multi-writer updates with a peer CRDT operation log
+  (Corrosion / cr-sqlite-style semantics over system SQLite). Compose private
+  `sqlite://` instances and shared `peersqlite://` instances through ordinary
+  provider aliases. Optional age-sealed change bundles
+  (`seal_passphrase` / `SECRETSPEC_PEER_SEAL_PASSPHRASE`) encrypt sync
+  payloads before they leave a trust boundary.
+
 - A broker killed between its audit `attempt` and its outcome no longer leaves
   the backup stuck on an unfinished attempt (0.21.1-sudo.13+). Each broker call
   now holds a lock file (`.inflight/<transaction>` in the vault) from before its

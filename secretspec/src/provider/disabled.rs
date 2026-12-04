@@ -57,6 +57,9 @@ disabled!("setec", SETEC);
 disabled!("sops", SOPS);
 #[cfg(not(feature = "sqlite"))]
 disabled!("sqlite", SQLITE);
+// peersqlite shares the `sqlite` Cargo feature (system rusqlite).
+#[cfg(not(feature = "sqlite"))]
+disabled!("sqlite", PEERSQLITE);
 #[cfg(not(feature = "vault"))]
 disabled!("vault", VAULT);
 

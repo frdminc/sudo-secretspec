@@ -1,0 +1,72 @@
+---
+title: Peer SQLite Provider
+description: Shared SQLite-shaped secret replicas that merge offline writes with peer CRDT sync
+---
+
+import VersionCompatibility from '@cachix/site-kit/ui/VersionCompatibility.astro';
+import ProviderCredentials from '../../../components/ProviderCredentials.astro';
+
+<VersionCompatibility version="0.22" />
+
+The peer SQLite provider (`peersqlite`) stores secrets in a local SQLite
+database like [`sqlite`](/providers/sqlite/), then lets multiple replicas
+exchange an append-only operation log so offline writers converge. Merge
+semantics are application-level last-write-wins registers (site id + clock),
+in the spirit of [cr-sqlite](https://github.com/vlcn-io/cr-sqlite) /
+[Corrosion](https://github.com/superfly/corrosion), without loading a native
+SQLite extension. Use it for **shared** instances; keep **private** secrets on
+plain `sqlite://` (or keyring) and select them with provider aliases.
+
+## At a glance
+
+| | |
+| --- | --- |
+| Provider | `peersqlite` (0.22+) |
+| URI | `peersqlite:PATH[?site=NAME]` |
+| Access | Read, write, delete, batch reads, peer sync APIs |
+| Best for | Team / multi-machine shared stores with offline multi-writer merge |
+| Authentication | Filesystem permissions locally; optional age passphrase seal for sync bundles |
+| Build feature | `sqlite` (on by default, 0.22+) |
+| Storage | Materialized `secrets` table + grow-only `peer_ops` log |
+
+## Quick start
+
+```toml title="secretspec.toml"
+[providers]
+private = "sqlite:./private.db"
+shared  = "peersqlite:./team.db?site=alice"
+
+[profiles.default]
+PERSONAL_TOKEN = { description = "Machine-local token", providers = ["private"] }
+OPENAI_API_KEY = { description = "Shared team API key", providers = ["shared"] }
+```
+
+```bash
+$ secretspec set OPENAI_API_KEY --profile default
+```
+
+Give every replica a distinct `site=` identity. The first open persists that
+site id in the database; a later URI that disagrees is refused.
+
+## Peer sync
+
+Library APIs on `PeerSqliteProvider`:
+
+- `export_changes` / `import_changes` — plain operation bundles (trusted channel)
+- `sync_with` — bidirectional merge between two open replicas
+- `export_sealed_changes` / `import_sealed_changes` — age-encrypt the bundle
+  with `seal_passphrase` before it leaves a trust boundary (encrypt-then-sync)
+
+Concurrent offline edits to **different** keys always converge. Concurrent
+edits to the **same** key resolve deterministically by `(wall_ms, counter,
+site_id)` last-write-wins.
+
+## Provider credentials
+
+<ProviderCredentials provider="peersqlite" />
+
+## Setup
+
+Links the system SQLite library (`libsqlite3`), same as the plain SQLite
+provider. Relative paths resolve from the directory containing
+`secretspec.toml`.

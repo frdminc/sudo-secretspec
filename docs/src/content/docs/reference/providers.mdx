@@ -77,6 +77,31 @@ created with modes `0600` and `0700` on Unix and the file mode is re-asserted
 on every open; deleted rows are overwritten (`secure_delete`), not merely
 unlinked.
 
+## Peer SQLite Provider {/* #peer-sqlite-provider-022 */}
+
+<VersionCompatibility version="0.22" />
+
+**URI**: `peersqlite:PATH[?site=NAME]` - Shared SQLite-shaped replica with
+peer CRDT merge for offline multi-writer sync
+
+```text
+peersqlite:./team.db                 # Auto site id on first open
+peersqlite:./team.db?site=alice      # Fixed replica identity
+peersqlite:///var/lib/team/secrets.db?site=ci
+```
+
+**Features**: Read/write/delete, batch reads, project/profile isolation,
+export/import of CRDT ops, optional age-sealed sync bundles
+(`seal_passphrase` / `SECRETSPEC_PEER_SEAL_PASSPHRASE`)
+**Storage**: Materialized `secrets` rows plus grow-only `peer_ops`; convention
+key `{project}/{profile}/{key}`
+**Prerequisites**: System SQLite (`libsqlite3`); build with `--features sqlite`
+(on by default, 0.22+). Sealed sync also needs the `age` feature (on by
+default).
+**Security**: Local DB is plaintext under `0600`/`0700` like `sqlite`. Change
+bundles that leave a trust boundary should use sealed export/import
+(encrypt-then-sync).
+
 ## Environment Provider
 
 **URI**: `env://` - Read-only access to system environment variables
@@ -890,6 +915,7 @@ $ export SECRETSPEC_PROVIDER="dotenv:///config/.env"
 | Dotenv | ❌ Plain text | Local filesystem | ❌ No |
 | File (0.19+) | ❌ Plain text | Local filesystem | ❌ No |
 | SQLite (0.22+) | ❌ Plain text | Local filesystem | ❌ No |
+| Peer SQLite (0.22+) | ❌ Local plaintext; ✅ age-seal sync bundles | Local replicas + peer op exchange | Peer sync only |
 | Environment | ❌ Plain text | Process memory | ❌ No |
 | Null (0.19+) | N/A — no stored value | None | ❌ No |
 | systemd Credential (0.17+) | Depends on unit source | systemd-managed runtime memory | ❌ No |

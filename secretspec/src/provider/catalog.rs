@@ -246,6 +246,20 @@ metadata! {
 }
 
 metadata! {
+    PEERSQLITE,
+    name: "peersqlite",
+    description: "Peer-CRDT SQLite replica for shared multi-writer stores (0.22+)",
+    schemes: ["peersqlite"],
+    examples: [
+        "peersqlite:./team.db",
+        "peersqlite:./team.db?site=alice",
+        "peersqlite:///var/lib/team/secrets.db?site=ci",
+    ],
+    credential_names: ["seal_passphrase"],
+    deletes: true,
+}
+
+metadata! {
     VAULT,
     name: "vault",
     description: "HashiCorp Vault secret management",
