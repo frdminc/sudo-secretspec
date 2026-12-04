@@ -19,6 +19,16 @@ pub struct DeviceIdentity {
     signing: [u8; 32],
 }
 
+impl Clone for DeviceIdentity {
+    fn clone(&self) -> Self {
+        Self {
+            key_id: self.key_id.clone(),
+            age_secret: self.age_secret.clone(),
+            signing: self.signing,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DevicePublic {
     pub key_id: KeyId,

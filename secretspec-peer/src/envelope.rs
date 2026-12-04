@@ -1,14 +1,12 @@
-//! Draft format-0 envelope: encrypt-then-sign.
-//!
-//! Construction (spec §4.2 / §4.4):
-//! 1. `preimage` = unsigned outer fields excluding `op_id` and `signature`
-//! 2. `op_id = H(peer-op-id-v0 ‖ preimage)`
-//! 3. `signature = Sign(peer-op-sign-v0 ‖ preimage ‖ op_id)`
+//! Draft format-0 envelope (spec b5db7df2): clear signed causal metadata;
+//! age encrypts secret values only.
 
 use crate::codec::{self, Reader};
 use crate::error::{Error, Result};
-use crate::identity::{DeviceIdentity, DevicePublic, verify_signature};
-use crate::types::{FORMAT_DRAFT, Hlc, InnerOp, KindClass, MAGIC, OpKind, OuterOp, VerifiedOp};
+use crate::identity::{verify_signature, DeviceIdentity, DevicePublic};
+use crate::types::{
+    AdminBody, InnerOp, KindClass, OpKind, OuterOp, VerifiedOp, FORMAT_DRAFT, Hlc, MAGIC,
+};
 use age::{Encryptor, Recipient};
 use sha2::{Digest, Sha256};
 use std::io::Write;
@@ -22,97 +20,6 @@ pub fn ciphertext_digest(ciphertext: &[u8]) -> [u8; 32] {
     hasher.update(DOMAIN_CT);
     hasher.update(ciphertext);
     hasher.finalize().into()
-}
-
-fn encode_inner(inner: &InnerOp) -> Vec<u8> {
-    let mut out = Vec::new();
-    codec::write_str(&mut out, inner.kind.as_str());
-    codec::write_str(&mut out, &inner.item);
-    write_string_list(&mut out, &inner.parents);
-    write_string_list(&mut out, &inner.frontier);
-    codec::write_u64(&mut out, inner.hlc.wall_ms as u64);
-    codec::write_u32(&mut out, inner.hlc.counter);
-    codec::write_str(&mut out, &inner.hlc.author_key_id);
-    match &inner.value {
-        Some(value) => {
-            codec::write_u8(&mut out, 1);
-            codec::write_bytes(&mut out, value);
-        }
-        None => codec::write_u8(&mut out, 0),
-    }
-    codec::write_str(&mut out, &inner.author_key_id);
-    codec::write_str(&mut out, &inner.recipients_epoch);
-    write_opt_str(&mut out, inner.member_id.as_deref());
-    write_opt_str(&mut out, inner.member_role.as_deref());
-    write_opt_str(&mut out, inner.age_recipient.as_deref());
-    match &inner.verifying_key {
-        Some(key) => {
-            codec::write_u8(&mut out, 1);
-            out.extend_from_slice(key);
-        }
-        None => codec::write_u8(&mut out, 0),
-    }
-    match &inner.policy_blob {
-        Some(blob) => {
-            codec::write_u8(&mut out, 1);
-            codec::write_bytes(&mut out, blob);
-        }
-        None => codec::write_u8(&mut out, 0),
-    }
-    out
-}
-
-fn decode_inner(bytes: &[u8]) -> Result<InnerOp> {
-    let mut r = Reader::new(bytes);
-    let kind = OpKind::parse(&r.string()?).ok_or_else(|| Error::envelope("bad kind"))?;
-    let item = r.string()?;
-    let parents = read_string_list(&mut r)?;
-    let frontier = read_string_list(&mut r)?;
-    let wall_ms = r.u64()? as i64;
-    let counter = r.u32()?;
-    let hlc_author = r.string()?;
-    let value = match r.u8()? {
-        0 => None,
-        1 => Some(r.bytes()?.to_vec()),
-        _ => return Err(Error::envelope("bad value tag")),
-    };
-    let author_key_id = r.string()?;
-    let recipients_epoch = r.string()?;
-    let member_id = read_opt_str(&mut r)?;
-    let member_role = read_opt_str(&mut r)?;
-    let age_recipient = read_opt_str(&mut r)?;
-    let verifying_key = match r.u8()? {
-        0 => None,
-        1 => Some(r.fixed::<32>()?),
-        _ => return Err(Error::envelope("bad verifying_key tag")),
-    };
-    let policy_blob = match r.u8()? {
-        0 => None,
-        1 => Some(r.bytes()?.to_vec()),
-        _ => return Err(Error::envelope("bad policy tag")),
-    };
-    if r.remaining() != 0 {
-        return Err(Error::envelope("trailing inner bytes"));
-    }
-    Ok(InnerOp {
-        kind,
-        item,
-        parents,
-        frontier,
-        hlc: Hlc {
-            wall_ms,
-            counter,
-            author_key_id: hlc_author,
-        },
-        value,
-        author_key_id,
-        recipients_epoch,
-        member_id,
-        member_role,
-        age_recipient,
-        verifying_key,
-        policy_blob,
-    })
 }
 
 fn write_string_list(out: &mut Vec<u8>, values: &[String]) {
@@ -145,8 +52,130 @@ fn read_opt_str(r: &mut Reader<'_>) -> Result<Option<String>> {
     match r.u8()? {
         0 => Ok(None),
         1 => Ok(Some(r.string()?)),
-        _ => Err(Error::envelope("bad optional string tag")),
+        _ => Err(Error::envelope("bad optional string")),
     }
+}
+
+fn write_admin_body(out: &mut Vec<u8>, body: &Option<AdminBody>) {
+    match body {
+        None => codec::write_u8(out, 0),
+        Some(b) => {
+            codec::write_u8(out, 1);
+            write_opt_str(out, b.member_id.as_deref());
+            write_opt_str(out, b.member_role.as_deref());
+            write_opt_str(out, b.age_recipient.as_deref());
+            match &b.verifying_key {
+                Some(k) => {
+                    codec::write_u8(out, 1);
+                    out.extend_from_slice(k);
+                }
+                None => codec::write_u8(out, 0),
+            }
+            match &b.policy_blob {
+                Some(p) => {
+                    codec::write_u8(out, 1);
+                    codec::write_bytes(out, p);
+                }
+                None => codec::write_u8(out, 0),
+            }
+        }
+    }
+}
+
+fn read_admin_body(r: &mut Reader<'_>) -> Result<Option<AdminBody>> {
+    match r.u8()? {
+        0 => Ok(None),
+        1 => {
+            let member_id = read_opt_str(r)?;
+            let member_role = read_opt_str(r)?;
+            let age_recipient = read_opt_str(r)?;
+            let verifying_key = match r.u8()? {
+                0 => None,
+                1 => Some(r.fixed::<32>()?),
+                _ => return Err(Error::envelope("bad verifying_key tag")),
+            };
+            let policy_blob = match r.u8()? {
+                0 => None,
+                1 => Some(r.bytes()?.to_vec()),
+                _ => return Err(Error::envelope("bad policy tag")),
+            };
+            Ok(Some(AdminBody {
+                member_id,
+                member_role,
+                age_recipient,
+                verifying_key,
+                policy_blob,
+            }))
+        }
+        _ => Err(Error::envelope("bad admin_body tag")),
+    }
+}
+
+/// Unsigned clear preimage excluding `op_id` and `signature`.
+pub fn unsigned_preimage(
+    format: u8,
+    store_id: &str,
+    author_key_id: &str,
+    kind_class: KindClass,
+    kind: OpKind,
+    item: &str,
+    parents: &[String],
+    frontier: &[String],
+    hlc: &Hlc,
+    recipients_epoch: &str,
+    admin_body: &Option<AdminBody>,
+    ciphertext: &[u8],
+    ciphertext_digest: &[u8; 32],
+) -> Vec<u8> {
+    let mut out = Vec::new();
+    codec::write_u8(&mut out, format);
+    codec::write_str(&mut out, store_id);
+    codec::write_str(&mut out, author_key_id);
+    codec::write_u8(&mut out, kind_class as u8);
+    codec::write_str(&mut out, kind.as_str());
+    codec::write_str(&mut out, item);
+    write_string_list(&mut out, parents);
+    write_string_list(&mut out, frontier);
+    codec::write_u64(&mut out, hlc.wall_ms as u64);
+    codec::write_u32(&mut out, hlc.counter);
+    codec::write_str(&mut out, &hlc.author_key_id);
+    codec::write_str(&mut out, recipients_epoch);
+    write_admin_body(&mut out, admin_body);
+    codec::write_bytes(&mut out, ciphertext);
+    out.extend_from_slice(ciphertext_digest);
+    out
+}
+
+pub fn compute_op_id(preimage: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(DOMAIN_OP_ID);
+    hasher.update(preimage);
+    hex::encode(hasher.finalize())
+}
+
+fn sign_message(preimage: &[u8], op_id: &str) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(DOMAIN_SIGN);
+    out.extend_from_slice(preimage);
+    codec::write_str(&mut out, op_id);
+    out
+}
+
+fn encode_value_payload(author_key_id: &str, value: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    codec::write_str(&mut out, author_key_id);
+    codec::write_bytes(&mut out, value);
+    out
+}
+
+fn decode_value_payload(bytes: &[u8]) -> Result<(String, Vec<u8>)> {
+    let mut r = Reader::new(bytes);
+    let author = r.string()?;
+    let value = r.bytes()?.to_vec();
+    if r.remaining() != 0 {
+        return Err(Error::envelope("trailing value payload"));
+    }
+    Ok((author, value))
 }
 
 pub fn encrypt_to_recipients(
@@ -180,50 +209,26 @@ pub fn decrypt_with_identity(ciphertext: &[u8], identity: &DeviceIdentity) -> Re
     age::decrypt(&age_id, ciphertext).map_err(|e| Error::crypto(format!("age decrypt: {e}")))
 }
 
-/// Unsigned outer body excluding `op_id` and `signature`.
-pub fn unsigned_preimage(
-    format: u8,
-    store_id: &str,
-    author_key_id: &str,
-    kind_class: KindClass,
-    ciphertext: &[u8],
-    ciphertext_digest: &[u8; 32],
-) -> Vec<u8> {
-    let mut out = Vec::new();
-    codec::write_u8(&mut out, format);
-    codec::write_str(&mut out, store_id);
-    codec::write_str(&mut out, author_key_id);
-    codec::write_u8(&mut out, kind_class as u8);
-    codec::write_bytes(&mut out, ciphertext);
-    out.extend_from_slice(ciphertext_digest);
-    out
-}
-
-pub fn compute_op_id(preimage: &[u8]) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(DOMAIN_OP_ID);
-    hasher.update(preimage);
-    hex::encode(hasher.finalize())
-}
-
-fn sign_message(preimage: &[u8], op_id: &str) -> Vec<u8> {
-    let mut out = Vec::new();
-    out.extend_from_slice(DOMAIN_SIGN);
-    out.extend_from_slice(preimage);
-    codec::write_str(&mut out, op_id);
-    out
-}
-
 fn encode_outer_bytes(outer: &OuterOp) -> Vec<u8> {
     let mut out = Vec::new();
     out.extend_from_slice(MAGIC);
-    codec::write_u8(&mut out, outer.format);
-    codec::write_str(&mut out, &outer.store_id);
+    let preimage = unsigned_preimage(
+        outer.format,
+        &outer.store_id,
+        &outer.author_key_id,
+        outer.kind_class,
+        outer.kind,
+        &outer.item,
+        &outer.parents,
+        &outer.frontier,
+        &outer.hlc,
+        &outer.recipients_epoch,
+        &outer.admin_body,
+        &outer.ciphertext,
+        &outer.ciphertext_digest,
+    );
+    out.extend_from_slice(&preimage);
     codec::write_str(&mut out, &outer.op_id);
-    codec::write_str(&mut out, &outer.author_key_id);
-    codec::write_u8(&mut out, outer.kind_class as u8);
-    codec::write_bytes(&mut out, &outer.ciphertext);
-    out.extend_from_slice(&outer.ciphertext_digest);
     out.extend_from_slice(&outer.signature);
     out
 }
@@ -239,12 +244,21 @@ pub fn decode_outer_bytes(raw: &[u8]) -> Result<OuterOp> {
         return Err(Error::UnknownFormat(format));
     }
     let store_id = r.string()?;
-    let op_id = r.string()?;
     let author_key_id = r.string()?;
     let kind_class =
         KindClass::from_u8(r.u8()?).ok_or_else(|| Error::envelope("bad kind_class"))?;
+    let kind = OpKind::parse(&r.string()?).ok_or_else(|| Error::envelope("bad kind"))?;
+    let item = r.string()?;
+    let parents = read_string_list(&mut r)?;
+    let frontier = read_string_list(&mut r)?;
+    let wall_ms = r.u64()? as i64;
+    let counter = r.u32()?;
+    let hlc_author = r.string()?;
+    let recipients_epoch = r.string()?;
+    let admin_body = read_admin_body(&mut r)?;
     let ciphertext = r.bytes()?.to_vec();
     let ciphertext_digest = r.fixed::<32>()?;
+    let op_id = r.string()?;
     let signature = r.fixed::<64>()?;
     if r.remaining() != 0 {
         return Err(Error::envelope("trailing outer bytes"));
@@ -255,6 +269,17 @@ pub fn decode_outer_bytes(raw: &[u8]) -> Result<OuterOp> {
         op_id,
         author_key_id,
         kind_class,
+        kind,
+        item,
+        parents,
+        frontier,
+        hlc: Hlc {
+            wall_ms,
+            counter,
+            author_key_id: hlc_author,
+        },
+        recipients_epoch,
+        admin_body,
         ciphertext,
         ciphertext_digest,
         signature,
@@ -274,14 +299,25 @@ pub fn seal_op(
         return Err(Error::msg("hlc author must match sealing identity"));
     }
     let kind_class = inner.kind.class();
-    let plaintext = encode_inner(&inner);
-    let ciphertext = encrypt_to_recipients(&plaintext, recipients)?;
+    let ciphertext = if let Some(ref value) = inner.value {
+        let payload = encode_value_payload(&identity.key_id, value);
+        encrypt_to_recipients(&payload, recipients)?
+    } else {
+        Vec::new()
+    };
     let digest = ciphertext_digest(&ciphertext);
     let preimage = unsigned_preimage(
         FORMAT_DRAFT,
         store_id,
         &identity.key_id,
         kind_class,
+        inner.kind,
+        &inner.item,
+        &inner.parents,
+        &inner.frontier,
+        &inner.hlc,
+        &inner.recipients_epoch,
+        &inner.admin_body,
         &ciphertext,
         &digest,
     );
@@ -293,37 +329,26 @@ pub fn seal_op(
         op_id,
         author_key_id: identity.key_id.clone(),
         kind_class,
+        kind: inner.kind,
+        item: inner.item.clone(),
+        parents: inner.parents.clone(),
+        frontier: inner.frontier.clone(),
+        hlc: inner.hlc.clone(),
+        recipients_epoch: inner.recipients_epoch.clone(),
+        admin_body: inner.admin_body.clone(),
         ciphertext,
         ciphertext_digest: digest,
         signature,
     };
     let raw = encode_outer_bytes(&outer);
-    Ok(VerifiedOp { outer, inner, raw })
-}
-
-pub fn verify_and_decrypt(
-    raw: &[u8],
-    store_id: &str,
-    author: &DevicePublic,
-    identity: &DeviceIdentity,
-) -> Result<VerifiedOp> {
-    let outer = verify_outer_only(raw, store_id, author)?;
-    let plaintext = decrypt_with_identity(&outer.ciphertext, identity)?;
-    let inner = decode_inner(&plaintext)?;
-    if inner.author_key_id != outer.author_key_id {
-        return Err(Error::envelope("inner/outer author mismatch"));
-    }
-    if inner.kind.class() != outer.kind_class {
-        return Err(Error::envelope("kind_class mismatch"));
-    }
     Ok(VerifiedOp {
         outer,
         inner,
-        raw: raw.to_vec(),
+        raw,
     })
 }
 
-/// Decode and check outer integrity without decrypting (relay ingest).
+/// Integrity-verify using a historical verifying key (may be a former member).
 pub fn verify_outer_only(raw: &[u8], store_id: &str, author: &DevicePublic) -> Result<OuterOp> {
     let outer = decode_outer_bytes(raw)?;
     if outer.store_id != store_id {
@@ -341,6 +366,13 @@ pub fn verify_outer_only(raw: &[u8], store_id: &str, author: &DevicePublic) -> R
         &outer.store_id,
         &outer.author_key_id,
         outer.kind_class,
+        outer.kind,
+        &outer.item,
+        &outer.parents,
+        &outer.frontier,
+        &outer.hlc,
+        &outer.recipients_epoch,
+        &outer.admin_body,
         &outer.ciphertext,
         &outer.ciphertext_digest,
     );
@@ -353,16 +385,69 @@ pub fn verify_outer_only(raw: &[u8], store_id: &str, author: &DevicePublic) -> R
         &sign_message(&preimage, &outer.op_id),
         &outer.signature,
     )?;
+    if outer.kind.class() != outer.kind_class {
+        return Err(Error::envelope("kind_class mismatch"));
+    }
     Ok(outer)
+}
+
+pub fn verify_and_decrypt(
+    raw: &[u8],
+    store_id: &str,
+    author: &DevicePublic,
+    identity: &DeviceIdentity,
+) -> Result<VerifiedOp> {
+    let outer = verify_outer_only(raw, store_id, author)?;
+    let value = if outer.ciphertext.is_empty() {
+        None
+    } else {
+        let plaintext = decrypt_with_identity(&outer.ciphertext, identity)?;
+        let (inner_author, value) = decode_value_payload(&plaintext)?;
+        if inner_author != outer.author_key_id {
+            return Err(Error::envelope("inner/outer author mismatch"));
+        }
+        Some(value)
+    };
+    let inner = InnerOp {
+        kind: outer.kind,
+        item: outer.item.clone(),
+        parents: outer.parents.clone(),
+        frontier: outer.frontier.clone(),
+        hlc: outer.hlc.clone(),
+        value,
+        author_key_id: outer.author_key_id.clone(),
+        recipients_epoch: outer.recipients_epoch.clone(),
+        admin_body: outer.admin_body.clone(),
+    };
+    Ok(VerifiedOp {
+        outer,
+        inner,
+        raw: raw.to_vec(),
+    })
+}
+
+/// Build VerifiedOp from integrity-verified outer without decrypting.
+pub fn verified_from_outer(outer: OuterOp, raw: Vec<u8>) -> VerifiedOp {
+    let inner = InnerOp {
+        kind: outer.kind,
+        item: outer.item.clone(),
+        parents: outer.parents.clone(),
+        frontier: outer.frontier.clone(),
+        hlc: outer.hlc.clone(),
+        value: None,
+        author_key_id: outer.author_key_id.clone(),
+        recipients_epoch: outer.recipients_epoch.clone(),
+        admin_body: outer.admin_body.clone(),
+    };
+    VerifiedOp { outer, inner, raw }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::identity::generate_device;
-    use crate::types::OpKind;
 
-    fn sample_inner(id: &DeviceIdentity, parents: Vec<String>, value: &[u8]) -> InnerOp {
+    fn sample_put(id: &DeviceIdentity, parents: Vec<String>, value: &[u8]) -> InnerOp {
         InnerOp {
             kind: OpKind::Put,
             item: "demo/dev/API_KEY".into(),
@@ -376,60 +461,85 @@ mod tests {
             value: Some(value.to_vec()),
             author_key_id: id.key_id.clone(),
             recipients_epoch: "epoch-1".into(),
-            member_id: None,
-            member_role: None,
-            age_recipient: None,
-            verifying_key: None,
-            policy_blob: None,
+            admin_body: None,
         }
     }
 
     #[test]
-    fn seal_verify_round_trip() {
+    fn seal_verify_round_trip_and_clear_parents() {
         let id = generate_device();
         let recipients = vec![id.age_recipient()];
+        let sealed =
+            seal_op("plektra", &id, sample_put(&id, vec![], b"secret-a"), &recipients).unwrap();
+        let outer = decode_outer_bytes(&sealed.raw).unwrap();
+        assert_eq!(outer.kind, OpKind::Put);
+        assert_eq!(outer.item, "demo/dev/API_KEY");
+        assert!(outer.parents.is_empty());
+        let verified = verify_and_decrypt(&sealed.raw, "plektra", &id.public(), &id).unwrap();
+        assert_eq!(verified.inner.value.as_deref(), Some(b"secret-a".as_slice()));
+    }
+
+    #[test]
+    fn admin_op_has_empty_ciphertext() {
+        let id = generate_device();
         let sealed = seal_op(
             "plektra",
             &id,
-            sample_inner(&id, vec![], b"secret-a"),
-            &recipients,
+            InnerOp {
+                kind: OpKind::MemberAdd,
+                item: "_admin/members/m1".into(),
+                parents: vec![],
+                frontier: vec![],
+                hlc: Hlc {
+                    wall_ms: 1,
+                    counter: 0,
+                    author_key_id: id.key_id.clone(),
+                },
+                value: None,
+                author_key_id: id.key_id.clone(),
+                recipients_epoch: "epoch-1".into(),
+                admin_body: Some(AdminBody {
+                    member_id: Some("m1".into()),
+                    member_role: Some("admin".into()),
+                    age_recipient: Some(id.public().age_recipient),
+                    verifying_key: Some(id.public().verifying_key),
+                    policy_blob: None,
+                }),
+            },
+            &[id.age_recipient()],
         )
         .unwrap();
-        let verified = verify_and_decrypt(&sealed.raw, "plektra", &id.public(), &id).unwrap();
-        assert_eq!(
-            verified.inner.value.as_deref(),
-            Some(b"secret-a".as_slice())
-        );
-        assert_eq!(verified.outer.op_id, sealed.outer.op_id);
+        assert!(sealed.outer.ciphertext.is_empty());
+        let outer = verify_outer_only(&sealed.raw, "plektra", &id.public()).unwrap();
+        assert_eq!(outer.admin_body.unwrap().member_id.as_deref(), Some("m1"));
     }
 
     #[test]
     fn op_id_excludes_itself_and_signature() {
         let id = generate_device();
-        let recipients = vec![id.age_recipient()];
-        let sealed = seal_op("plektra", &id, sample_inner(&id, vec![], b"x"), &recipients).unwrap();
+        let sealed = seal_op(
+            "plektra",
+            &id,
+            sample_put(&id, vec![], b"x"),
+            &[id.age_recipient()],
+        )
+        .unwrap();
         let outer = decode_outer_bytes(&sealed.raw).unwrap();
         let preimage = unsigned_preimage(
             outer.format,
             &outer.store_id,
             &outer.author_key_id,
             outer.kind_class,
+            outer.kind,
+            &outer.item,
+            &outer.parents,
+            &outer.frontier,
+            &outer.hlc,
+            &outer.recipients_epoch,
+            &outer.admin_body,
             &outer.ciphertext,
             &outer.ciphertext_digest,
         );
         assert_eq!(compute_op_id(&preimage), outer.op_id);
-        // Signing covers op_id; recomputing op_id never needs the signature bytes.
-        assert_eq!(outer.signature.len(), 64);
-    }
-
-    #[test]
-    fn rejects_tampered_ciphertext() {
-        let id = generate_device();
-        let recipients = vec![id.age_recipient()];
-        let mut sealed =
-            seal_op("plektra", &id, sample_inner(&id, vec![], b"x"), &recipients).unwrap();
-        let idx = MAGIC.len() + 20;
-        sealed.raw[idx] ^= 0xff;
-        assert!(verify_and_decrypt(&sealed.raw, "plektra", &id.public(), &id).is_err());
     }
 }

@@ -12,9 +12,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   log over system SQLite, synced through directory or git relays), not an
   in-tree `peersqlite` scheme. The v1 design is in
   `docs/design/peer-provider-v1.md`. A Phase 1 core library now lives in
-  `secretspec-peer/` (system SQLite replica, causal multi-value conflicts,
-  frontier-based revoke classification, directory relay helpers). The CLI,
-  IPC endpoint, and packaging are not shipped yet.
+  `secretspec-peer/` (clear signed causal metadata with age only on put values,
+  historical device-key registry, system SQLite replica, causal multi-value
+  conflicts, frontier-based revoke classification, atomic `dir:` relay
+  publish). The CLI, IPC endpoint, and packaging are not shipped yet.
 
 - A broker killed between its audit `attempt` and its outcome no longer leaves
   the backup stuck on an unfinished attempt (0.21.1-sudo.13+). Each broker call

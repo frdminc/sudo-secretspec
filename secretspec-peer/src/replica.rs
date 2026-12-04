@@ -1,11 +1,13 @@
 //! Local SQLite replica: schema, import, heads, materialization, membership.
 
 use crate::causality::{OpMeta, RevokeRelation, classify_revoke};
-use crate::envelope::{seal_op, verify_and_decrypt};
+use crate::envelope::{
+    decode_outer_bytes, seal_op, verified_from_outer, verify_and_decrypt, verify_outer_only,
+};
 use crate::error::{Error, Result};
 use crate::identity::{DeviceIdentity, DevicePublic, KeyId};
 use crate::types::{
-    ConflictPolicy, HeadView, Hlc, InnerOp, ItemState, MemberRole, OpKind, VerifiedOp,
+    AdminBody, ConflictPolicy, HeadView, Hlc, InnerOp, ItemState, MemberRole, OpKind, VerifiedOp,
     admin_member_item, revision_for,
 };
 use rusqlite::{Connection, OptionalExtension, params};
@@ -18,7 +20,7 @@ pub struct Replica {
     store_id: String,
     conn: Connection,
     identity: DeviceIdentity,
-    /// Known device publics keyed by key_id (includes self).
+    /// Known device publics keyed by key_id (current + historical).
     devices: HashMap<KeyId, DevicePublic>,
     conflict_policy: ConflictPolicy,
 }
@@ -41,20 +43,21 @@ pub enum ImportDisposition {
     Buffered,
     Quarantined,
     RejectedPostRevoke,
+    RejectedUnauthorized,
     Duplicate,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ClassifyOutcome {
+    Relation(Option<RevokeRelation>),
+    /// A remove's frontier still references ops we have not ingested.
+    NeedFrontier,
 }
 
 impl Replica {
     pub fn init(path: impl AsRef<Path>, store_id: &str, identity: DeviceIdentity) -> Result<Self> {
         let path = path.as_ref().to_path_buf();
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
-            }
-        }
+        ensure_private_parents(&path)?;
         let conn = Connection::open(&path)?;
         configure_connection(&conn)?;
         restrict_file(&path)?;
@@ -67,14 +70,16 @@ impl Replica {
             conflict_policy: ConflictPolicy::Fail,
         };
         replica.migrate()?;
+        let pub_dev = replica.identity.public();
         replica
             .devices
-            .insert(replica.identity.key_id.clone(), replica.identity.public());
+            .insert(replica.identity.key_id.clone(), pub_dev.clone());
+        // Bootstrap historical registry with local device (spec §4.6).
+        replica.persist_device_key(&pub_dev, "bootstrap")?;
         replica.conn.execute(
             "INSERT OR REPLACE INTO local_meta(key, value) VALUES ('store_id', ?1), ('device_key_id', ?2)",
             params![store_id, replica.identity.key_id],
         )?;
-        // Genesis admin membership for this device.
         let member_id = format!("member:{}", &replica.identity.key_id[..16]);
         replica.append_member_add(&member_id, MemberRole::Admin)?;
         Ok(replica)
@@ -108,7 +113,7 @@ impl Replica {
             conflict_policy: ConflictPolicy::Fail,
         };
         replica.migrate()?;
-        replica.reload_devices_from_members()?;
+        replica.reload_devices_from_registry()?;
         Ok(replica)
     }
 
@@ -179,6 +184,12 @@ impl Replica {
               add_op_id TEXT NOT NULL,
               remove_op_id TEXT
             ) STRICT;
+            CREATE TABLE IF NOT EXISTS device_keys (
+              key_id TEXT PRIMARY KEY,
+              age_recipient TEXT NOT NULL,
+              verifying_key BLOB NOT NULL,
+              added_by_op_id TEXT NOT NULL
+            ) STRICT;
             CREATE TABLE IF NOT EXISTS values_mat (
               item TEXT PRIMARY KEY,
               state TEXT NOT NULL,
@@ -196,6 +207,20 @@ impl Replica {
               remove_op_id TEXT
             ) STRICT;
             ",
+        )?;
+        Ok(())
+    }
+
+    fn persist_device_key(&self, device: &DevicePublic, added_by_op_id: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR IGNORE INTO device_keys(key_id, age_recipient, verifying_key, added_by_op_id)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![
+                device.key_id,
+                device.age_recipient,
+                device.verifying_key.as_slice(),
+                added_by_op_id,
+            ],
         )?;
         Ok(())
     }
@@ -291,25 +316,30 @@ impl Replica {
         Ok(out)
     }
 
-    pub fn put(&mut self, item: &str, value: &[u8]) -> Result<VerifiedOp> {
-        self.ensure_can_write(item)?;
-        let parents = self.heads_for_item(item)?;
-        let frontier = self.current_frontier()?;
-        let inner = InnerOp {
-            kind: OpKind::Put,
+    fn item_write_inner(&self, kind: OpKind, item: &str, value: Option<Vec<u8>>) -> Result<InnerOp> {
+        let parents = if kind == OpKind::Delete {
+            self.heads_for_item(item)?
+        } else if kind == OpKind::Put {
+            self.heads_for_item(item)?
+        } else {
+            Vec::new()
+        };
+        Ok(InnerOp {
+            kind,
             item: item.to_string(),
             parents,
-            frontier,
+            frontier: self.current_frontier()?,
             hlc: self.next_hlc()?,
-            value: Some(value.to_vec()),
+            value,
             author_key_id: self.identity.key_id.clone(),
             recipients_epoch: "local".into(),
-            member_id: None,
-            member_role: None,
-            age_recipient: None,
-            verifying_key: None,
-            policy_blob: None,
-        };
+            admin_body: None,
+        })
+    }
+
+    pub fn put(&mut self, item: &str, value: &[u8]) -> Result<VerifiedOp> {
+        self.ensure_can_write(item)?;
+        let inner = self.item_write_inner(OpKind::Put, item, Some(value.to_vec()))?;
         let sealed = seal_op(
             &self.store_id,
             &self.identity,
@@ -326,7 +356,6 @@ impl Replica {
         if heads.is_empty() {
             return Ok(None);
         }
-        // Idempotent delete: if sole head is already a tombstone, no-op.
         if heads.len() == 1 {
             let deleted: i64 = self.conn.query_row(
                 "SELECT deleted FROM ops WHERE op_id = ?1",
@@ -337,22 +366,8 @@ impl Replica {
                 return Ok(None);
             }
         }
-        let frontier = self.current_frontier()?;
-        let inner = InnerOp {
-            kind: OpKind::Delete,
-            item: item.to_string(),
-            parents: heads,
-            frontier,
-            hlc: self.next_hlc()?,
-            value: None,
-            author_key_id: self.identity.key_id.clone(),
-            recipients_epoch: "local".into(),
-            member_id: None,
-            member_role: None,
-            age_recipient: None,
-            verifying_key: None,
-            policy_blob: None,
-        };
+        let mut inner = self.item_write_inner(OpKind::Delete, item, None)?;
+        inner.parents = heads;
         let sealed = seal_op(
             &self.store_id,
             &self.identity,
@@ -378,22 +393,8 @@ impl Replica {
             .value
             .ok_or_else(|| Error::msg("missing value for keep head"))?;
         self.ensure_can_write(item)?;
-        let frontier = self.current_frontier()?;
-        let inner = InnerOp {
-            kind: OpKind::Put,
-            item: item.to_string(),
-            parents: heads,
-            frontier,
-            hlc: self.next_hlc()?,
-            value: Some(value),
-            author_key_id: self.identity.key_id.clone(),
-            recipients_epoch: "local".into(),
-            member_id: None,
-            member_role: None,
-            age_recipient: None,
-            verifying_key: None,
-            policy_blob: None,
-        };
+        let mut inner = self.item_write_inner(OpKind::Put, item, Some(value))?;
+        inner.parents = heads;
         let sealed = seal_op(
             &self.store_id,
             &self.identity,
@@ -404,13 +405,25 @@ impl Replica {
         Ok(sealed)
     }
 
-    fn append_member_add(&mut self, member_id: &str, role: MemberRole) -> Result<VerifiedOp> {
+    fn member_admin_inner(
+        &self,
+        kind: OpKind,
+        member_id: &str,
+        role: Option<MemberRole>,
+        device: Option<&DevicePublic>,
+    ) -> Result<InnerOp> {
         let item = admin_member_item(member_id);
         let parents = self.heads_for_item(&item)?;
         let frontier = self.current_frontier()?;
-        let pub_dev = self.identity.public();
-        let inner = InnerOp {
-            kind: OpKind::MemberAdd,
+        let admin_body = Some(AdminBody {
+            member_id: Some(member_id.to_string()),
+            member_role: role.map(|r| r.as_str().to_string()),
+            age_recipient: device.map(|d| d.age_recipient.clone()),
+            verifying_key: device.map(|d| d.verifying_key),
+            policy_blob: None,
+        });
+        Ok(InnerOp {
+            kind,
             item,
             parents,
             frontier,
@@ -418,12 +431,18 @@ impl Replica {
             value: None,
             author_key_id: self.identity.key_id.clone(),
             recipients_epoch: "local".into(),
-            member_id: Some(member_id.to_string()),
-            member_role: Some(role.as_str().to_string()),
-            age_recipient: Some(pub_dev.age_recipient),
-            verifying_key: Some(pub_dev.verifying_key),
-            policy_blob: None,
-        };
+            admin_body,
+        })
+    }
+
+    fn append_member_add(&mut self, member_id: &str, role: MemberRole) -> Result<VerifiedOp> {
+        let pub_dev = self.identity.public();
+        let inner = self.member_admin_inner(
+            OpKind::MemberAdd,
+            member_id,
+            Some(role),
+            Some(&pub_dev),
+        )?;
         let sealed = seal_op(
             &self.store_id,
             &self.identity,
@@ -442,24 +461,8 @@ impl Replica {
     ) -> Result<VerifiedOp> {
         self.ensure_admin()?;
         self.register_device(device.clone());
-        let item = admin_member_item(member_id);
-        let parents = self.heads_for_item(&item)?;
-        let frontier = self.current_frontier()?;
-        let inner = InnerOp {
-            kind: OpKind::MemberAdd,
-            item,
-            parents,
-            frontier,
-            hlc: self.next_hlc()?,
-            value: None,
-            author_key_id: self.identity.key_id.clone(),
-            recipients_epoch: "local".into(),
-            member_id: Some(member_id.to_string()),
-            member_role: Some(role.as_str().to_string()),
-            age_recipient: Some(device.age_recipient.clone()),
-            verifying_key: Some(device.verifying_key),
-            policy_blob: None,
-        };
+        let inner =
+            self.member_admin_inner(OpKind::MemberAdd, member_id, Some(role), Some(device))?;
         let sealed = seal_op(
             &self.store_id,
             &self.identity,
@@ -472,24 +475,7 @@ impl Replica {
 
     pub fn remove_member(&mut self, member_id: &str) -> Result<VerifiedOp> {
         self.ensure_admin()?;
-        let item = admin_member_item(member_id);
-        let parents = self.heads_for_item(&item)?;
-        let frontier = self.current_frontier()?;
-        let inner = InnerOp {
-            kind: OpKind::MemberRemove,
-            item,
-            parents,
-            frontier,
-            hlc: self.next_hlc()?,
-            value: None,
-            author_key_id: self.identity.key_id.clone(),
-            recipients_epoch: "local".into(),
-            member_id: Some(member_id.to_string()),
-            member_role: None,
-            age_recipient: None,
-            verifying_key: None,
-            policy_blob: None,
-        };
+        let inner = self.member_admin_inner(OpKind::MemberRemove, member_id, None, None)?;
         let sealed = seal_op(
             &self.store_id,
             &self.identity,
@@ -500,10 +486,60 @@ impl Replica {
         Ok(sealed)
     }
 
+    /// Import using a known author public key (tests / callers with explicit key).
     pub fn import_raw(&mut self, raw: &[u8], author: &DevicePublic) -> Result<ImportDisposition> {
         self.register_device(author.clone());
-        let verified = verify_and_decrypt(raw, &self.store_id, author, &self.identity)?;
+        let verified = self.verify_incoming(raw, author)?;
         self.import_verified(verified)
+    }
+
+    /// Import by looking up `author_key_id` in the historical device-key registry.
+    pub fn import_bytes(&mut self, raw: &[u8]) -> Result<ImportDisposition> {
+        let outer = decode_outer_bytes(raw)?;
+        let author = self
+            .lookup_device(&outer.author_key_id)?
+            .ok_or_else(|| Error::msg(format!("unknown author key {}", outer.author_key_id)))?;
+        let verified = self.verify_incoming(raw, &author)?;
+        self.import_verified(verified)
+    }
+
+    fn verify_incoming(&self, raw: &[u8], author: &DevicePublic) -> Result<VerifiedOp> {
+        let outer = verify_outer_only(raw, &self.store_id, author)?;
+        if outer.ciphertext.is_empty() {
+            return Ok(verified_from_outer(outer, raw.to_vec()));
+        }
+        // Prefer decrypt when local identity is a recipient; fall back to
+        // clear-metadata-only verified op if decrypt fails (e.g. revoked reader).
+        match verify_and_decrypt(raw, &self.store_id, author, &self.identity) {
+            Ok(v) => Ok(v),
+            Err(_) => Ok(verified_from_outer(outer, raw.to_vec())),
+        }
+    }
+
+    fn lookup_device(&self, key_id: &str) -> Result<Option<DevicePublic>> {
+        if let Some(d) = self.devices.get(key_id) {
+            return Ok(Some(d.clone()));
+        }
+        let row: Option<(String, Vec<u8>)> = self
+            .conn
+            .query_row(
+                "SELECT age_recipient, verifying_key FROM device_keys WHERE key_id = ?1",
+                params![key_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        Ok(row.and_then(|(age_recipient, verifying_key)| {
+            if verifying_key.len() != 32 {
+                return None;
+            }
+            let mut key = [0u8; 32];
+            key.copy_from_slice(&verifying_key);
+            Some(DevicePublic {
+                key_id: key_id.to_string(),
+                age_recipient,
+                verifying_key: key,
+            })
+        }))
     }
 
     pub fn import_verified(&mut self, op: VerifiedOp) -> Result<ImportDisposition> {
@@ -518,23 +554,22 @@ impl Replica {
         if exists.is_some() {
             return Ok(ImportDisposition::Duplicate);
         }
-        // Parents present?
+
         for parent in &op.inner.parents {
-            let present: Option<String> = self
-                .conn
-                .query_row(
-                    "SELECT op_id FROM ops WHERE op_id = ?1 AND quarantined = 0 AND rejected = 0",
-                    params![parent],
-                    |row| row.get(0),
-                )
-                .optional()?;
-            if present.is_none() {
-                self.conn.execute(
-                    "INSERT OR REPLACE INTO buffered(op_id, raw, author_key_id) VALUES (?1, ?2, ?3)",
-                    params![op.outer.op_id, op.raw, op.outer.author_key_id],
-                )?;
-                return Ok(ImportDisposition::Buffered);
+            if !self.op_ready(parent)? {
+                return self.buffer_op(&op);
             }
+        }
+        // Frontier ids must be present so cross-DAG classification is not
+        // starved by shuffled delivery (Codex P2).
+        for fid in &op.inner.frontier {
+            if !self.op_exists(fid)? {
+                return self.buffer_op(&op);
+            }
+        }
+
+        if !self.authorize_imported_op(&op)? {
+            return self.insert_rejected(&op, ImportDisposition::RejectedUnauthorized);
         }
 
         let mut disposition = ImportDisposition::Applied;
@@ -542,21 +577,55 @@ impl Replica {
         let mut rejected = 0i64;
 
         if matches!(op.inner.kind, OpKind::Put | OpKind::Delete) {
-            if let Some(rel) = self.classify_against_removes(&op)? {
-                match rel {
-                    RevokeRelation::PreRevoke => {}
-                    RevokeRelation::PostRevoke => {
-                        rejected = 1;
-                        disposition = ImportDisposition::RejectedPostRevoke;
-                    }
-                    RevokeRelation::Concurrent => {
-                        quarantined = 1;
-                        disposition = ImportDisposition::Quarantined;
-                    }
+            match self.classify_against_removes(&op)? {
+                ClassifyOutcome::NeedFrontier => return self.buffer_op(&op),
+                ClassifyOutcome::Relation(Some(RevokeRelation::PostRevoke)) => {
+                    rejected = 1;
+                    disposition = ImportDisposition::RejectedPostRevoke;
                 }
+                ClassifyOutcome::Relation(Some(RevokeRelation::Concurrent)) => {
+                    quarantined = 1;
+                    disposition = ImportDisposition::Quarantined;
+                }
+                ClassifyOutcome::Relation(Some(RevokeRelation::PreRevoke))
+                | ClassifyOutcome::Relation(None) => {}
             }
         }
 
+        self.insert_op_row(&op, quarantined, rejected)?;
+
+        if rejected == 0 && quarantined == 0 {
+            self.apply_side_effects(&op)?;
+            self.rematerialize_item(&op.inner.item)?;
+        }
+        if matches!(op.inner.kind, OpKind::MemberRemove) {
+            if let Some(member_id) = op.inner.member_id() {
+                self.reclassify_writes_after_remove(member_id, &op.outer.op_id)?;
+            }
+        }
+        self.drain_buffered()?;
+        self.revisit_quarantine_after_graph_change()?;
+        Ok(disposition)
+    }
+
+    fn buffer_op(&self, op: &VerifiedOp) -> Result<ImportDisposition> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO buffered(op_id, raw, author_key_id) VALUES (?1, ?2, ?3)",
+            params![op.outer.op_id, op.raw, op.outer.author_key_id],
+        )?;
+        Ok(ImportDisposition::Buffered)
+    }
+
+    fn insert_rejected(
+        &mut self,
+        op: &VerifiedOp,
+        disposition: ImportDisposition,
+    ) -> Result<ImportDisposition> {
+        self.insert_op_row(op, 0, 1)?;
+        Ok(disposition)
+    }
+
+    fn insert_op_row(&self, op: &VerifiedOp, quarantined: i64, rejected: i64) -> Result<()> {
         let tx = self.conn.unchecked_transaction()?;
         tx.execute(
             "INSERT INTO ops(
@@ -578,7 +647,7 @@ impl Replica {
                 op.inner.hlc.wall_ms,
                 op.inner.hlc.counter,
                 op.inner.recipients_epoch,
-                op.inner.member_id,
+                op.inner.member_id(),
                 quarantined,
                 rejected,
             ],
@@ -603,22 +672,97 @@ impl Replica {
             )?;
         }
         tx.commit()?;
-
-        if rejected == 0 && quarantined == 0 {
-            self.apply_side_effects(&op)?;
-            self.rematerialize_item(&op.inner.item)?;
-        }
-        self.drain_buffered()?;
-        // Re-evaluate pending quarantine when removes arrive.
-        if matches!(op.inner.kind, OpKind::MemberRemove) {
-            self.reevaluate_quarantine()?;
-        }
-        Ok(disposition)
+        Ok(())
     }
 
-    fn classify_against_removes(&self, op: &VerifiedOp) -> Result<Option<RevokeRelation>> {
+    fn op_exists(&self, op_id: &str) -> Result<bool> {
+        let found: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT op_id FROM ops WHERE op_id = ?1",
+                params![op_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(found.is_some())
+    }
+
+    fn op_ready(&self, op_id: &str) -> Result<bool> {
+        let found: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT op_id FROM ops WHERE op_id = ?1 AND rejected = 0",
+                params![op_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(found.is_some())
+    }
+
+    fn active_member_count(&self) -> Result<i64> {
+        self.conn
+            .query_row(
+                "SELECT COUNT(*) FROM members WHERE active = 1",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(Into::into)
+    }
+
+    fn active_role_for_key(&self, key_id: &str) -> Result<Option<MemberRole>> {
+        let role: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT role FROM members WHERE key_id = ?1 AND active = 1",
+                params![key_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(role.and_then(|r| MemberRole::parse(&r)))
+    }
+
+    fn known_member_key(&self, key_id: &str) -> Result<bool> {
+        let found: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT key_id FROM members WHERE key_id = ?1",
+                params![key_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(found.is_some())
+    }
+
+    /// Authorize an imported op. Genesis `member_add` (empty parents, no
+    /// active members yet) is the only exception to admin/writer checks.
+    fn authorize_imported_op(&self, op: &VerifiedOp) -> Result<bool> {
+        let genesis = matches!(op.inner.kind, OpKind::MemberAdd)
+            && op.inner.parents.is_empty()
+            && self.active_member_count()? == 0;
+        if genesis {
+            return Ok(true);
+        }
+
+        let role = self.active_role_for_key(&op.outer.author_key_id)?;
+        match op.inner.kind {
+            OpKind::MemberAdd | OpKind::MemberRemove | OpKind::PolicySet => {
+                Ok(matches!(role, Some(MemberRole::Admin)))
+            }
+            OpKind::Put | OpKind::Delete => match role {
+                Some(MemberRole::Admin) | Some(MemberRole::Member) => Ok(true),
+                Some(MemberRole::Ci) => Ok(false),
+                None => {
+                    // Inactive / removed members may still have concurrent or
+                    // pre-revoke writes; classify_against_removes decides.
+                    // Never-members are unauthorized.
+                    self.known_member_key(&op.outer.author_key_id)
+                }
+            },
+        }
+    }
+
+    fn classify_against_removes(&self, op: &VerifiedOp) -> Result<ClassifyOutcome> {
         let author = &op.outer.author_key_id;
-        // Find member_id for author.
         let member_id: Option<String> = self
             .conn
             .query_row(
@@ -628,32 +772,24 @@ impl Replica {
             )
             .optional()?;
         let Some(member_id) = member_id else {
-            // Unknown author: treat as needing membership first; for genesis handled elsewhere.
-            return Ok(None);
+            return Ok(ClassifyOutcome::Relation(None));
         };
-        let remove_ops: Vec<String> = {
-            let mut stmt = self.conn.prepare(
-                "SELECT op_id FROM ops WHERE kind = 'member_remove' AND member_id = ?1
-                 AND quarantined = 0 AND rejected = 0",
-            )?;
-            let rows = stmt.query_map(params![member_id], |row| row.get(0))?;
-            let mut v = Vec::new();
-            for row in rows {
-                v.push(row?);
-            }
-            v
-        };
+        let remove_ops = self.remove_ops_for_member(&member_id)?;
         if remove_ops.is_empty() {
-            return Ok(None);
+            return Ok(ClassifyOutcome::Relation(None));
+        }
+        for rm in &remove_ops {
+            let frontier = self.frontier_of(rm)?;
+            for fid in &frontier {
+                if !self.op_exists(fid)? {
+                    return Ok(ClassifyOutcome::NeedFrontier);
+                }
+            }
         }
         let graph = self.load_op_meta()?;
-        // If any remove is post-revoke relative to O, reject.
-        // If all removes are pre-revoke (O → R), apply.
-        // If any is concurrent and none post, quarantine.
         let mut saw_concurrent = false;
         let mut all_pre = true;
         for rm in &remove_ops {
-            // Temporarily include O in the graph for classification.
             let mut g = graph.clone();
             g.insert(
                 op.outer.op_id.clone(),
@@ -664,7 +800,9 @@ impl Replica {
                 },
             );
             match classify_revoke(&op.outer.op_id, rm, &g) {
-                RevokeRelation::PostRevoke => return Ok(Some(RevokeRelation::PostRevoke)),
+                RevokeRelation::PostRevoke => {
+                    return Ok(ClassifyOutcome::Relation(Some(RevokeRelation::PostRevoke)));
+                }
                 RevokeRelation::Concurrent => {
                     saw_concurrent = true;
                     all_pre = false;
@@ -673,12 +811,155 @@ impl Replica {
             }
         }
         if saw_concurrent {
-            Ok(Some(RevokeRelation::Concurrent))
+            Ok(ClassifyOutcome::Relation(Some(RevokeRelation::Concurrent)))
         } else if all_pre {
-            Ok(Some(RevokeRelation::PreRevoke))
+            Ok(ClassifyOutcome::Relation(Some(RevokeRelation::PreRevoke)))
         } else {
-            Ok(None)
+            Ok(ClassifyOutcome::Relation(None))
         }
+    }
+
+    fn remove_ops_for_member(&self, member_id: &str) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT op_id FROM ops WHERE kind = 'member_remove' AND member_id = ?1
+             AND quarantined = 0 AND rejected = 0",
+        )?;
+        let rows = stmt.query_map(params![member_id], |row| row.get(0))?;
+        let mut v = Vec::new();
+        for row in rows {
+            v.push(row?);
+        }
+        Ok(v)
+    }
+
+    fn frontier_of(&self, op_id: &str) -> Result<Vec<String>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT frontier_id FROM op_frontier WHERE op_id = ?1")?;
+        let rows = stmt.query_map(params![op_id], |row| row.get(0))?;
+        let mut v = Vec::new();
+        for row in rows {
+            v.push(row?);
+        }
+        Ok(v)
+    }
+
+    /// When a removal arrives after a concurrent local write, reclassify that
+    /// member's already-applied puts/deletes so delivery order cannot leave
+    /// revoked writes visible (Codex P1).
+    fn reclassify_writes_after_remove(
+        &mut self,
+        member_id: &str,
+        remove_op_id: &str,
+    ) -> Result<()> {
+        let key_id: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT key_id FROM members WHERE member_id = ?1",
+                params![member_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(key_id) = key_id else {
+            return Ok(());
+        };
+        let candidates: Vec<(String, String)> = {
+            let mut stmt = self.conn.prepare(
+                "SELECT op_id, item FROM ops
+                 WHERE author_key_id = ?1
+                   AND kind IN ('put', 'delete')
+                   AND quarantined = 0 AND rejected = 0",
+            )?;
+            let rows = stmt.query_map(params![key_id], |row| Ok((row.get(0)?, row.get(1)?)))?;
+            let mut v = Vec::new();
+            for row in rows {
+                v.push(row?);
+            }
+            v
+        };
+        let graph = self.load_op_meta()?;
+        let mut touched = BTreeSet::new();
+        for (op_id, item) in candidates {
+            match classify_revoke(&op_id, remove_op_id, &graph) {
+                RevokeRelation::PreRevoke => {}
+                RevokeRelation::PostRevoke => {
+                    self.conn.execute(
+                        "UPDATE ops SET rejected = 1 WHERE op_id = ?1",
+                        params![op_id],
+                    )?;
+                    self.conn
+                        .execute("DELETE FROM quarantine WHERE op_id = ?1", params![op_id])?;
+                    touched.insert(item);
+                }
+                RevokeRelation::Concurrent => {
+                    self.conn.execute(
+                        "UPDATE ops SET quarantined = 1 WHERE op_id = ?1",
+                        params![op_id],
+                    )?;
+                    self.conn.execute(
+                        "INSERT OR REPLACE INTO quarantine(op_id, item, reason, remove_op_id)
+                         VALUES (?1, ?2, 'concurrent_revoke', ?3)",
+                        params![op_id, item, remove_op_id],
+                    )?;
+                    touched.insert(item);
+                }
+            }
+        }
+        for item in touched {
+            self.rematerialize_item(&item)?;
+        }
+        Ok(())
+    }
+
+    fn revisit_quarantine_after_graph_change(&mut self) -> Result<()> {
+        let quarantined: Vec<(String, String, Vec<u8>, String)> = {
+            let mut stmt = self.conn.prepare(
+                "SELECT q.op_id, q.item, o.raw, o.author_key_id
+                 FROM quarantine q JOIN ops o ON o.op_id = q.op_id
+                 WHERE o.quarantined = 1 AND o.rejected = 0",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })?;
+            let mut v = Vec::new();
+            for row in rows {
+                v.push(row?);
+            }
+            v
+        };
+        for (op_id, item, raw, author_key_id) in quarantined {
+            let Some(author) = self.lookup_device(&author_key_id)? else {
+                continue;
+            };
+            let Ok(verified) = self.verify_incoming(&raw, &author) else {
+                continue;
+            };
+            match self.classify_against_removes(&verified)? {
+                ClassifyOutcome::NeedFrontier => {}
+                ClassifyOutcome::Relation(Some(RevokeRelation::PreRevoke))
+                | ClassifyOutcome::Relation(None) => {
+                    self.conn.execute(
+                        "UPDATE ops SET quarantined = 0 WHERE op_id = ?1",
+                        params![op_id],
+                    )?;
+                    self.conn
+                        .execute("DELETE FROM quarantine WHERE op_id = ?1", params![op_id])?;
+                    self.apply_side_effects(&verified)?;
+                    self.rematerialize_item(&item)?;
+                }
+                ClassifyOutcome::Relation(Some(RevokeRelation::PostRevoke)) => {
+                    self.conn.execute(
+                        "UPDATE ops SET quarantined = 0, rejected = 1 WHERE op_id = ?1",
+                        params![op_id],
+                    )?;
+                    self.conn
+                        .execute("DELETE FROM quarantine WHERE op_id = ?1", params![op_id])?;
+                    self.rematerialize_item(&item)?;
+                }
+                ClassifyOutcome::Relation(Some(RevokeRelation::Concurrent)) => {}
+            }
+        }
+        Ok(())
     }
 
     fn load_op_meta(&self) -> Result<HashMap<String, OpMeta>> {
@@ -732,34 +1013,33 @@ impl Replica {
             OpKind::MemberAdd => {
                 let member_id = op
                     .inner
-                    .member_id
-                    .clone()
-                    .ok_or_else(|| Error::msg("member_add missing member_id"))?;
+                    .member_id()
+                    .ok_or_else(|| Error::msg("member_add missing member_id"))?
+                    .to_string();
                 let role = MemberRole::parse(
                     op.inner
-                        .member_role
-                        .as_deref()
+                        .member_role()
                         .ok_or_else(|| Error::msg("member_add missing role"))?,
                 )
                 .ok_or_else(|| Error::msg("bad role"))?;
                 let age_recipient = op
                     .inner
-                    .age_recipient
-                    .clone()
-                    .ok_or_else(|| Error::msg("member_add missing recipient"))?;
+                    .age_recipient()
+                    .ok_or_else(|| Error::msg("member_add missing recipient"))?
+                    .to_string();
                 let verifying_key = op
                     .inner
-                    .verifying_key
+                    .verifying_key()
                     .ok_or_else(|| Error::msg("member_add missing verifying_key"))?;
                 let key_id = crate::identity::key_id_from_verifying(&verifying_key);
-                self.devices.insert(
-                    key_id.clone(),
-                    DevicePublic {
-                        key_id: key_id.clone(),
-                        age_recipient: age_recipient.clone(),
-                        verifying_key,
-                    },
-                );
+                let device = DevicePublic {
+                    key_id: key_id.clone(),
+                    age_recipient: age_recipient.clone(),
+                    verifying_key,
+                };
+                self.devices.insert(key_id.clone(), device.clone());
+                // Historical registry: retain forever (spec §4.6).
+                self.persist_device_key(&device, &op.outer.op_id)?;
                 self.conn.execute(
                     "INSERT INTO members(member_id, role, key_id, age_recipient, verifying_key, active, add_op_id, remove_op_id)
                      VALUES (?1,?2,?3,?4,?5,1,?6,NULL)
@@ -780,13 +1060,13 @@ impl Replica {
             OpKind::MemberRemove => {
                 let member_id = op
                     .inner
-                    .member_id
-                    .clone()
+                    .member_id()
                     .ok_or_else(|| Error::msg("member_remove missing member_id"))?;
                 self.conn.execute(
                     "UPDATE members SET active = 0, remove_op_id = ?1 WHERE member_id = ?2",
                     params![op.outer.op_id, member_id],
                 )?;
+                // Do NOT delete from device_keys.
             }
             _ => {}
         }
@@ -794,7 +1074,6 @@ impl Replica {
     }
 
     fn rematerialize_item(&self, item: &str) -> Result<()> {
-        // Admin addresses are membership/policy graphs, not secret registers.
         if item.starts_with("_admin/") {
             self.conn
                 .execute("DELETE FROM values_mat WHERE item = ?1", params![item])?;
@@ -827,12 +1106,9 @@ impl Replica {
                     |row| row.get(0),
                 )?;
                 let author_pub = self
-                    .devices
-                    .get(&author)
-                    .cloned()
+                    .lookup_device(&author)?
                     .ok_or_else(|| Error::msg(format!("unknown author {author}")))?;
-                let verified =
-                    verify_and_decrypt(&raw, &self.store_id, &author_pub, &self.identity)?;
+                let verified = self.verify_incoming(&raw, &author_pub)?;
                 let value = verified
                     .inner
                     .value
@@ -845,7 +1121,6 @@ impl Replica {
             }
             return Ok(());
         }
-        // Conflict: store marker without picking a value (unless newest policy for reads only).
         self.conn.execute(
             "INSERT OR REPLACE INTO values_mat(item, state, op_id, value, author_key_id, wall_ms, counter, deleted)
              VALUES (?1, 'conflict', NULL, NULL, NULL, NULL, NULL, 0)",
@@ -872,25 +1147,24 @@ impl Replica {
             }
             let mut progressed = false;
             for (op_id, raw, author_key_id) in pending {
-                let author = match self.devices.get(&author_key_id) {
-                    Some(a) => a.clone(),
+                let author = match self.lookup_device(&author_key_id)? {
+                    Some(a) => a,
                     None => continue,
                 };
-                // Check parents now present.
-                let verified = verify_and_decrypt(&raw, &self.store_id, &author, &self.identity)?;
+                let verified = self.verify_incoming(&raw, &author)?;
                 let mut ready = true;
                 for parent in &verified.inner.parents {
-                    let present: Option<String> = self
-                        .conn
-                        .query_row(
-                            "SELECT op_id FROM ops WHERE op_id = ?1 AND quarantined = 0 AND rejected = 0",
-                            params![parent],
-                            |row| row.get(0),
-                        )
-                        .optional()?;
-                    if present.is_none() {
+                    if !self.op_ready(parent)? {
                         ready = false;
                         break;
+                    }
+                }
+                if ready {
+                    for fid in &verified.inner.frontier {
+                        if !self.op_exists(fid)? {
+                            ready = false;
+                            break;
+                        }
                     }
                 }
                 if !ready {
@@ -905,11 +1179,6 @@ impl Replica {
                 break;
             }
         }
-        Ok(())
-    }
-
-    fn reevaluate_quarantine(&mut self) -> Result<()> {
-        // Phase 1: leave concurrent quarantines until admin resolves; nothing automatic.
         Ok(())
     }
 
@@ -980,11 +1249,9 @@ impl Replica {
                 |row| row.get(0),
             )?;
             let author_pub = self
-                .devices
-                .get(&author)
-                .cloned()
+                .lookup_device(&author)?
                 .ok_or_else(|| Error::msg(format!("unknown author {author}")))?;
-            let verified = verify_and_decrypt(&raw, &self.store_id, &author_pub, &self.identity)?;
+            let verified = self.verify_incoming(&raw, &author_pub)?;
             verified.inner.value
         };
         let _ = item;
@@ -1077,7 +1344,33 @@ impl Replica {
         }
     }
 
-    fn reload_devices_from_members(&mut self) -> Result<()> {
+    fn reload_devices_from_registry(&mut self) -> Result<()> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT key_id, age_recipient, verifying_key FROM device_keys")?;
+        let rows = stmt.query_map([], |row| {
+            let key_id: String = row.get(0)?;
+            let age_recipient: String = row.get(1)?;
+            let verifying_key: Vec<u8> = row.get(2)?;
+            Ok((key_id, age_recipient, verifying_key))
+        })?;
+        for row in rows {
+            let (key_id, age_recipient, verifying_key) = row?;
+            if verifying_key.len() != 32 {
+                continue;
+            }
+            let mut key = [0u8; 32];
+            key.copy_from_slice(&verifying_key);
+            self.devices.insert(
+                key_id.clone(),
+                DevicePublic {
+                    key_id,
+                    age_recipient,
+                    verifying_key: key,
+                },
+            );
+        }
+        // Also load current members (covers DBs that predate device_keys fills).
         let mut stmt = self
             .conn
             .prepare("SELECT key_id, age_recipient, verifying_key FROM members")?;
@@ -1116,6 +1409,18 @@ impl Replica {
             .optional()
             .map_err(Into::into)
     }
+
+    pub fn has_device_key(&self, key_id: &str) -> Result<bool> {
+        let found: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT key_id FROM device_keys WHERE key_id = ?1",
+                params![key_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(found.is_some())
+    }
 }
 
 fn configure_connection(conn: &Connection) -> Result<()> {
@@ -1126,6 +1431,37 @@ fn configure_connection(conn: &Connection) -> Result<()> {
          PRAGMA synchronous=FULL;
          PRAGMA trusted_schema=OFF;",
     )?;
+    Ok(())
+}
+
+/// Create missing parent directories with mode `0700`. Never chmod a directory
+/// that already existed (Codex P2 — e.g. do not tighten `/tmp`).
+fn ensure_private_parents(db_path: &Path) -> Result<()> {
+    let Some(parent) = db_path.parent() else {
+        return Ok(());
+    };
+    let mut missing = Vec::new();
+    let mut cursor = parent.to_path_buf();
+    loop {
+        if cursor.exists() {
+            break;
+        }
+        missing.push(cursor.clone());
+        match cursor.parent() {
+            Some(p) if p != cursor.as_path() => cursor = p.to_path_buf(),
+            _ => break,
+        }
+    }
+    std::fs::create_dir_all(parent)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for dir in missing.into_iter().rev() {
+            if dir.exists() {
+                std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+            }
+        }
+    }
     Ok(())
 }
 
@@ -1149,13 +1485,8 @@ mod tests {
     use tempfile::tempdir;
 
     fn sync_from(src: &Replica, dst: &mut Replica) {
-        let authors: Vec<DevicePublic> = src.devices.values().cloned().collect();
         for raw in src.export_all_raw().unwrap() {
-            for author in &authors {
-                if dst.import_raw(&raw, author).is_ok() {
-                    break;
-                }
-            }
+            let _ = dst.import_bytes(&raw);
         }
     }
 
@@ -1201,8 +1532,8 @@ mod tests {
         let op_b = b.put(item, b"from-b").unwrap();
         assert_ne!(op_a.outer.op_id, op_b.outer.op_id);
 
-        b.import_raw(&op_a.raw, &a.identity().public()).unwrap();
-        a.import_raw(&op_b.raw, &b.identity().public()).unwrap();
+        b.import_bytes(&op_a.raw).unwrap();
+        a.import_bytes(&op_b.raw).unwrap();
 
         for replica in [&a, &b] {
             match replica.get(item).unwrap() {
@@ -1221,7 +1552,7 @@ mod tests {
             a.get(item).unwrap(),
             ItemState::Value { value, .. } if value == b"from-b"
         ));
-        b.import_raw(&resolved.raw, &a.identity().public()).unwrap();
+        b.import_bytes(&resolved.raw).unwrap();
         assert!(matches!(
             b.get(item).unwrap(),
             ItemState::Value { value, .. } if value == b"from-b"
@@ -1250,8 +1581,23 @@ mod tests {
         sync_from(&a, &mut b);
         let del = a.delete(item).unwrap().unwrap();
         let put = b.put(item, b"still").unwrap();
-        b.import_raw(&del.raw, &a.identity().public()).unwrap();
-        a.import_raw(&put.raw, &b.identity().public()).unwrap();
+        b.import_bytes(&del.raw).unwrap();
+        a.import_bytes(&put.raw).unwrap();
         assert!(matches!(a.get(item).unwrap(), ItemState::Conflict { .. }));
+    }
+
+    #[test]
+    fn device_key_retained_after_remove() {
+        let dir = tempdir().unwrap();
+        let a_id = generate_device();
+        let b_id = generate_device();
+        let path = dir.path().join("replica.db");
+        let mut a = Replica::init(&path, "plektra", a_id).unwrap();
+        let b_pub = b_id.public();
+        let b_member = format!("member:{}", &b_pub.key_id[..16]);
+        a.add_member(&b_member, MemberRole::Member, &b_pub).unwrap();
+        assert!(a.has_device_key(&b_pub.key_id).unwrap());
+        a.remove_member(&b_member).unwrap();
+        assert!(a.has_device_key(&b_pub.key_id).unwrap());
     }
 }

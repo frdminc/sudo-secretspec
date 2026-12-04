@@ -14,7 +14,8 @@ pub mod types;
 
 pub use causality::{RevokeRelation, classify_revoke, happened_before};
 pub use envelope::{
-    compute_op_id, decode_outer_bytes, seal_op, unsigned_preimage, verify_and_decrypt,
+    compute_op_id, decode_outer_bytes, seal_op, unsigned_preimage, verified_from_outer,
+    verify_and_decrypt, verify_outer_only,
 };
 pub use error::{Error, Result};
 pub use identity::{DeviceIdentity, DevicePublic, KeyId, generate_device};

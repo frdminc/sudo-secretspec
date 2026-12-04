@@ -8,12 +8,9 @@ use tempfile::tempdir;
 fn exchange(a: &mut Replica, b: &mut Replica) {
     let a_ops = a.export_all_raw().unwrap();
     let b_ops = b.export_all_raw().unwrap();
-    let pubs = [a.identity().public(), b.identity().public()];
     for raw in a_ops.iter().chain(b_ops.iter()) {
-        for author in &pubs {
-            let _ = a.import_raw(raw, author);
-            let _ = b.import_raw(raw, author);
-        }
+        let _ = a.import_bytes(raw);
+        let _ = b.import_bytes(raw);
     }
 }
 

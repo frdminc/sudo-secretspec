@@ -4,17 +4,8 @@ use secretspec_peer::{ImportDisposition, ItemState, MemberRole, Replica, generat
 use tempfile::tempdir;
 
 fn sync_from(src: &Replica, dst: &mut Replica) {
-    let authors: Vec<_> = src
-        .export_all_raw()
-        .unwrap()
-        .into_iter()
-        .collect::<Vec<_>>();
-    // Try each known public from both sides by re-import attempts.
-    let pubs = [src.identity().public(), dst.identity().public()];
-    for raw in authors {
-        for author in &pubs {
-            let _ = dst.import_raw(&raw, author);
-        }
+    for raw in src.export_all_raw().unwrap() {
+        let _ = dst.import_bytes(&raw);
     }
 }
 
