@@ -126,15 +126,26 @@ in Phase 1 and locked by golden vectors):
 | `kind_class` | Coarse class: `item` or `admin` (so relays and replicas can route without decrypting). |
 | `ciphertext` | Age ciphertext of the inner layer. |
 | `ciphertext_digest` | Digest of `ciphertext` bound into the signature. |
-| `signature` | Ed25519 signature over a domain-separated canonical encoding of the outer fields except `signature` itself. |
+| `signature` | Ed25519 signature over a domain-separated canonical encoding of the outer fields **including** `op_id` and **excluding** `signature` itself. |
+
+Construction order (normative; avoids a digest fixed point):
+
+1. Assemble the unsigned outer fields **except** `op_id` and `signature`
+   (`format`, `store_id`, `author_key_id`, `kind_class`, `ciphertext`,
+   `ciphertext_digest`).
+2. Compute `op_id` = content address of that preimage (§4.4).
+3. Sign the canonical encoding of those fields **plus** `op_id`.
+4. Attach `signature`.
 
 Verification before any merge:
 
 1. `store_id` matches the local store.
-2. `author_key_id` is known (member device or, for bootstrap, the initiator).
-3. Signature verifies under that key.
-4. `ciphertext_digest` matches `ciphertext`.
-5. After decrypt (when the local identity is a recipient), the inner
+2. Recompute `op_id` from the preimage that excludes `op_id` and
+   `signature`; reject if it does not equal the stored `op_id`.
+3. `author_key_id` is known (member device or, for bootstrap, the initiator).
+4. Signature verifies under that key over the encoding that includes `op_id`.
+5. `ciphertext_digest` matches `ciphertext`.
+6. After decrypt (when the local identity is a recipient), the inner
    `author_key_id` equals the outer `author_key_id`.
 
 Failed verification → drop (or quarantine with a clear status reason); never
@@ -149,7 +160,8 @@ Plaintext fields:
 |---|---|
 | `kind` | `put` \| `delete` \| `member_add` \| `member_remove` \| `policy_set` \| `checkpoint` (checkpoint is Phase 4). |
 | `item` | For item ops: `{project}/{profile}/{key}` (same convention as `sqlite:`). For admin ops: a dedicated admin address space, for example `_admin/members/<member_id>`. |
-| `parents` | Ordered list of parent `op_id`s: the writer's local heads for that item at write time. Empty only for the first op on an item. |
+| `parents` | Ordered list of parent `op_id`s: the writer's local heads for **this same item** at write time. Empty only for the first op on an item. Same-item causality only. |
+| `frontier` | Authenticated **store-wide** causal context: the set of current head `op_id`s across **all** item addresses (including `_admin/…`) that this writer had accepted when creating the op. Used for cross-DAG happened-before (§6.4). May be empty only on the store's absolute genesis op. |
 | `hlc` | Hybrid logical clock `(wall_ms, counter, author_key_id)` for **display and optional tie-break only**. Not authority for conflict detection. |
 | `value` | Present for `put`: raw secret bytes. Absent for `delete` / admin ops as appropriate. |
 | `author_key_id` | MUST equal the outer signer. |
@@ -157,15 +169,28 @@ Plaintext fields:
 
 ### 4.4 Op identity
 
-`op_id` is a content address: a versioned, domain-separated digest of the
-canonical outer payload **including** ciphertext and **excluding** the
-signature bytes that would create a cycle—or, equivalently, digest of the
-signed message preimage plus a key id, as fixed by Phase 1 vectors. Either
-way:
+`op_id` is a content address of the **unsigned body**, not a digest of a
+structure that already contains `op_id`.
 
-- Same bytes ⇒ same `op_id` on every replica.
+Normative preimage (Phase 1 locks the exact canonical encoding in golden
+vectors):
+
+- Include: `format`, `store_id`, `author_key_id`, `kind_class`, `ciphertext`,
+  `ciphertext_digest` (domain-separated, length-prefixed or CBOR as chosen).
+- **Exclude:** `op_id` and `signature`.
+
+Then:
+
+1. `op_id = H(preimage)`.
+2. `signature = Sign(canonical(preimage ‖ op_id))` under the device Ed25519 key.
+
+Rules:
+
+- Same ciphertext and metadata ⇒ same `op_id` on every replica.
 - `op_id` contains no secret digest derived from `value`.
 - Relay paths use `op_id` only (§7).
+- Implementations MUST NOT define `op_id` as a hash of a payload that embeds
+  `op_id` (that would require a digest fixed point).
 
 ---
 
@@ -177,15 +202,17 @@ novel ciphers.
 
 ### 5.1 Encrypt-then-sign
 
-1. Build the inner plaintext (§4.3).
+1. Build the inner plaintext (§4.3), including same-item `parents` and the
+   store-wide `frontier`.
 2. Encrypt with age to the recipient set required by policy for that item
    (readers ∪ writers who must decrypt to continue a causal chain, plus any
    admin audit recipients defined in Phase 2—default: readers of that
    profile).
-3. Build the outer layer over the ciphertext and sign with the device
-   Ed25519 key.
-4. Bind: store id, kind class, author key id, and ciphertext digest are in
-   the signed outer encoding; inner author must match outer author after
+3. Build the outer unsigned body over the ciphertext (**without** `op_id` /
+   `signature`), compute `op_id = H(preimage)`, then sign the encoding that
+   includes `op_id` (§4.2, §4.4).
+4. Bind: store id, kind class, author key id, `op_id`, and ciphertext digest
+   are covered by the signature; inner author must match outer author after
    decrypt.
 
 ### 5.2 Device identity
@@ -285,20 +312,50 @@ Join flow (CLI §9):
 4. Subsequent item ops sealed after that policy epoch include the new
    recipient where grants require it.
 
-### 6.4 Revoke races and quarantine
+### 6.4 Cross-DAG causality, revoke races, and quarantine
 
-Concurrent histories that must not silently apply:
+Same-item `parents` alone cannot order a `member_remove` against that
+member's item writes: those ops live on separate addresses and graphs
+(§6.3). The authenticated `frontier` field (§4.3) supplies the missing
+cross-DAG context.
+
+**Happened-before across the store.** For accepted ops A and B, write
+A → B (A happened before B) when either:
+
+1. **Same item:** A is a proper ancestor of B by following `parents` within
+   that item's graph, or
+2. **Cross-DAG:** A equals some id in B.`frontier`, or A is a same-item
+   ancestor of some id in B.`frontier`.
+
+Replicas compute this only from verified, decrypted (or admin-visible)
+fields. Delivery order must not change the relation once both ops are
+present.
+
+**Classifying an item op O authored by member M against a `member_remove` R
+of M:**
+
+| Relation | Meaning | Required behavior |
+|---|---|---|
+| O → R | Admin had accepted O (or an O-descendant head) when issuing remove | Treat O as **pre-revoke**: materialize under ordinary item merge rules if otherwise valid. |
+| R → O | Writer had accepted the remove before writing O | Treat O as **post-revoke**: reject authorization; do not materialize (O should not have been authored by an honest member). |
+| neither | Incomparable under → | Treat as **concurrent with revoke**: **quarantine** O; show in `status`; do not materialize into `values` until an admin accepts or rejects. |
+
+`recipients_epoch` still diagnoses decrypt failures; it is **not** a
+substitute for `frontier` when deciding pre-revoke vs concurrent.
+
+Other cases:
 
 | Situation | Required behavior |
 |---|---|
-| Item `put` authored by M, concurrent with `member_remove` of M | Quarantine the item op; show in `status`. Do not materialize into `values` until an admin accepts or rejects. |
 | Item `put` sealed to recipients that omit a still-authorized reader because the writer had a stale policy epoch | Accept the op for causality, but `status` flags recipient lag; writers should re-sync policy and re-seal on next write. |
-| Two concurrent `policy_set` heads | Admin conflict: fail closed for authorization decisions that disagree; `status` lists both; resolve by a new `policy_set` parenting both heads. |
+| Two concurrent `policy_set` heads | Admin conflict: fail closed for authorization decisions that disagree; `status` lists both; resolve by a new `policy_set` parenting both heads (and carrying a frontier that joins both). |
 | `member_remove` after M already read a value | Op applies; rotation debt lists items M could decrypt under any policy epoch while authorized. |
 
 Quarantine is visible and actionable. It is never a silent drop (that would
 reintroduce lost rotations) and never a silent accept (that would ignore
-revoke).
+revoke). Phase 1 property tests MUST generate member_remove ∥ put pairs and
+assert classification matches the → relation above, independent of import
+order.
 
 ### 6.5 Rotation debt
 
@@ -378,18 +435,22 @@ git:/path/to/local/clone
 
 ## 8. IPC mapping (`secretspec.provider/1`)
 
-Claim (user):
+Claim (user `providers.d` document `peer.secretspec.json`). Matches the
+existing `ProviderClaim` shape in `secretspec/src/provider/external.rs`:
+absolute `executable` only; SecretSpec appends the fixed `provider` argument
+itself and must not take launch argv from the claim:
 
 ```json
 {
-  "scheme": "peer",
-  "protocol": "secretspec.provider/1",
-  "command": ["secretspec-peer", "provider"],
+  "executable": "/opt/homebrew/bin/secretspec-peer",
   "environment": ["SECRETSPEC_PEER_IDENTITY"]
 }
 ```
 
-`secretspec-peer provider` is the stdio endpoint. Capabilities and handlers:
+`executable` MUST be absolute (Homebrew, `/usr/local`, or another install
+prefix). Scheme comes from the claim filename (`peer.secretspec.json`), not
+from a field in the JSON. `secretspec-peer` with argv `provider` is the
+stdio endpoint. Capabilities and handlers:
 
 | Protocol method | Behavior |
 |---|---|
@@ -503,10 +564,12 @@ Under a path such as `secretspec-peer/vectors/` (exact crate layout in Phase
 1):
 
 1. **Envelope round-trip** — encode/decode draft format `0`; reject unknown
-   version; reject bad signature; reject inner/outer author mismatch.
+   version; reject bad signature; reject inner/outer author mismatch;
+   reject stored `op_id` that does not equal `H(preimage)` (§4.4).
 2. **Age seal** — fixed recipient keys; ciphertext decrypts to expected
    inner plaintext; wrong identity fails.
-3. **Op id stability** — same envelope bytes ⇒ same `op_id` on all platforms.
+3. **Op id stability** — same unsigned body ⇒ same `op_id` on all platforms;
+   preimage excludes `op_id` and `signature`.
 4. **Merge graphs** — tabulated cases:
    - linear put/put/delete
    - concurrent put/put → two heads
@@ -514,8 +577,10 @@ Under a path such as `secretspec-peer/vectors/` (exact crate layout in Phase
    - concurrent put/delete → two heads
    - idempotent re-import
    - shuffled delivery orders → identical heads
-5. **Admin** — member_add then put by new member; member_remove concurrent
-   with put → quarantine bit set in expected fixture output.
+5. **Admin / frontier** — member_add then put by new member; member_remove
+   with O → R (pre-revoke apply); member_remove ∥ put (neither direction)
+   → quarantine; R → O → reject; fixtures assert the same classification
+   under every import permutation.
 6. **Revision tokens** — `peer0:<op_id>` for single-head reads.
 
 Vectors use **fake secrets** only (`test-value-a`, etc.). No production
@@ -533,8 +598,10 @@ Over N replicas and random op interleavings:
 4. **Idempotent import** — re-importing any subset does not change state.
 5. **Order independence** — all permutations of a valid arrival sequence
    that respects parent buffering converge.
-6. **Revoke race** — generator includes member_remove ∥ put; assert
-   quarantine, never silent materialize.
+6. **Revoke race** — generator includes member_remove with controlled
+   frontiers vs puts by the removed member; assert pre-revoke apply,
+   concurrent quarantine, and post-revoke reject per §6.4, never silent
+   materialize of concurrent or post-revoke writes.
 
 ### 11.3 Harvest from PR #34
 
