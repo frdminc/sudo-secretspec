@@ -31,7 +31,13 @@ fn write_string_list(out: &mut Vec<u8>, values: &[String]) {
 
 fn read_string_list(r: &mut Reader<'_>) -> Result<Vec<String>> {
     let count = r.u32()? as usize;
-    let mut out = Vec::with_capacity(count);
+    // Do not trust `count` for allocation: a forged length could OOM before
+    // decoding fails. Cap and grow by push; decode errors stop the loop.
+    const MAX_STRING_LIST: usize = 65_536;
+    if count > MAX_STRING_LIST {
+        return Err(Error::envelope("string list too long"));
+    }
+    let mut out = Vec::new();
     for _ in 0..count {
         out.push(r.string()?);
     }
@@ -512,6 +518,15 @@ mod tests {
         assert!(sealed.outer.ciphertext.is_empty());
         let outer = verify_outer_only(&sealed.raw, "plektra", &id.public()).unwrap();
         assert_eq!(outer.admin_body.unwrap().member_id.as_deref(), Some("m1"));
+    }
+
+    #[test]
+    fn string_list_rejects_huge_declared_count() {
+        let mut bytes = Vec::new();
+        crate::codec::write_u32(&mut bytes, 10_000_000);
+        let mut r = crate::codec::Reader::new(&bytes);
+        let err = super::read_string_list(&mut r).unwrap_err();
+        assert!(err.to_string().contains("too long"));
     }
 
     #[test]

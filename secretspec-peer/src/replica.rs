@@ -133,8 +133,29 @@ impl Replica {
         self.conflict_policy = policy;
     }
 
-    pub fn register_device(&mut self, device: DevicePublic) {
+    pub fn register_device(&mut self, device: DevicePublic) -> Result<()> {
+        let expected = crate::identity::key_id_from_verifying(&device.verifying_key);
+        if device.key_id != expected {
+            return Err(Error::msg(
+                "device key_id does not match verifying_key fingerprint",
+            ));
+        }
+        if let Some(existing) = self.devices.get(&device.key_id) {
+            if existing.verifying_key != device.verifying_key {
+                return Err(Error::msg(
+                    "device key_id already bound to a different verifying_key",
+                ));
+            }
+        }
+        if let Some(stored) = self.lookup_device(&device.key_id)? {
+            if stored.verifying_key != device.verifying_key {
+                return Err(Error::msg(
+                    "historical device_keys entry disagrees with supplied verifying_key",
+                ));
+            }
+        }
         self.devices.insert(device.key_id.clone(), device);
+        Ok(())
     }
 
     fn migrate(&self) -> Result<()> {
@@ -189,6 +210,12 @@ impl Replica {
               age_recipient TEXT NOT NULL,
               verifying_key BLOB NOT NULL,
               added_by_op_id TEXT NOT NULL
+            ) STRICT;
+            CREATE TABLE IF NOT EXISTS member_key_bindings (
+              member_id TEXT NOT NULL,
+              key_id TEXT NOT NULL,
+              add_op_id TEXT NOT NULL,
+              PRIMARY KEY (member_id, key_id)
             ) STRICT;
             CREATE TABLE IF NOT EXISTS values_mat (
               item TEXT PRIMARY KEY,
@@ -460,7 +487,7 @@ impl Replica {
         device: &DevicePublic,
     ) -> Result<VerifiedOp> {
         self.ensure_admin()?;
-        self.register_device(device.clone());
+        self.register_device(device.clone())?;
         let inner =
             self.member_admin_inner(OpKind::MemberAdd, member_id, Some(role), Some(device))?;
         let sealed = seal_op(
@@ -488,8 +515,12 @@ impl Replica {
 
     /// Import using a known author public key (tests / callers with explicit key).
     pub fn import_raw(&mut self, raw: &[u8], author: &DevicePublic) -> Result<ImportDisposition> {
-        self.register_device(author.clone());
-        let verified = self.verify_incoming(raw, author)?;
+        self.register_device(author.clone())?;
+        // Prefer the historical registry binding when present.
+        let author = self
+            .lookup_device(&author.key_id)?
+            .unwrap_or_else(|| author.clone());
+        let verified = self.verify_incoming(raw, &author)?;
         self.import_verified(verified)
     }
 
@@ -552,6 +583,19 @@ impl Replica {
             )
             .optional()?;
         if exists.is_some() {
+            // Replay membership materialization if a prior crash committed the
+            // op row without side effects (Bugbot: committed ops skip replay).
+            if matches!(
+                op.inner.kind,
+                OpKind::MemberAdd | OpKind::MemberRemove | OpKind::PolicySet
+            ) {
+                if let Some(member_id) = op.inner.member_id() {
+                    if matches!(op.inner.kind, OpKind::MemberAdd) {
+                        let _ = self.record_member_add_bindings(&op);
+                    }
+                    self.rematerialize_member(member_id)?;
+                }
+            }
             return Ok(ImportDisposition::Duplicate);
         }
 
@@ -592,13 +636,10 @@ impl Replica {
             }
         }
 
-        self.insert_op_row(&op, quarantined, rejected)?;
+        // Insert op row + membership side effects in one transaction.
+        self.commit_op_and_side_effects(&op, quarantined, rejected)?;
 
-        if rejected == 0 && quarantined == 0 {
-            self.apply_side_effects(&op)?;
-            self.rematerialize_item(&op.inner.item)?;
-        }
-        if matches!(op.inner.kind, OpKind::MemberRemove) {
+        if matches!(op.inner.kind, OpKind::MemberRemove) && rejected == 0 && quarantined == 0 {
             if let Some(member_id) = op.inner.member_id() {
                 self.reclassify_writes_after_remove(member_id, &op.outer.op_id)?;
             }
@@ -621,11 +662,16 @@ impl Replica {
         op: &VerifiedOp,
         disposition: ImportDisposition,
     ) -> Result<ImportDisposition> {
-        self.insert_op_row(op, 0, 1)?;
+        self.commit_op_and_side_effects(op, 0, 1)?;
         Ok(disposition)
     }
 
-    fn insert_op_row(&self, op: &VerifiedOp, quarantined: i64, rejected: i64) -> Result<()> {
+    fn commit_op_and_side_effects(
+        &mut self,
+        op: &VerifiedOp,
+        quarantined: i64,
+        rejected: i64,
+    ) -> Result<()> {
         let tx = self.conn.unchecked_transaction()?;
         tx.execute(
             "INSERT INTO ops(
@@ -672,6 +718,11 @@ impl Replica {
             )?;
         }
         tx.commit()?;
+
+        if rejected == 0 && quarantined == 0 {
+            self.apply_side_effects(op)?;
+            self.rematerialize_item(&op.inner.item)?;
+        }
         Ok(())
     }
 
@@ -722,15 +773,7 @@ impl Replica {
     }
 
     fn known_member_key(&self, key_id: &str) -> Result<bool> {
-        let found: Option<String> = self
-            .conn
-            .query_row(
-                "SELECT key_id FROM members WHERE key_id = ?1",
-                params![key_id],
-                |row| row.get(0),
-            )
-            .optional()?;
-        Ok(found.is_some())
+        Ok(!self.member_ids_for_key(key_id)?.is_empty())
     }
 
     /// Authorize an imported op. Genesis `member_add` (empty parents, no
@@ -763,18 +806,15 @@ impl Replica {
 
     fn classify_against_removes(&self, op: &VerifiedOp) -> Result<ClassifyOutcome> {
         let author = &op.outer.author_key_id;
-        let member_id: Option<String> = self
-            .conn
-            .query_row(
-                "SELECT member_id FROM members WHERE key_id = ?1",
-                params![author],
-                |row| row.get(0),
-            )
-            .optional()?;
-        let Some(member_id) = member_id else {
+        // Historical bindings survive member_id key overwrite / re-add.
+        let member_ids = self.member_ids_for_key(author)?;
+        if member_ids.is_empty() {
             return Ok(ClassifyOutcome::Relation(None));
-        };
-        let remove_ops = self.remove_ops_for_member(&member_id)?;
+        }
+        let mut remove_ops = Vec::new();
+        for member_id in &member_ids {
+            remove_ops.extend(self.remove_ops_for_member(member_id)?);
+        }
         if remove_ops.is_empty() {
             return Ok(ClassifyOutcome::Relation(None));
         }
@@ -817,6 +857,25 @@ impl Replica {
         } else {
             Ok(ClassifyOutcome::Relation(None))
         }
+    }
+
+    fn member_ids_for_key(&self, key_id: &str) -> Result<Vec<String>> {
+        let mut set = BTreeSet::new();
+        let mut stmt = self
+            .conn
+            .prepare("SELECT member_id FROM member_key_bindings WHERE key_id = ?1")?;
+        let rows = stmt.query_map(params![key_id], |row| row.get::<_, String>(0))?;
+        for row in rows {
+            set.insert(row?);
+        }
+        let mut stmt = self
+            .conn
+            .prepare("SELECT member_id FROM members WHERE key_id = ?1")?;
+        let rows = stmt.query_map(params![key_id], |row| row.get::<_, String>(0))?;
+        for row in rows {
+            set.insert(row?);
+        }
+        Ok(set.into_iter().collect())
     }
 
     fn remove_ops_for_member(&self, member_id: &str) -> Result<Vec<String>> {
@@ -1008,68 +1067,176 @@ impl Replica {
         Ok(map)
     }
 
+    fn record_member_add_bindings(&mut self, op: &VerifiedOp) -> Result<()> {
+        let member_id = op
+            .inner
+            .member_id()
+            .ok_or_else(|| Error::msg("member_add missing member_id"))?
+            .to_string();
+        let age_recipient = op
+            .inner
+            .age_recipient()
+            .ok_or_else(|| Error::msg("member_add missing recipient"))?
+            .to_string();
+        let verifying_key = op
+            .inner
+            .verifying_key()
+            .ok_or_else(|| Error::msg("member_add missing verifying_key"))?;
+        let key_id = crate::identity::key_id_from_verifying(&verifying_key);
+        let device = DevicePublic {
+            key_id: key_id.clone(),
+            age_recipient: age_recipient.clone(),
+            verifying_key,
+        };
+        self.devices.insert(key_id.clone(), device.clone());
+        self.persist_device_key(&device, &op.outer.op_id)?;
+        self.conn.execute(
+            "INSERT OR IGNORE INTO member_key_bindings(member_id, key_id, add_op_id)
+             VALUES (?1, ?2, ?3)",
+            params![member_id, key_id, op.outer.op_id],
+        )?;
+        Ok(())
+    }
+
     fn apply_side_effects(&mut self, op: &VerifiedOp) -> Result<()> {
         match op.inner.kind {
             OpKind::MemberAdd => {
+                self.record_member_add_bindings(op)?;
                 let member_id = op
                     .inner
                     .member_id()
-                    .ok_or_else(|| Error::msg("member_add missing member_id"))?
-                    .to_string();
-                let role = MemberRole::parse(
-                    op.inner
-                        .member_role()
-                        .ok_or_else(|| Error::msg("member_add missing role"))?,
-                )
-                .ok_or_else(|| Error::msg("bad role"))?;
-                let age_recipient = op
-                    .inner
-                    .age_recipient()
-                    .ok_or_else(|| Error::msg("member_add missing recipient"))?
-                    .to_string();
-                let verifying_key = op
-                    .inner
-                    .verifying_key()
-                    .ok_or_else(|| Error::msg("member_add missing verifying_key"))?;
-                let key_id = crate::identity::key_id_from_verifying(&verifying_key);
-                let device = DevicePublic {
-                    key_id: key_id.clone(),
-                    age_recipient: age_recipient.clone(),
-                    verifying_key,
-                };
-                self.devices.insert(key_id.clone(), device.clone());
-                // Historical registry: retain forever (spec §4.6).
-                self.persist_device_key(&device, &op.outer.op_id)?;
-                self.conn.execute(
-                    "INSERT INTO members(member_id, role, key_id, age_recipient, verifying_key, active, add_op_id, remove_op_id)
-                     VALUES (?1,?2,?3,?4,?5,1,?6,NULL)
-                     ON CONFLICT(member_id) DO UPDATE SET
-                       role=excluded.role, key_id=excluded.key_id,
-                       age_recipient=excluded.age_recipient, verifying_key=excluded.verifying_key,
-                       active=1, add_op_id=excluded.add_op_id, remove_op_id=NULL",
-                    params![
-                        member_id,
-                        role.as_str(),
-                        key_id,
-                        age_recipient,
-                        verifying_key.as_slice(),
-                        op.outer.op_id,
-                    ],
-                )?;
+                    .ok_or_else(|| Error::msg("member_add missing member_id"))?;
+                self.rematerialize_member(member_id)?;
             }
             OpKind::MemberRemove => {
                 let member_id = op
                     .inner
                     .member_id()
                     .ok_or_else(|| Error::msg("member_remove missing member_id"))?;
-                self.conn.execute(
-                    "UPDATE members SET active = 0, remove_op_id = ?1 WHERE member_id = ?2",
-                    params![op.outer.op_id, member_id],
-                )?;
-                // Do NOT delete from device_keys.
+                // Do NOT delete from device_keys / member_key_bindings.
+                self.rematerialize_member(member_id)?;
             }
             _ => {}
         }
+        Ok(())
+    }
+
+    /// Materialize `members` from the unique admin-item head. Concurrent heads
+    /// do not last-writer-win: the member is marked inactive until resolved.
+    fn rematerialize_member(&mut self, member_id: &str) -> Result<()> {
+        let item = admin_member_item(member_id);
+        let heads = self.heads_for_item(&item)?;
+        if heads.is_empty() {
+            self.conn.execute(
+                "DELETE FROM members WHERE member_id = ?1",
+                params![member_id],
+            )?;
+            return Ok(());
+        }
+        if heads.len() > 1 {
+            // Conservative: concurrent membership → inactive until resolve.
+            self.conn.execute(
+                "UPDATE members SET active = 0 WHERE member_id = ?1",
+                params![member_id],
+            )?;
+            return Ok(());
+        }
+        let head = &heads[0];
+        let (kind, raw): (String, Vec<u8>) = self.conn.query_row(
+            "SELECT kind, raw FROM ops WHERE op_id = ?1",
+            params![head],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        if kind == "member_remove" {
+            self.conn.execute(
+                "UPDATE members SET active = 0, remove_op_id = ?1 WHERE member_id = ?2",
+                params![head, member_id],
+            )?;
+            // Ensure a row exists even if add was never materialized.
+            let exists: Option<String> = self
+                .conn
+                .query_row(
+                    "SELECT member_id FROM members WHERE member_id = ?1",
+                    params![member_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if exists.is_none() {
+                // Synthesize inactive stub from bindings if available.
+                let bind: Option<(String, String, Vec<u8>)> = self
+                    .conn
+                    .query_row(
+                        "SELECT b.key_id, d.age_recipient, d.verifying_key
+                         FROM member_key_bindings b
+                         JOIN device_keys d ON d.key_id = b.key_id
+                         WHERE b.member_id = ?1
+                         ORDER BY b.add_op_id DESC LIMIT 1",
+                        params![member_id],
+                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                    )
+                    .optional()?;
+                if let Some((key_id, age_recipient, verifying_key)) = bind {
+                    self.conn.execute(
+                        "INSERT INTO members(member_id, role, key_id, age_recipient, verifying_key, active, add_op_id, remove_op_id)
+                         VALUES (?1, 'member', ?2, ?3, ?4, 0, ?5, ?6)",
+                        params![
+                            member_id,
+                            key_id,
+                            age_recipient,
+                            verifying_key,
+                            head,
+                            head
+                        ],
+                    )?;
+                }
+            }
+            return Ok(());
+        }
+        if kind != "member_add" {
+            return Ok(());
+        }
+        let author_key: String = self.conn.query_row(
+            "SELECT author_key_id FROM ops WHERE op_id = ?1",
+            params![head],
+            |row| row.get(0),
+        )?;
+        let author = self
+            .lookup_device(&author_key)?
+            .ok_or_else(|| Error::msg(format!("unknown author {author_key}")))?;
+        let verified = self.verify_incoming(&raw, &author)?;
+        let role = MemberRole::parse(
+            verified
+                .inner
+                .member_role()
+                .ok_or_else(|| Error::msg("member_add missing role"))?,
+        )
+        .ok_or_else(|| Error::msg("bad role"))?;
+        let age_recipient = verified
+            .inner
+            .age_recipient()
+            .ok_or_else(|| Error::msg("member_add missing recipient"))?
+            .to_string();
+        let verifying_key = verified
+            .inner
+            .verifying_key()
+            .ok_or_else(|| Error::msg("member_add missing verifying_key"))?;
+        let key_id = crate::identity::key_id_from_verifying(&verifying_key);
+        self.conn.execute(
+            "INSERT INTO members(member_id, role, key_id, age_recipient, verifying_key, active, add_op_id, remove_op_id)
+             VALUES (?1,?2,?3,?4,?5,1,?6,NULL)
+             ON CONFLICT(member_id) DO UPDATE SET
+               role=excluded.role, key_id=excluded.key_id,
+               age_recipient=excluded.age_recipient, verifying_key=excluded.verifying_key,
+               active=1, add_op_id=excluded.add_op_id, remove_op_id=NULL",
+            params![
+                member_id,
+                role.as_str(),
+                key_id,
+                age_recipient,
+                verifying_key.as_slice(),
+                head,
+            ],
+        )?;
         Ok(())
     }
 
@@ -1170,10 +1337,27 @@ impl Replica {
                 if !ready {
                     continue;
                 }
+                // Remove from buffer only after a successful import so a failed
+                // classify/insert cannot drop the only copy (Bugbot).
+                // Delete first to avoid re-entrant drain seeing the same row,
+                // then restore on failure if the op was not committed.
                 self.conn
                     .execute("DELETE FROM buffered WHERE op_id = ?1", params![op_id])?;
-                self.import_verified(verified)?;
-                progressed = true;
+                match self.import_verified(verified) {
+                    Ok(_) => {
+                        progressed = true;
+                    }
+                    Err(e) => {
+                        if !self.op_exists(&op_id)? {
+                            self.conn.execute(
+                                "INSERT OR REPLACE INTO buffered(op_id, raw, author_key_id)
+                                 VALUES (?1, ?2, ?3)",
+                                params![op_id, raw, author_key_id],
+                            )?;
+                        }
+                        return Err(e);
+                    }
+                }
             }
             if !progressed {
                 break;
@@ -1400,14 +1584,20 @@ impl Replica {
     }
 
     pub fn member_id_for_key(&self, key_id: &str) -> Result<Option<String>> {
-        self.conn
+        let ids = self.member_ids_for_key(key_id)?;
+        Ok(ids.into_iter().next())
+    }
+
+    pub fn member_is_active(&self, member_id: &str) -> Result<bool> {
+        let active: Option<i64> = self
+            .conn
             .query_row(
-                "SELECT member_id FROM members WHERE key_id = ?1",
-                params![key_id],
+                "SELECT active FROM members WHERE member_id = ?1",
+                params![member_id],
                 |row| row.get(0),
             )
-            .optional()
-            .map_err(Into::into)
+            .optional()?;
+        Ok(active == Some(1))
     }
 
     pub fn has_device_key(&self, key_id: &str) -> Result<bool> {

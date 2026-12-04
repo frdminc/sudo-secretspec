@@ -2,7 +2,8 @@
 
 use secretspec_peer::types::{AdminBody, Hlc, InnerOp};
 use secretspec_peer::{
-    generate_device, ImportDisposition, ItemState, MemberRole, OpKind, Replica, seal_op,
+    generate_device, DevicePublic, ImportDisposition, ItemState, MemberRole, OpKind, Replica,
+    seal_op,
 };
 use std::os::unix::fs::PermissionsExt;
 use tempfile::tempdir;
@@ -252,4 +253,173 @@ fn init_does_not_chmod_existing_parent() {
     let _r = Replica::init(parent.join("replica.db"), "plektra", generate_device()).unwrap();
     let after = std::fs::metadata(&parent).unwrap().permissions().mode() & 0o777;
     assert_eq!(after, 0o755, "pre-existing parent must keep its mode");
+}
+
+#[test]
+fn readd_same_member_id_does_not_bypass_old_key_revoke() {
+    // High #2: after remove + re-add with a new device under the same member_id,
+    // the old key's post-revoke put must still classify (reject), not materialize.
+    let dir = tempdir().unwrap();
+    let admin_id = generate_device();
+    let old_id = generate_device();
+    let new_id = generate_device();
+    let mut admin = Replica::init(dir.path().join("a.db"), "plektra", admin_id).unwrap();
+    let old_pub = old_id.public();
+    let member = "member:stable-id".to_string();
+    admin
+        .add_member(&member, MemberRole::Member, &old_pub)
+        .unwrap();
+    std::fs::copy(dir.path().join("a.db"), dir.path().join("old.db")).unwrap();
+    let mut old = Replica::open(
+        dir.path().join("old.db"),
+        old_id,
+        [admin.identity().public(), old_pub.clone()],
+    )
+    .unwrap();
+
+    let item = "demo/dev/KEY";
+    admin.put(item, b"base").unwrap();
+    for raw in admin.export_all_raw().unwrap() {
+        let _ = old.import_bytes(&raw);
+    }
+
+    // Concurrent-ish: old writes after admin already removed in its view? Force
+    // post-revoke: sync remove into old first, then forge a put with empty
+    // frontier that claims to be after remove via frontier containing remove.
+    let rm = admin.remove_member(&member).unwrap();
+    old.import_bytes(&rm.raw).unwrap();
+
+    let post = seal_op(
+        "plektra",
+        old.identity(),
+        InnerOp {
+            kind: OpKind::Put,
+            item: item.into(),
+            parents: old.heads_for_item(item).unwrap(),
+            frontier: {
+                let mut f = old.current_frontier().unwrap();
+                if !f.iter().any(|x| x == &rm.outer.op_id) {
+                    f.push(rm.outer.op_id.clone());
+                }
+                f
+            },
+            hlc: Hlc {
+                wall_ms: 9_999,
+                counter: 0,
+                author_key_id: old.identity().key_id.clone(),
+            },
+            value: Some(b"after-revoke".to_vec()),
+            author_key_id: old.identity().key_id.clone(),
+            recipients_epoch: "local".into(),
+            admin_body: None,
+        },
+        &[old.identity().age_recipient(), admin.identity().age_recipient()],
+    )
+    .unwrap();
+
+    // Re-add under same member_id with a new key (overwrites members.key_id).
+    let new_pub = new_id.public();
+    admin
+        .add_member(&member, MemberRole::Member, &new_pub)
+        .unwrap();
+    assert!(admin.member_is_active(&member).unwrap());
+    assert_ne!(
+        admin.member_id_for_key(&old_pub.key_id).unwrap(),
+        None,
+        "old key remains historically bound"
+    );
+
+    let d = admin.import_raw(&post.raw, &old_pub).unwrap();
+    assert_eq!(d, ImportDisposition::RejectedPostRevoke);
+    match admin.get(item).unwrap() {
+        ItemState::Value { value, .. } => assert_eq!(value, b"base"),
+        other => panic!("post-revoke put must not materialize: {other:?}"),
+    }
+}
+
+#[test]
+fn import_raw_rejects_unbound_device_public() {
+    // High #3: key_id must be the fingerprint of verifying_key.
+    let dir = tempdir().unwrap();
+    let admin_id = generate_device();
+    let writer_id = generate_device();
+    let mut admin = Replica::init(dir.path().join("a.db"), "plektra", admin_id).unwrap();
+    let writer_pub = writer_id.public();
+    let member = format!("member:{}", &writer_pub.key_id[..16]);
+    admin
+        .add_member(&member, MemberRole::Member, &writer_pub)
+        .unwrap();
+    std::fs::copy(dir.path().join("a.db"), dir.path().join("w.db")).unwrap();
+    let mut writer = Replica::open(
+        dir.path().join("w.db"),
+        writer_id,
+        [admin.identity().public(), writer_pub.clone()],
+    )
+    .unwrap();
+    let put = writer.put("demo/dev/K", b"x").unwrap();
+
+    let attacker = generate_device();
+    let forged = DevicePublic {
+        key_id: writer_pub.key_id.clone(), // claim victim id
+        age_recipient: attacker.public().age_recipient,
+        verifying_key: attacker.public().verifying_key,
+    };
+    let err = admin.import_raw(&put.raw, &forged).unwrap_err();
+    assert!(
+        err.to_string().contains("fingerprint"),
+        "expected fingerprint mismatch, got {err}"
+    );
+}
+
+#[test]
+fn concurrent_membership_does_not_last_writer_win() {
+    // High #4: concurrent add+remove → both replicas agree (inactive), not LWW.
+    let dir = tempdir().unwrap();
+    let a_id = generate_device();
+    let b_id = generate_device();
+    let mut a = Replica::init(dir.path().join("a.db"), "plektra", a_id.clone()).unwrap();
+    let b_pub = b_id.public();
+    // B is also admin so it can remove concurrently.
+    a.add_member("member:b", MemberRole::Admin, &b_pub).unwrap();
+    std::fs::copy(dir.path().join("a.db"), dir.path().join("b.db")).unwrap();
+    let mut b = Replica::open(
+        dir.path().join("b.db"),
+        b_id,
+        [a.identity().public(), b_pub.clone()],
+    )
+    .unwrap();
+
+    let c_id = generate_device();
+    let c_pub = c_id.public();
+    let add = a
+        .add_member("member:c", MemberRole::Member, &c_pub)
+        .unwrap();
+    // B removes C without seeing the add in its frontier (concurrent).
+    // Craft remove with empty/parents from B's view before importing add.
+    let rm = b.remove_member("member:c");
+    // C was never added on B — remove_member still creates the remove op on the
+    // admin item (parents may be empty).
+    let rm = rm.unwrap();
+    assert!(!rm.inner.frontier.iter().any(|f| f == &add.outer.op_id));
+    assert!(!add.inner.frontier.iter().any(|f| f == &rm.outer.op_id));
+
+    a.import_bytes(&rm.raw).unwrap();
+    b.import_bytes(&add.raw).unwrap();
+
+    assert!(
+        !a.member_is_active("member:c").unwrap(),
+        "A must not LWW-activate on concurrent membership"
+    );
+    assert!(
+        !b.member_is_active("member:c").unwrap(),
+        "B must not LWW-activate on concurrent membership"
+    );
+    assert_eq!(
+        a.heads_for_item("_admin/members/member:c").unwrap().len(),
+        2
+    );
+    assert_eq!(
+        b.heads_for_item("_admin/members/member:c").unwrap().len(),
+        2
+    );
 }
