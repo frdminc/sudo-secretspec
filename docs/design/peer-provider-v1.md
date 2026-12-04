@@ -1,0 +1,593 @@
+# Peer provider v1 specification
+
+**Status:** Phase 0 specification (accepted direction; not yet implemented).
+**Date:** 2026-12-04
+**Scope:** Shared, multi-writer secrets for this fork and for any SecretSpec
+≥0.21 client that can load an external provider. Not upstream product docs
+until Phase 4.
+**Decision source:** long-term CRDT path consult (Project store
+`docs/long-term-crdt-path-consult.md`). Maintainer accepted the verdict.
+**Supersedes:** in-tree `peersqlite://` prototype
+([PR #34](https://github.com/frdminc/sudo-secretspec/pull/34), closed; branch
+`cursor/peersqlite-crdt-0150` kept as reference only).
+
+This document is the Phase 0 gate: envelope, merge rules, membership and
+policy (including revoke races), crypto composition, relay layout, IPC
+mapping, CLI UX, threat model, test-vector plan, and fixed names. Phase 1
+implements the core library against this text. Format **1.0** freezes only
+after external review in Phase 4; until then the draft version is **0**.
+
+Private, single-writer secrets stay on the in-tree `sqlite:` provider. This
+spec covers the shared store only.
+
+---
+
+## 1. Fixed names
+
+| Role | Name | Notes |
+|---|---|---|
+| URI scheme | `peer` | External registration via `providers.d`. Never ship an in-tree `peer` or `peersqlite` scheme under this design. |
+| Binary / package | `secretspec-peer` | Separate from `secretspec` and `sudo-secretspec`. |
+| IPC claim file | `peer.secretspec.json` | Written by `secretspec-peer setup` into the user `providers.d`. |
+| Environment (CI) | `SECRETSPEC_PEER_IDENTITY` | Opaque identity bundle; listed in the claim's `environment` allowlist. |
+| Credential (interactive) | `seal_passphrase` or device unlock via `client.credential` | Exact credential name fixed in Phase 2 claim; unlocks a local device key, never a shared store passphrase. |
+| Revision prefix | `peer0:` (draft) → `peer1:` (frozen 1.0) | Followed by the winning op id. Opaque; never a secret digest. |
+| Op file extension | `.op` | Content-addressed relay object. |
+
+Do not reuse `peersqlite` as a scheme, crate, or catalog name for the shipped
+product.
+
+---
+
+## 2. Product shape
+
+```toml
+[providers]
+private = "sqlite:~/.local/share/secretspec/plektra-private.db?history=true"
+team    = "peer://plektra"
+
+[profiles.dev]
+OPENAI_API_KEY = { description = "…", providers = ["team"] }
+```
+
+- `peer://<store-id>[?on_conflict=fail|newest]`
+  - `<store-id>` is a short, stable label chosen at `init` (for example
+    `plektra`). It is not a filesystem path.
+  - `on_conflict` defaults to `fail` (protocol `conflict` error when an item
+    has more than one head). `newest` is an explicit availability trade-off
+    for non-critical keys; it must never be the documented default for shared
+    rotation keys.
+- Shared secrets use **single-provider routes** (`providers = ["team"]`).
+  SecretSpec chains warn and continue on provider errors; a conflict must fail
+  closed rather than fall through to a private copy. Phase 4 proposes an
+  upstream route option to make fail-closed explicit.
+
+`secretspec-peer` owns storage, encryption, membership, and synchronization.
+`secretspec` talks to it only over `secretspec.provider/1` (JSON-RPC 2.0 over
+stdio), matching the existing external-provider architecture.
+
+---
+
+## 3. Replica model
+
+Each device keeps one local replica per store: a system-SQLite file (no
+`rusqlite` `bundled` feature on macOS; no loadable extensions). Suggested
+layout (exact paths fixed in Phase 2 packaging):
+
+```text
+~/.local/share/secretspec-peer/<store-id>/replica.db
+```
+
+Logical tables (names illustrative; Phase 1 owns the schema migration):
+
+| Table | Purpose |
+|---|---|
+| `ops` | Every accepted op envelope (ciphertext + outer metadata + verification status). |
+| `op_parents` | Parent edges for each op. |
+| `heads` | Current head op id(s) per item address. |
+| `members` | Materialized membership from the admin DAG. |
+| `policy` | Materialized reader/writer grants per project/profile pattern. |
+| `values` | Materialized plaintext (or tombstone) for items the local identity can decrypt, when heads are unique. |
+| `quarantine` | Ops held pending membership/policy clarification (see §6.4). |
+| `local_meta` | Store id, local device key id, sync cursors, freshness timestamps. |
+
+Unix hygiene, carried from the parked prototype and the in-tree `sqlite:`
+provider: create parent dirs `0700`, database file `0600`,
+`PRAGMA secure_delete=ON`, `foreign_keys=ON`, `synchronous=FULL`,
+`trusted_schema=OFF`, `STRICT` tables, `journal_mode=DELETE` (or WAL only if
+Phase 1 proves multi-process local access needs it without widening the
+threat model).
+
+The replica is **never** the sync unit. Relays exchange individual op files
+(§7). Committing or copying `replica.db` into a relay is out of spec and a
+bug if any CLI path does it.
+
+---
+
+## 4. Op envelope
+
+### 4.1 Versioning
+
+Every op begins with a format version integer. Draft implementations write
+`0`. Format `1` is frozen only after Phase 4 review. A replica MUST reject
+ops with an unknown major version and MUST NOT rewrite foreign ops.
+
+### 4.2 Outer (signed) layer
+
+Fields (conceptual; encoding is CBOR or a length-prefixed binary form chosen
+in Phase 1 and locked by golden vectors):
+
+| Field | Meaning |
+|---|---|
+| `format` | Envelope version. |
+| `store_id` | Store this op belongs to. |
+| `op_id` | Content id of this op (see §4.4). |
+| `author_key_id` | Fingerprint of the Ed25519 device key that signs. |
+| `kind_class` | Coarse class: `item` or `admin` (so relays and replicas can route without decrypting). |
+| `ciphertext` | Age ciphertext of the inner layer. |
+| `ciphertext_digest` | Digest of `ciphertext` bound into the signature. |
+| `signature` | Ed25519 signature over a domain-separated canonical encoding of the outer fields except `signature` itself. |
+
+Verification before any merge:
+
+1. `store_id` matches the local store.
+2. `author_key_id` is known (member device or, for bootstrap, the initiator).
+3. Signature verifies under that key.
+4. `ciphertext_digest` matches `ciphertext`.
+5. After decrypt (when the local identity is a recipient), the inner
+   `author_key_id` equals the outer `author_key_id`.
+
+Failed verification → drop (or quarantine with a clear status reason); never
+materialize.
+
+### 4.3 Inner (encrypted) layer
+
+Age-encrypted to the current recipient set for that op's visibility (§5, §6).
+Plaintext fields:
+
+| Field | Meaning |
+|---|---|
+| `kind` | `put` \| `delete` \| `member_add` \| `member_remove` \| `policy_set` \| `checkpoint` (checkpoint is Phase 4). |
+| `item` | For item ops: `{project}/{profile}/{key}` (same convention as `sqlite:`). For admin ops: a dedicated admin address space, for example `_admin/members/<member_id>`. |
+| `parents` | Ordered list of parent `op_id`s: the writer's local heads for that item at write time. Empty only for the first op on an item. |
+| `hlc` | Hybrid logical clock `(wall_ms, counter, author_key_id)` for **display and optional tie-break only**. Not authority for conflict detection. |
+| `value` | Present for `put`: raw secret bytes. Absent for `delete` / admin ops as appropriate. |
+| `author_key_id` | MUST equal the outer signer. |
+| `recipients_epoch` | Identifier of the recipient set / policy generation used to seal this op (so decrypt failures can be diagnosed as "revoked" vs "corrupt"). |
+
+### 4.4 Op identity
+
+`op_id` is a content address: a versioned, domain-separated digest of the
+canonical outer payload **including** ciphertext and **excluding** the
+signature bytes that would create a cycle—or, equivalently, digest of the
+signed message preimage plus a key id, as fixed by Phase 1 vectors. Either
+way:
+
+- Same bytes ⇒ same `op_id` on every replica.
+- `op_id` contains no secret digest derived from `value`.
+- Relay paths use `op_id` only (§7).
+
+---
+
+## 5. Crypto composition
+
+Primitives only: **age** (X25519 recipients; scrypt only for local identity
+wrapping, never as the shared-store seal) and **Ed25519** signatures. No
+novel ciphers.
+
+### 5.1 Encrypt-then-sign
+
+1. Build the inner plaintext (§4.3).
+2. Encrypt with age to the recipient set required by policy for that item
+   (readers ∪ writers who must decrypt to continue a causal chain, plus any
+   admin audit recipients defined in Phase 2—default: readers of that
+   profile).
+3. Build the outer layer over the ciphertext and sign with the device
+   Ed25519 key.
+4. Bind: store id, kind class, author key id, and ciphertext digest are in
+   the signed outer encoding; inner author must match outer author after
+   decrypt.
+
+### 5.2 Device identity
+
+Each device holds:
+
+- An age X25519 identity (decrypt).
+- An Ed25519 signing key (author).
+
+Stored in the OS keychain / platform secret store when available; otherwise
+an age-scrypt wrapped file under the peer state directory with `0600`.
+Passphrase unlock goes through SecretSpec `client.credential` when the
+endpoint runs under `secretspec`, or through the CLI for `secretspec-peer`
+management commands.
+
+CI uses `SECRETSPEC_PEER_IDENTITY`: a single opaque bundle (age identity +
+signing key + membership attestation metadata) injected as one secret. CI
+identities are read-only members (§6).
+
+Hardware-backed identities (`age-plugin-se`, `age-plugin-yubikey`) are Phase
+4; the envelope must not assume software keys beyond "age identity + Ed25519
+key id".
+
+### 5.3 No shared store passphrase
+
+A single passphrase that can forge ops under any site id (the parked
+`peersqlite` seal) is forbidden. Compromise of one device compromises that
+device's keys only; recovery is revoke + rotate (§6.5).
+
+### 5.4 What encryption does not do
+
+Encryption does not claw back values a former member already read. Revoke
+prints rotation debt (§6.5). Git relays retain ciphertext forever unless the
+relay itself is rewritten out of band; treat relay contents as durable.
+
+---
+
+## 6. Merge rules and membership
+
+### 6.1 Causal multi-value register (item ops)
+
+Per item address:
+
+1. Import is **grow-only** and **idempotent**: known `op_id`s are no-ops.
+2. An op is applicable when every parent is present (or the parent set is
+   empty for a genesis write). Ops with missing parents wait in a buffer;
+   they are not heads.
+3. **Heads** = ops with no child yet among accepted ops for that item.
+4. Exactly one head ⇒ the register has that value (or tombstone).
+5. Two or more heads ⇒ **conflict**. All concurrent values are retained.
+   Default read behavior: fail (`conflict`). With `?on_conflict=newest`,
+   pick the head with the greatest `(hlc.wall_ms, hlc.counter, author_key_id)`
+   for availability only; `status` still reports the conflict.
+6. A new `put` or `delete` lists **all current local heads** as parents,
+   which resolves the conflict (graph join). `secretspec-peer resolve`
+   creates such an op without retyping a value when `--keep` names an
+   existing head's author or op id.
+7. Delivery order must not matter: after the same set of ops, every replica
+   computes the same heads and the same conflict set.
+
+### 6.2 Tombstones
+
+- `delete` is a first-class op with parents, not a physical row removal in
+  the op log.
+- A `delete` concurrent with a `put` yields a conflict (both heads retained),
+  never a silent resurrection rule or silent deletion win.
+- Idempotent delete: deleting an already-absent item (single tombstone head)
+  may no-op at the API layer without appending a redundant op, or append a
+  tombstone whose parent is the existing tombstone—Phase 1 picks one and
+  locks it with vectors. Cross-replica sync must still converge.
+
+### 6.3 Membership and policy (admin DAG)
+
+Admin ops form their **own** causal graphs (separate item addresses under
+`_admin/…`). Only devices in the **admin** role may author admin ops.
+Bootstrap: `init` creates the first admin member op with empty parents.
+
+v1 roles:
+
+| Role | Powers |
+|---|---|
+| Admin | Member add/remove, policy set, revoke, approve joins. |
+| Member | Read/write according to policy. |
+| CI member | Read-only; `check_writable` / `set` / `delete` always deny. |
+
+Policy maps `(project, profile pattern)` → reader groups and writer groups.
+Groups are sets of member ids (people or CI identities). Devices inherit
+their person's membership.
+
+Join flow (CLI §9):
+
+1. Applicant creates a device identity and a join request (signed).
+2. Optional: request carries a GitHub username; approver fetches
+   `https://github.com/<user>.keys` and checks the request signature against
+   those keys (TOFU / pin at approve time).
+3. Admin issues `member_add` (and initial group placement).
+4. Subsequent item ops sealed after that policy epoch include the new
+   recipient where grants require it.
+
+### 6.4 Revoke races and quarantine
+
+Concurrent histories that must not silently apply:
+
+| Situation | Required behavior |
+|---|---|
+| Item `put` authored by M, concurrent with `member_remove` of M | Quarantine the item op; show in `status`. Do not materialize into `values` until an admin accepts or rejects. |
+| Item `put` sealed to recipients that omit a still-authorized reader because the writer had a stale policy epoch | Accept the op for causality, but `status` flags recipient lag; writers should re-sync policy and re-seal on next write. |
+| Two concurrent `policy_set` heads | Admin conflict: fail closed for authorization decisions that disagree; `status` lists both; resolve by a new `policy_set` parenting both heads. |
+| `member_remove` after M already read a value | Op applies; rotation debt lists items M could decrypt under any policy epoch while authorized. |
+
+Quarantine is visible and actionable. It is never a silent drop (that would
+reintroduce lost rotations) and never a silent accept (that would ignore
+revoke).
+
+### 6.5 Rotation debt
+
+`secretspec-peer revoke` must:
+
+1. Append `member_remove` (and device removals).
+2. Print every item address whose ciphertext epochs included the revoked
+   member as recipient, with guidance to rotate at the vendor and
+   `secretspec set` again.
+3. Not claim the former member cannot still possess old plaintext.
+
+---
+
+## 7. Relay layout
+
+Relays are **dumb, append-oriented object stores**. They never interpret merge
+semantics and never receive the SQLite replica.
+
+### 7.1 Object path
+
+```text
+ops/<prefix>/<op_id>.op
+```
+
+- `<op_id>` is the content address (§4.4).
+- `<prefix>` is the first two hex characters of `op_id` (or an equivalent
+  stable shard) to keep directories shallow.
+- File body is the exact op envelope bytes.
+- Writes are add-only: never overwrite an existing `op_id`. A conflicting
+  body for the same `op_id` is a hard error (hash collision or corruption).
+
+Optional sidecar (not required for v1 correctness): `tips/<store-id>.txt`
+listing recently advertised op ids for faster pull. Tips are advisory;
+replicas still enumerate or fetch by known sets.
+
+### 7.2 `dir:` relay
+
+A filesystem directory (USB drive, Syncthing folder, shared volume):
+
+```text
+dir:/path/to/relay
+```
+
+Pull = read new `ops/**/*.op` files. Push = write local not-yet-uploaded ops
+with exclusive create. No SQLite file is placed in this tree.
+
+### 7.3 `git:` relay
+
+A git repository URL or path:
+
+```text
+git:git@github.com:org/plektra-secrets.git
+git:/path/to/local/clone
+```
+
+- Transport: system `git` binary only (not libgit2), non-interactive:
+  `GIT_TERMINAL_PROMPT=0`, SSH `BatchMode=yes`.
+- Layout inside the repo is the same `ops/<prefix>/<op_id>.op` tree.
+- Each push adds new blobs/files only. Because paths are content-addressed,
+  two writers pushing different ops do not produce git merge conflicts on
+  those paths. Concurrent tip updates may need a pull/rebase or merge of
+  **tree metadata only**; never merge file contents of an `.op`.
+- **Forbidden:** committing `replica.db`, identity files, or plaintext
+  exports.
+
+### 7.4 Sync behavior
+
+1. On the first provider operation of a session, if the local replica is
+   older than a freshness window, pull within the caller's deadline.
+2. If pull fails (offline, auth, timeout), continue with the local replica
+   when the operation can still succeed; surface staleness in `status`.
+3. After a successful local write, push new ops (best effort within deadline;
+   unpushed ops remain listed in `status`).
+4. `secretspec-peer sync` forces pull + push.
+
+---
+
+## 8. IPC mapping (`secretspec.provider/1`)
+
+Claim (user):
+
+```json
+{
+  "scheme": "peer",
+  "protocol": "secretspec.provider/1",
+  "command": ["secretspec-peer", "provider"],
+  "environment": ["SECRETSPEC_PEER_IDENTITY"]
+}
+```
+
+`secretspec-peer provider` is the stdio endpoint. Capabilities and handlers:
+
+| Protocol method | Behavior |
+|---|---|
+| `initialize` / lifecycle | Standard; honor deadlines and cancellation. |
+| `resolve_address` | Map SecretSpec address parts to `{project}/{profile}/{key}`. Honor `ref.item` as a full item key when present (same idea as `sqlite:`). |
+| `get` / `get_many` / `exists` | Decrypt if authorized. One head → found value. Multiple heads → `conflict` unless `on_conflict=newest`. Missing → not found. |
+| `set` | Policy preflight; append `put` with parents = current heads; push best effort. |
+| `delete` | Idempotent tombstone append when authorized. |
+| `check_writable` / `check_deletable` | Policy + membership preflight without writing. |
+| `describe_write_target` | Human-readable store id and scope only—no relay URL, no paths, no credentials. |
+| `revision` on found results | `peer0:<op_id>` (draft) of the winning head. Stable across replicas. No secret bytes in the token. |
+
+Errors (protocol kinds only; no backend remediation text in error messages):
+
+| Condition | Kind |
+|---|---|
+| Unresolved multi-head item | `conflict` |
+| Caller lacks grant | `permission_denied` |
+| Device identity locked / needs unlock | `interaction_required` |
+| Unknown store / misconfiguration | `invalid_request` or `unavailable` as appropriate |
+
+`client.credential` may unlock a passphrase-protected local identity when the
+client advertises that capability.
+
+Known UX limit (documented, Phase 4 upstream proposal): endpoints must not
+embed backend detail in errors, so `secretspec run` can only say "conflict".
+Authors use `secretspec-peer status` for sibling authors and clocks.
+
+---
+
+## 9. CLI UX
+
+Binary: `secretspec-peer`. Subcommands (names fixed for v1; flags may grow):
+
+| Command | Purpose |
+|---|---|
+| `setup` | Install/update the user `providers.d` claim. Explicit; packages must not silently write claims or edit sudoers/users/vaults. |
+| `init <store>` | Create store, local replica, first admin identity, choose default relay. |
+| `join <store>` | Create device identity + join request; optional `--as github:<user>`. |
+| `approve <store> <member>` | Admin accepts join; optional GitHub SSH key verification. |
+| `members <store>` | List members, devices, roles. |
+| `policy <store>` | Show or set reader/writer groups per profile pattern. |
+| `sync <store>` | Pull + push now. |
+| `status <store>` | Freshness, unpushed ops, conflicts, quarantine, recipient lag. |
+| `conflicts` / `resolve` | List conflicts; resolve by keeping an existing head or prompting a new value. |
+| `log <store>` | Who changed which item when (metadata only; never values). |
+| `revoke <store> <member>` | Remove member; print rotation debt. |
+| `ci-identity <store> <name>` | Mint a read-only CI bundle for given profile grants. |
+| `provider` | Stdio Secret Provider Protocol endpoint (not for humans). |
+
+Everyday secret read/write remains `secretspec get|set|run|check` against
+`peer://…` aliases. Operators should not need `secretspec-peer` except for
+membership, sync problems, and conflicts.
+
+---
+
+## 10. Threat model
+
+### 10.1 Assets
+
+- Secret plaintext values.
+- Membership and policy integrity (who can read/write).
+- Authorship integrity (who wrote an op).
+- Availability of the shared store for a small team and CI.
+
+### 10.2 Trust boundaries
+
+| Actor | Trust |
+|---|---|
+| Local device OS user running `secretspec-peer` | Trusted for that device's keys and replica. |
+| SecretSpec parent process | Trusted to speak the protocol; not trusted with raw device keys when unlock is separate. |
+| Relay operator (GitHub, folder host, Syncthing peer) | **Untrusted** for confidentiality and integrity of semantics. Sees ciphertext, op ids, approximate volume/timing. Cannot forge ops without a member signing key. Can delete or withhold ops (availability). |
+| Former member | May retain old plaintext; must not decrypt new epochs or author accepted ops after remove + replicas sync. |
+| Stolen device | Full compromise of that device identity until revoke propagates. |
+| Malicious current member | Can write values within their writer grants, withhold pushing, or seal to a stale recipient set; cannot forge another member's signature; cannot escalate to admin without admin key. |
+| Network eavesdropper | Same as relay observer if TLS/SSH is broken; otherwise sees only transport metadata. |
+
+### 10.3 Threats and mitigations
+
+| Threat | Mitigation |
+|---|---|
+| Relay tampers with op bytes | Signature verification fails; op dropped. |
+| Relay drops ops | Availability issue; `status` shows missing parents / staleness; out-of-band re-copy. |
+| Silent last-writer-wins on concurrent rotation | Forbidden by §6.1; conflicts retained and surfaced. |
+| Shared passphrase forgery | Forbidden by §5.3. |
+| Timestamp / clock poisoning changes served value | HLC is not authority for conflict detection; causality is parent graphs. |
+| Revoke race applies a removed member's write | Quarantine (§6.4). |
+| Chain fall-through hides `conflict` | Single-provider routes; docs; Phase 4 upstream fail-closed option. |
+| Companion root broker loads peer code from Homebrew prefix | Peer stays out of process; broker does not dlopen peer; no privileged install edits by default. |
+| Git history retains ciphertext after revoke | Expected; rotation debt; prefer private relays; encrypted item names if metadata privacy requires (Phase 2 decision: item paths are currently plaintext in inner layer—outer may carry only hashed item id for relay metadata privacy in a later revision). |
+| Malicious member exfiltrates all readable secrets | Within grant by definition; detect via `log`; revoke + rotate. |
+
+### 10.4 Non-goals (v1)
+
+- Confidentiality against the local OS admin on the same device.
+- Anonymous/metadata-hiding relays (traffic analysis resistance).
+- Consensus between mutually distrusting organizations (use hosted providers
+  via aliases instead).
+- Clawback of plaintext already read.
+
+---
+
+## 11. Test-vector and property-test plan
+
+Phase 1 locks behavior with checked-in vectors and property tests before any
+network code.
+
+### 11.1 Golden vectors
+
+Under a path such as `secretspec-peer/vectors/` (exact crate layout in Phase
+1):
+
+1. **Envelope round-trip** — encode/decode draft format `0`; reject unknown
+   version; reject bad signature; reject inner/outer author mismatch.
+2. **Age seal** — fixed recipient keys; ciphertext decrypts to expected
+   inner plaintext; wrong identity fails.
+3. **Op id stability** — same envelope bytes ⇒ same `op_id` on all platforms.
+4. **Merge graphs** — tabulated cases:
+   - linear put/put/delete
+   - concurrent put/put → two heads
+   - resolve join → one head
+   - concurrent put/delete → two heads
+   - idempotent re-import
+   - shuffled delivery orders → identical heads
+5. **Admin** — member_add then put by new member; member_remove concurrent
+   with put → quarantine bit set in expected fixture output.
+6. **Revision tokens** — `peer0:<op_id>` for single-head reads.
+
+Vectors use **fake secrets** only (`test-value-a`, etc.). No production
+key material.
+
+### 11.2 Property tests
+
+Over N replicas and random op interleavings:
+
+1. **Convergence** — same accepted op set ⇒ same heads per item.
+2. **No lost values** — every concurrent put remains reachable as a head
+   until explicitly joined.
+3. **Concurrency detection** — multi-head iff two ops are incomparable under
+   the parent partial order.
+4. **Idempotent import** — re-importing any subset does not change state.
+5. **Order independence** — all permutations of a valid arrival sequence
+   that respects parent buffering converge.
+6. **Revoke race** — generator includes member_remove ∥ put; assert
+   quarantine, never silent materialize.
+
+### 11.3 Harvest from PR #34
+
+Port scenarios from `cursor/peersqlite-crdt-0150` with **updated
+expectations** (conflicts where the old tests accepted either value). Reuse
+SQLite hygiene assertions (`0600`/`0700`, etc.). Do not port wall-clock LWW
+ordering, shared-passphrase seal, or unversioned JSON export.
+
+### 11.4 Fuzzing
+
+Fuzz the envelope decoder and import path (`fuzz/` integration in Phase 1).
+Invalid inputs must not panic; they must not be accepted as verified ops.
+
+### 11.5 Later phases
+
+- Phase 2: `conformance/ipc` cases for the peer endpoint; scripted two-device
+  + CI end-to-end gate from the consult.
+- Phase 3: Plektra pilot drills (real rotation + conflict).
+- Phase 4: external crypto review before format `1` freeze.
+
+---
+
+## 12. Packaging constraints (normative for later phases)
+
+- System / Homebrew SQLite linkage; no `bundled` on macOS.
+- No loadable SQLite extensions.
+- Pure-Rust crypto + system `git`.
+- Homebrew formula must not silently edit sudoers, users, vaults, or home
+  directory claims; `setup` is explicit.
+- Companion broker stays on private `sqlite:` unless a future, separate
+  decision introduces a root-owned peer claim for a concrete use case.
+
+---
+
+## 13. Phase 0 exit criteria
+
+- [x] Decision recorded and accepted.
+- [x] PR #34 closed/parked; reference branch retained.
+- [x] This specification landed in-repo.
+- [ ] Maintainer sign-off on this PR.
+- [ ] A reviewer other than the author reads §5 (crypto composition) and §6.4
+      (revoke races).
+
+Phase 1 starts only after those two remaining checks.
+
+---
+
+## 14. References
+
+- Consult (Project store): `docs/long-term-crdt-path-consult.md`
+- Parked prototype: https://github.com/frdminc/sudo-secretspec/pull/34
+- IPC architecture / protocol (published docs): `docs/src/content/docs/reference/ipc-architecture.mdx`, `provider-protocol.mdx`
+- In-tree private store: `docs/src/content/docs/providers/sqlite.mdx`
+- Endpoint precedent: `privileged-endpoint-proto/`
+- Revision contract notes: `secret-revisions.md`
+- Fork packaging rules: `FORK-AI.md`, `AGENTS.md`
