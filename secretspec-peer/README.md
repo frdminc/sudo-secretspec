@@ -45,7 +45,18 @@ secretspec-peer approve myteam member:alice   # admin
 # everyday reads/writes stay on secretspec against peer://myteam
 ```
 
-## Out of scope (later phases)
+## Phase 4 (harden / upstream prep)
 
-- Phase 3 Plektra pilot
-- Phase 4 format freeze, hardware identities, iroh/SSH direct transport, Windows packaging
+Design docs on `sudo-main` (not a format freeze):
+
+- Format **1.0 freeze criteria** and remaining backlog:
+  [`docs/design/peer-provider-v1.md`](../docs/design/peer-provider-v1.md) §15–§16
+- Upstream proposal drafts (texts ready; opening cachix/secretspec issues may
+  need interactive org auth):
+  - [`docs/design/upstream-provider-diagnostics.md`](../docs/design/upstream-provider-diagnostics.md)
+  - [`docs/design/upstream-fail-closed-routes.md`](../docs/design/upstream-fail-closed-routes.md)
+
+Still out of scope until separate PRs: hardware-backed identities, admin
+checkpoints/compaction, SSH then iroh direct transport (not Holepunch), Windows
+packaging that may bundle SQLite, and claiming format 1.0 without external
+review **and** a completed human pilot.

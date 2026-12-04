@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- Peer provider Phase 4 prep documents format **1.0 freeze criteria** (external
+  review plus completed human pilot; draft ops stay format `0` / `peer0:` until
+  then), the remaining harden backlog (hardware-backed identities, admin
+  checkpoints, SSH-then-iroh direct transport, Windows packaging), and additive
+  upstream proposal drafts for value-free provider diagnostics and fail-closed
+  provider routes (`docs/design/peer-provider-v1.md` §15–§16,
+  `docs/design/upstream-provider-diagnostics.md`,
+  `docs/design/upstream-fail-closed-routes.md`). No format freeze and no
+  upstream protocol change ship in this entry.
+
 - Shared multi-writer secrets use an external `peer://` provider served by the
   `secretspec-peer` binary (signed, end-to-end-encrypted causal op log over
   system SQLite, synced through `dir:` / `git:` relays), not an in-tree
