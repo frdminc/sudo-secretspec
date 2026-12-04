@@ -1,0 +1,27 @@
+[package]
+name = "secretspec-peer"
+version = "0.0.0-phase1.0"
+edition = "2024"
+publish = false
+description = "Phase 1 core library for the peer:// shared-secret store (no CLI/endpoint yet)"
+license = "Apache-2.0"
+
+[workspace]
+members = ["."]
+
+[dependencies]
+age = { version = "0.12", features = ["armor"] }
+ed25519-dalek = { version = "2.2", features = ["rand_core"] }
+hex = "0.4"
+rand = "0.8"
+rusqlite = { version = "0.31", default-features = true }
+sha2 = "0.10"
+thiserror = "2"
+zeroize = { version = "1", features = ["derive"] }
+
+[dev-dependencies]
+proptest = "1"
+tempfile = "3"
+
+[profile.release]
+lto = false

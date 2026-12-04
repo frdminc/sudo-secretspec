@@ -1,0 +1,24 @@
+//! Phase 1 core library for the `peer://` shared-secret store.
+//!
+//! Spec: `docs/design/peer-provider-v1.md` (draft format 0).
+//! No CLI, IPC endpoint, or packaging yet (Phase 2).
+
+pub mod causality;
+pub mod codec;
+pub mod envelope;
+pub mod error;
+pub mod identity;
+pub mod relay;
+pub mod replica;
+pub mod types;
+
+pub use causality::{RevokeRelation, classify_revoke, happened_before};
+pub use envelope::{
+    compute_op_id, decode_outer_bytes, seal_op, unsigned_preimage, verified_from_outer,
+    verify_and_decrypt, verify_outer_only,
+};
+pub use error::{Error, Result};
+pub use identity::{DeviceIdentity, DevicePublic, KeyId, generate_device};
+pub use relay::{export_ops_to_dir, list_op_files, op_rel_path, read_op_file, write_op_file};
+pub use replica::{ImportDisposition, MemberRecord, Replica};
+pub use types::*;
