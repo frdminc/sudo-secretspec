@@ -1,14 +1,17 @@
 //! Local SQLite replica: schema, import, heads, materialization, membership.
 
-use crate::causality::{OpMeta, RevokeRelation, classify_revoke};
+use crate::causality::{OpMeta, RevokeRelation, classify_revoke, happened_before};
 use crate::envelope::{
     decode_outer_bytes, seal_op, verified_from_outer, verify_and_decrypt, verify_outer_only,
 };
 use crate::error::{Error, Result};
 use crate::identity::{DeviceIdentity, DevicePublic, KeyId};
+use crate::policy::{
+    PolicyView, StorePolicy, encode_recipients_epoch, parse_recipients_epoch, split_item,
+};
 use crate::types::{
     AdminBody, ConflictPolicy, HeadView, Hlc, InnerOp, ItemState, MemberRole, OpKind, VerifiedOp,
-    admin_member_item, revision_for,
+    admin_member_item, admin_policy_item, revision_for,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -114,6 +117,39 @@ impl Replica {
         };
         replica.migrate()?;
         replica.reload_devices_from_registry()?;
+        Ok(replica)
+    }
+
+    /// Create an empty replica for a joining member (no genesis `member_add`).
+    /// The joiner then pulls ops from the relay, including the admin genesis.
+    pub fn bootstrap_empty(
+        path: impl AsRef<Path>,
+        store_id: &str,
+        identity: DeviceIdentity,
+    ) -> Result<Self> {
+        let path = path.as_ref().to_path_buf();
+        ensure_private_parents(&path)?;
+        let conn = Connection::open(&path)?;
+        configure_connection(&conn)?;
+        restrict_file(&path)?;
+        let mut replica = Self {
+            path,
+            store_id: store_id.to_string(),
+            conn,
+            devices: HashMap::new(),
+            identity,
+            conflict_policy: ConflictPolicy::Fail,
+        };
+        replica.migrate()?;
+        let pub_dev = replica.identity.public();
+        replica
+            .devices
+            .insert(replica.identity.key_id.clone(), pub_dev.clone());
+        replica.persist_device_key(&pub_dev, "bootstrap")?;
+        replica.conn.execute(
+            "INSERT OR REPLACE INTO local_meta(key, value) VALUES ('store_id', ?1), ('device_key_id', ?2)",
+            params![store_id, replica.identity.key_id],
+        )?;
         Ok(replica)
     }
 
@@ -233,6 +269,17 @@ impl Replica {
               reason TEXT NOT NULL,
               remove_op_id TEXT
             ) STRICT;
+            CREATE TABLE IF NOT EXISTS policy_mat (
+              id INTEGER PRIMARY KEY CHECK (id = 1),
+              blob BLOB NOT NULL,
+              op_id TEXT NOT NULL,
+              conflict INTEGER NOT NULL DEFAULT 0
+            ) STRICT;
+            CREATE TABLE IF NOT EXISTS op_recipients (
+              op_id TEXT NOT NULL,
+              key_id TEXT NOT NULL,
+              PRIMARY KEY (op_id, key_id)
+            ) STRICT;
             ",
         )?;
         Ok(())
@@ -325,14 +372,111 @@ impl Replica {
     }
 
     fn recipients_for_write(&self) -> Result<Vec<age::x25519::Recipient>> {
-        let mut out = Vec::new();
+        self.recipients_for_item_keys(&[])
+    }
+
+    /// Recipients for an item put: policy readers∪writers for the profile, plus
+    /// every active admin. CI keys are included only with an explicit profile
+    /// grant. With no matching policy, every active non-CI member (and admins).
+    fn recipient_key_ids_for_item(&self, item: &str) -> Result<Vec<KeyId>> {
+        let view = self.current_policy_view()?;
+        if matches!(view, PolicyView::Conflict) {
+            return Err(Error::PolicyConflict);
+        }
+        let profile = split_item(item).map(|(_, profile, _)| profile);
+        let mut key_ids = BTreeSet::new();
+
         let mut stmt = self
             .conn
-            .prepare("SELECT age_recipient FROM members WHERE active = 1")?;
-        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
-        for row in rows {
-            let s = row?;
-            let recipient: age::x25519::Recipient = s
+            .prepare("SELECT member_id, key_id, role FROM members WHERE active = 1")?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })?;
+        let members: Vec<_> = rows.collect::<std::result::Result<_, _>>()?;
+
+        let rules = match &view {
+            PolicyView::Rules(p) => Some(p),
+            PolicyView::Default => None,
+            PolicyView::Conflict => unreachable!(),
+        };
+
+        if let Some(profile) = profile {
+            if let Some(rule) = rules.and_then(|p| p.rule_for_profile(profile)) {
+                let allowed: HashSet<&str> = rule
+                    .readers
+                    .iter()
+                    .chain(rule.writers.iter())
+                    .map(String::as_str)
+                    .collect();
+                for (member_id, key_id, role) in &members {
+                    if role == "admin" || allowed.contains(member_id.as_str()) {
+                        key_ids.insert(key_id.clone());
+                    }
+                }
+            } else {
+                // No rule for this profile: ordinary members + admins only.
+                // CI must never receive ciphertext without an explicit grant.
+                for (_member_id, key_id, role) in &members {
+                    if role != "ci" {
+                        key_ids.insert(key_id.clone());
+                    }
+                }
+            }
+        } else {
+            for (_member_id, key_id, role) in &members {
+                if role != "ci" {
+                    key_ids.insert(key_id.clone());
+                }
+            }
+        }
+
+        if key_ids.is_empty() {
+            key_ids.insert(self.identity.key_id.clone());
+        }
+        Ok(key_ids.into_iter().collect())
+    }
+
+    fn recipients_for_item_keys(&self, key_ids: &[KeyId]) -> Result<Vec<age::x25519::Recipient>> {
+        if key_ids.is_empty() {
+            let mut out = Vec::new();
+            let mut stmt = self
+                .conn
+                .prepare("SELECT age_recipient FROM members WHERE active = 1")?;
+            let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+            for row in rows {
+                let s = row?;
+                let recipient: age::x25519::Recipient = s
+                    .parse()
+                    .map_err(|e| Error::crypto(format!("bad recipient: {e}")))?;
+                out.push(recipient);
+            }
+            if out.is_empty() {
+                out.push(self.identity.age_recipient());
+            }
+            return Ok(out);
+        }
+        let mut out = Vec::new();
+        for key_id in key_ids {
+            let age: Option<String> = self
+                .conn
+                .query_row(
+                    "SELECT age_recipient FROM members WHERE key_id = ?1 AND active = 1",
+                    params![key_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let age = match age {
+                Some(a) => a,
+                None => match self.lookup_device(key_id)? {
+                    Some(d) => d.age_recipient,
+                    None => continue,
+                },
+            };
+            let recipient: age::x25519::Recipient = age
                 .parse()
                 .map_err(|e| Error::crypto(format!("bad recipient: {e}")))?;
             out.push(recipient);
@@ -371,12 +515,14 @@ impl Replica {
 
     pub fn put(&mut self, item: &str, value: &[u8]) -> Result<VerifiedOp> {
         self.ensure_can_write(item)?;
-        let inner = self.item_write_inner(OpKind::Put, item, Some(value.to_vec()))?;
+        let key_ids = self.recipient_key_ids_for_item(item)?;
+        let mut inner = self.item_write_inner(OpKind::Put, item, Some(value.to_vec()))?;
+        inner.recipients_epoch = encode_recipients_epoch(&key_ids);
         let sealed = seal_op(
             &self.store_id,
             &self.identity,
             inner,
-            &self.recipients_for_write()?,
+            &self.recipients_for_item_keys(&key_ids)?,
         )?;
         self.import_verified(sealed.clone())?;
         Ok(sealed)
@@ -425,13 +571,15 @@ impl Replica {
             .value
             .ok_or_else(|| Error::msg("missing value for keep head"))?;
         self.ensure_can_write(item)?;
+        let key_ids = self.recipient_key_ids_for_item(item)?;
         let mut inner = self.item_write_inner(OpKind::Put, item, Some(value))?;
         inner.parents = heads;
+        inner.recipients_epoch = encode_recipients_epoch(&key_ids);
         let sealed = seal_op(
             &self.store_id,
             &self.identity,
             inner,
-            &self.recipients_for_write()?,
+            &self.recipients_for_item_keys(&key_ids)?,
         )?;
         self.import_verified(sealed.clone())?;
         Ok(sealed)
@@ -514,6 +662,211 @@ impl Replica {
         Ok(sealed)
     }
 
+    pub fn set_policy(&mut self, policy: &StorePolicy) -> Result<VerifiedOp> {
+        self.ensure_admin()?;
+        let item = admin_policy_item();
+        let parents = self.heads_for_item(&item)?;
+        let blob = policy.encode()?;
+        let inner = InnerOp {
+            kind: OpKind::PolicySet,
+            item,
+            parents,
+            frontier: self.current_frontier()?,
+            hlc: self.next_hlc()?,
+            value: None,
+            author_key_id: self.identity.key_id.clone(),
+            recipients_epoch: "local".into(),
+            admin_body: Some(AdminBody {
+                member_id: None,
+                member_role: None,
+                age_recipient: None,
+                verifying_key: None,
+                policy_blob: Some(blob),
+            }),
+        };
+        let sealed = seal_op(
+            &self.store_id,
+            &self.identity,
+            inner,
+            &self.recipients_for_write()?,
+        )?;
+        self.import_verified(sealed.clone())?;
+        Ok(sealed)
+    }
+
+    pub fn current_policy_view(&self) -> Result<PolicyView> {
+        let row: Option<(Vec<u8>, i64)> = self
+            .conn
+            .query_row(
+                "SELECT blob, conflict FROM policy_mat WHERE id = 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        match row {
+            Some((_, conflict)) if conflict != 0 => Ok(PolicyView::Conflict),
+            Some((bytes, _)) if bytes.is_empty() => Ok(PolicyView::Default),
+            Some((bytes, _)) => Ok(PolicyView::Rules(StorePolicy::decode(&bytes)?)),
+            None => Ok(PolicyView::Default),
+        }
+    }
+
+    pub fn current_policy(&self) -> Result<StorePolicy> {
+        match self.current_policy_view()? {
+            PolicyView::Default => Ok(StorePolicy::default()),
+            PolicyView::Rules(p) => Ok(p),
+            PolicyView::Conflict => Err(Error::PolicyConflict),
+        }
+    }
+
+    pub fn list_members(&self) -> Result<Vec<MemberRecord>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT member_id, role, key_id, age_recipient, verifying_key, active, add_op_id, remove_op_id
+             FROM members ORDER BY member_id",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let verifying_key: Vec<u8> = row.get(4)?;
+            let mut key = [0u8; 32];
+            if verifying_key.len() == 32 {
+                key.copy_from_slice(&verifying_key);
+            }
+            let active: i64 = row.get(5)?;
+            Ok(MemberRecord {
+                member_id: row.get(0)?,
+                role: MemberRole::parse(&row.get::<_, String>(1)?).unwrap_or(MemberRole::Member),
+                key_id: row.get(2)?,
+                age_recipient: row.get(3)?,
+                verifying_key: key,
+                active: active == 1,
+                add_op_id: row.get(6)?,
+                remove_op_id: row.get(7)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Item addresses whose ciphertext epochs included this member's key.
+    pub fn rotation_debt(&self, member_id: &str) -> Result<Vec<String>> {
+        let key_ids: Vec<String> = {
+            let mut stmt = self.conn.prepare(
+                "SELECT key_id FROM member_key_bindings WHERE member_id = ?1
+                 UNION
+                 SELECT key_id FROM members WHERE member_id = ?1",
+            )?;
+            let rows = stmt.query_map(params![member_id], |row| row.get::<_, String>(0))?;
+            let mut ids = Vec::new();
+            for row in rows {
+                ids.push(row?);
+            }
+            ids
+        };
+        let mut items = BTreeSet::new();
+        for key_id in key_ids {
+            let mut stmt = self.conn.prepare(
+                "SELECT DISTINCT o.item
+                 FROM op_recipients r
+                 JOIN ops o ON o.op_id = r.op_id
+                 WHERE r.key_id = ?1
+                   AND o.kind = 'put'
+                   AND o.item NOT LIKE '_admin/%'
+                 ORDER BY o.item",
+            )?;
+            let rows = stmt.query_map(params![key_id], |row| row.get::<_, String>(0))?;
+            for row in rows {
+                items.insert(row?);
+            }
+        }
+        Ok(items.into_iter().collect())
+    }
+
+    pub fn list_conflicts(&self) -> Result<Vec<(String, Vec<HeadView>)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT DISTINCT item FROM ops
+             WHERE quarantined = 0 AND rejected = 0 AND item NOT LIKE '_admin/%'
+             ORDER BY item",
+        )?;
+        let items: Vec<String> = stmt
+            .query_map([], |row| row.get(0))?
+            .collect::<std::result::Result<_, _>>()?;
+        let mut out = Vec::new();
+        for item in items {
+            if let ItemState::Conflict { heads } = self.get(&item)? {
+                out.push((item, heads));
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn list_log(&self) -> Result<Vec<(String, String, String, i64, u32)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT op_id, item, kind, wall_ms, counter, author_key_id FROM ops
+             WHERE quarantined = 0 AND rejected = 0
+             ORDER BY wall_ms, counter, op_id",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, i64>(3)?,
+                row.get::<_, u32>(4)?,
+                row.get::<_, String>(5)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (op_id, item, kind, wall, counter, author) = row?;
+            let _ = op_id;
+            out.push((item, kind, author, wall, counter));
+        }
+        Ok(out)
+    }
+
+    pub fn get_meta(&self, key: &str) -> Result<Option<String>> {
+        self.conn
+            .query_row(
+                "SELECT value FROM local_meta WHERE key = ?1",
+                params![key],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    pub fn set_meta(&self, key: &str, value: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO local_meta(key, value) VALUES (?1, ?2)",
+            params![key, value],
+        )?;
+        Ok(())
+    }
+
+    pub fn export_all_raw_with_ids(&self) -> Result<Vec<(String, Vec<u8>)>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT op_id, raw FROM ops ORDER BY op_id")?;
+        let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn unpushed_op_ids(&self, remote_ids: &HashSet<String>) -> Result<Vec<String>> {
+        let local = self.known_op_ids()?;
+        let mut missing: Vec<_> = local
+            .into_iter()
+            .filter(|id| !remote_ids.contains(id))
+            .collect();
+        missing.sort();
+        Ok(missing)
+    }
+
     /// Import using a known author public key (tests / callers with explicit key).
     pub fn import_raw(&mut self, raw: &[u8], author: &DevicePublic) -> Result<ImportDisposition> {
         self.register_device(author.clone())?;
@@ -590,7 +943,9 @@ impl Replica {
                 op.inner.kind,
                 OpKind::MemberAdd | OpKind::MemberRemove | OpKind::PolicySet
             ) {
-                if let Some(member_id) = op.inner.member_id() {
+                if matches!(op.inner.kind, OpKind::PolicySet) {
+                    self.rematerialize_policy()?;
+                } else if let Some(member_id) = op.inner.member_id() {
                     if matches!(op.inner.kind, OpKind::MemberAdd) {
                         let _ = self.record_member_add_bindings(&op);
                     }
@@ -718,6 +1073,18 @@ impl Replica {
                 params![op.outer.op_id, op.inner.item],
             )?;
         }
+        // Persist recipients_epoch → op_recipients for local and imported puts
+        // so rotation debt survives sync across replicas.
+        if rejected == 0 && quarantined == 0 {
+            if let Some(ids) = parse_recipients_epoch(&op.inner.recipients_epoch) {
+                for key_id in ids {
+                    tx.execute(
+                        "INSERT OR IGNORE INTO op_recipients(op_id, key_id) VALUES (?1, ?2)",
+                        params![op.outer.op_id, key_id],
+                    )?;
+                }
+            }
+        }
         tx.commit()?;
 
         if rejected == 0 && quarantined == 0 {
@@ -791,8 +1158,13 @@ impl Replica {
                 Ok(matches!(role, Some(MemberRole::Admin)))
             }
             OpKind::Put | OpKind::Delete => match role {
-                Some(MemberRole::Admin) | Some(MemberRole::Member) => Ok(true),
+                Some(MemberRole::Admin) => Ok(true),
                 Some(MemberRole::Ci) => Ok(false),
+                Some(MemberRole::Member) => self.member_may_write_item(
+                    &op.outer.author_key_id,
+                    &op.inner.item,
+                    &op.inner.frontier,
+                ),
                 None => {
                     // Inactive / removed members may still have concurrent or
                     // pre-revoke writes; classify_against_removes decides.
@@ -801,6 +1173,91 @@ impl Replica {
                 }
             },
         }
+    }
+
+    /// Writer grant for an imported item op, evaluated against the policy in
+    /// the op's causal past (frontier). Concurrent/deny-after policy fails closed.
+    fn member_may_write_item(
+        &self,
+        author_key_id: &str,
+        item: &str,
+        frontier: &[String],
+    ) -> Result<bool> {
+        let member_id = match self.member_id_for_key(author_key_id)? {
+            Some(id) => id,
+            None => return Ok(false),
+        };
+        let Some((_, profile, _)) = split_item(item) else {
+            return Ok(true);
+        };
+        match self.policy_in_causal_past(frontier)? {
+            PolicyView::Conflict => Ok(false),
+            PolicyView::Default => Ok(true),
+            PolicyView::Rules(policy) => match policy.rule_for_profile(profile) {
+                None => Ok(true),
+                Some(rule) => Ok(rule.writers.iter().any(|w| w == &member_id)),
+            },
+        }
+    }
+
+    /// Resolve the policy that was accepted in this op's store-wide frontier.
+    fn policy_in_causal_past(&self, frontier: &[String]) -> Result<PolicyView> {
+        if frontier.is_empty() {
+            return Ok(PolicyView::Default);
+        }
+        let graph = self.load_op_meta()?;
+        let policy_item = admin_policy_item();
+        let mut past: Vec<String> = Vec::new();
+        for (op_id, meta) in &graph {
+            if meta.item != policy_item {
+                continue;
+            }
+            let before = frontier
+                .iter()
+                .any(|f| f == op_id || happened_before(op_id, f, &graph));
+            if before {
+                past.push(op_id.clone());
+            }
+        }
+        if past.is_empty() {
+            // No policy in causal past — do not fall through to a later deny.
+            return Ok(PolicyView::Default);
+        }
+        let heads: Vec<String> = past
+            .iter()
+            .filter(|p| {
+                !past
+                    .iter()
+                    .any(|other| other != *p && happened_before(p, other, &graph))
+            })
+            .cloned()
+            .collect();
+        if heads.len() != 1 {
+            return Ok(PolicyView::Conflict);
+        }
+        self.decode_policy_op(&heads[0])
+    }
+
+    fn decode_policy_op(&self, op_id: &str) -> Result<PolicyView> {
+        let raw: Vec<u8> = self.conn.query_row(
+            "SELECT raw FROM ops WHERE op_id = ?1 AND kind = 'policy_set' AND rejected = 0",
+            params![op_id],
+            |row| row.get(0),
+        )?;
+        let author_key: String = self.conn.query_row(
+            "SELECT author_key_id FROM ops WHERE op_id = ?1",
+            params![op_id],
+            |row| row.get(0),
+        )?;
+        let author = self
+            .lookup_device(&author_key)?
+            .ok_or_else(|| Error::msg("unknown policy author"))?;
+        let verified = self.verify_incoming(&raw, &author)?;
+        let blob = verified
+            .inner
+            .policy_blob()
+            .ok_or_else(|| Error::msg("policy_set missing blob"))?;
+        Ok(PolicyView::Rules(StorePolicy::decode(blob)?))
     }
 
     fn classify_against_removes(&self, op: &VerifiedOp) -> Result<ClassifyOutcome> {
@@ -1115,8 +1572,57 @@ impl Replica {
                 // Do NOT delete from device_keys / member_key_bindings.
                 self.rematerialize_member(member_id)?;
             }
+            OpKind::PolicySet => {
+                self.rematerialize_policy()?;
+            }
             _ => {}
         }
+        Ok(())
+    }
+
+    fn rematerialize_policy(&self) -> Result<()> {
+        let item = admin_policy_item();
+        let heads = self.heads_for_item(&item)?;
+        if heads.is_empty() {
+            self.conn.execute("DELETE FROM policy_mat", [])?;
+            return Ok(());
+        }
+        if heads.len() > 1 {
+            // Concurrent policy heads: fail closed — mark conflict so writers
+            // and recipient selection refuse rather than falling open to Default.
+            self.conn.execute(
+                "INSERT OR REPLACE INTO policy_mat(id, blob, op_id, conflict)
+                 VALUES (1, X'', '', 1)",
+                [],
+            )?;
+            return Ok(());
+        }
+        let raw: Vec<u8> = self.conn.query_row(
+            "SELECT raw FROM ops WHERE op_id = ?1",
+            params![heads[0]],
+            |row| row.get(0),
+        )?;
+        let author_key: String = self.conn.query_row(
+            "SELECT author_key_id FROM ops WHERE op_id = ?1",
+            params![heads[0]],
+            |row| row.get(0),
+        )?;
+        let author = self
+            .lookup_device(&author_key)?
+            .ok_or_else(|| Error::msg("unknown policy author"))?;
+        let verified = self.verify_incoming(&raw, &author)?;
+        let blob = verified
+            .inner
+            .policy_blob()
+            .ok_or_else(|| Error::msg("policy_set missing blob"))?
+            .to_vec();
+        // Validate decode.
+        let _ = StorePolicy::decode(&blob)?;
+        self.conn.execute(
+            "INSERT OR REPLACE INTO policy_mat(id, blob, op_id, conflict)
+             VALUES (1, ?1, ?2, 0)",
+            params![blob, heads[0]],
+        )?;
         Ok(())
     }
 
@@ -1275,15 +1781,24 @@ impl Replica {
                     .lookup_device(&author)?
                     .ok_or_else(|| Error::msg(format!("unknown author {author}")))?;
                 let verified = self.verify_incoming(&raw, &author_pub)?;
-                let value = verified
-                    .inner
-                    .value
-                    .ok_or_else(|| Error::msg("put without value"))?;
-                self.conn.execute(
-                    "INSERT OR REPLACE INTO values_mat(item, state, op_id, value, author_key_id, wall_ms, counter, deleted)
-                     VALUES (?1, 'value', ?2, ?3, ?4, ?5, ?6, 0)",
-                    params![item, op_id, value, author, wall, counter],
-                )?;
+                match verified.inner.value {
+                    Some(value) => {
+                        self.conn.execute(
+                            "INSERT OR REPLACE INTO values_mat(item, state, op_id, value, author_key_id, wall_ms, counter, deleted)
+                             VALUES (?1, 'value', ?2, ?3, ?4, ?5, ?6, 0)",
+                            params![item, op_id, value, author, wall, counter],
+                        )?;
+                    }
+                    None => {
+                        // Integrity-verified put this identity cannot decrypt.
+                        // Keep causal history; plaintext materialization stays empty.
+                        self.conn.execute(
+                            "INSERT OR REPLACE INTO values_mat(item, state, op_id, value, author_key_id, wall_ms, counter, deleted)
+                             VALUES (?1, 'sealed', ?2, NULL, ?3, ?4, ?5, 0)",
+                            params![item, op_id, author, wall, counter],
+                        )?;
+                    }
+                }
             }
             return Ok(());
         }
@@ -1407,13 +1922,17 @@ impl Replica {
                 author_key_id: view.author_key_id,
                 hlc: view.hlc,
             })
-        } else {
+        } else if let Some(value) = view.value {
             Ok(ItemState::Value {
                 op_id: view.op_id,
-                value: view.value.unwrap_or_default(),
+                value,
                 author_key_id: view.author_key_id,
                 hlc: view.hlc,
             })
+        } else {
+            // Integrity-verified put whose ciphertext this identity cannot
+            // decrypt (outside the reader grant) — not found for this caller.
+            Ok(ItemState::Missing)
         }
     }
 
@@ -1511,7 +2030,7 @@ impl Replica {
         }
     }
 
-    fn ensure_can_write(&self, _item: &str) -> Result<()> {
+    pub fn ensure_can_write(&self, item: &str) -> Result<()> {
         let role: Option<String> = self
             .conn
             .query_row(
@@ -1520,11 +2039,55 @@ impl Replica {
                 |row| row.get(0),
             )
             .optional()?;
-        match role.as_deref() {
-            Some("ci") => Err(Error::PermissionDenied("ci members are read-only".into())),
-            Some("admin") | Some("member") => Ok(()),
-            _ => Err(Error::PermissionDenied("not an active member".into())),
+        // Item ciphertext under concurrent policy heads: fail closed for all roles.
+        if !item.starts_with("_admin/")
+            && matches!(self.current_policy_view()?, PolicyView::Conflict)
+        {
+            return Err(Error::PolicyConflict);
         }
+        match role.as_deref() {
+            Some("ci") => return Err(Error::PermissionDenied("ci members are read-only".into())),
+            Some("admin") => return Ok(()),
+            Some("member") => {}
+            _ => return Err(Error::PermissionDenied("not an active member".into())),
+        }
+        let Some((_, profile, _)) = split_item(item) else {
+            return Ok(());
+        };
+        match self.current_policy_view()? {
+            PolicyView::Conflict => Err(Error::PolicyConflict),
+            PolicyView::Default => Ok(()),
+            PolicyView::Rules(policy) => {
+                if let Some(rule) = policy.rule_for_profile(profile) {
+                    let member_id = self
+                        .member_id_for_key(&self.identity.key_id)?
+                        .ok_or_else(|| Error::PermissionDenied("no member id".into()))?;
+                    if rule.writers.iter().any(|w| w == &member_id) {
+                        Ok(())
+                    } else {
+                        Err(Error::PermissionDenied(format!(
+                            "not a writer for profile {profile}"
+                        )))
+                    }
+                } else {
+                    Ok(())
+                }
+            }
+        }
+    }
+
+    /// Refuse rebinding an active member to a different device key unless
+    /// `force_rebind` is set (admin must confirm out of band).
+    pub fn existing_member_device(&self, member_id: &str) -> Result<Option<KeyId>> {
+        let key: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT key_id FROM members WHERE member_id = ?1 AND active = 1",
+                params![member_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(key)
     }
 
     fn reload_devices_from_registry(&mut self) -> Result<()> {
@@ -1671,6 +2234,7 @@ fn restrict_file(path: &Path) -> Result<()> {
 mod tests {
     use super::*;
     use crate::identity::generate_device;
+    use crate::policy::PolicyRule;
     use tempfile::tempdir;
 
     fn sync_from(src: &Replica, dst: &mut Replica) {
@@ -1788,5 +2352,236 @@ mod tests {
         assert!(a.has_device_key(&b_pub.key_id).unwrap());
         a.remove_member(&b_member).unwrap();
         assert!(a.has_device_key(&b_pub.key_id).unwrap());
+    }
+
+    #[test]
+    fn import_rejects_non_writer_put() {
+        let dir = tempdir().unwrap();
+        let mut admin =
+            Replica::init(&dir.path().join("a.db"), "plektra", generate_device()).unwrap();
+        let member_id_dev = generate_device();
+        let member_pub = member_id_dev.public();
+        let member = format!("member:{}", &member_pub.key_id[..16]);
+        admin
+            .add_member(&member, MemberRole::Member, &member_pub)
+            .unwrap();
+        let admin_mid = admin
+            .list_members()
+            .unwrap()
+            .into_iter()
+            .find(|m| matches!(m.role, MemberRole::Admin))
+            .unwrap()
+            .member_id;
+        // Allow member as writer first so they can seal a put with policy in frontier.
+        admin
+            .set_policy(&StorePolicy {
+                rules: vec![PolicyRule {
+                    profile: "prod".into(),
+                    readers: vec![admin_mid.clone(), member.clone()],
+                    writers: vec![admin_mid.clone(), member.clone()],
+                }],
+            })
+            .unwrap();
+        let member_db = dir.path().join("m.db");
+        std::fs::copy(admin.path(), &member_db).unwrap();
+        let mut m = Replica::open(
+            &member_db,
+            member_id_dev,
+            [admin.identity().public(), member_pub],
+        )
+        .unwrap();
+        sync_from(&admin, &mut m);
+        // Narrow writers to admin only; member's next sealed put must be rejected on import.
+        admin
+            .set_policy(&StorePolicy {
+                rules: vec![PolicyRule {
+                    profile: "prod".into(),
+                    readers: vec![admin_mid.clone(), member.clone()],
+                    writers: vec![admin_mid],
+                }],
+            })
+            .unwrap();
+        sync_from(&admin, &mut m);
+        assert!(m.ensure_can_write("demo/prod/SNEAKY").is_err());
+        // Bypass local ensure_can_write by clearing materialized policy, then seal.
+        // The put's frontier still includes the deny policy_set.
+        m.conn.execute("DELETE FROM policy_mat", []).unwrap();
+        let sneaky = m.put("demo/prod/SNEAKY", b"nope").unwrap();
+        let disp = admin.import_bytes(&sneaky.raw).unwrap();
+        assert!(
+            matches!(disp, ImportDisposition::RejectedUnauthorized),
+            "expected RejectedUnauthorized, got {disp:?}"
+        );
+    }
+
+    #[test]
+    fn policy_conflict_fails_closed_for_writes() {
+        let dir = tempdir().unwrap();
+        let a_id = generate_device();
+        let b_id = generate_device();
+        let a_path = dir.path().join("a.db");
+        let b_path = dir.path().join("b.db");
+        let mut a = Replica::init(&a_path, "plektra", a_id).unwrap();
+        let b_pub = b_id.public();
+        a.add_member(
+            &format!("member:{}", &b_pub.key_id[..16]),
+            MemberRole::Admin,
+            &b_pub,
+        )
+        .unwrap();
+        std::fs::copy(&a_path, &b_path).unwrap();
+        let mut b = Replica::open(&b_path, b_id, [a.identity().public(), b_pub]).unwrap();
+        sync_from(&a, &mut b);
+        let admin_a = a
+            .list_members()
+            .unwrap()
+            .into_iter()
+            .find(|m| m.key_id == a.identity().key_id)
+            .unwrap()
+            .member_id;
+        let admin_b = b
+            .list_members()
+            .unwrap()
+            .into_iter()
+            .find(|m| m.key_id == b.identity().key_id)
+            .unwrap()
+            .member_id;
+        let pa = a
+            .set_policy(&StorePolicy {
+                rules: vec![PolicyRule {
+                    profile: "dev".into(),
+                    readers: vec![admin_a.clone()],
+                    writers: vec![admin_a],
+                }],
+            })
+            .unwrap();
+        let pb = b
+            .set_policy(&StorePolicy {
+                rules: vec![PolicyRule {
+                    profile: "dev".into(),
+                    readers: vec![admin_b.clone()],
+                    writers: vec![admin_b],
+                }],
+            })
+            .unwrap();
+        a.import_bytes(&pb.raw).unwrap();
+        b.import_bytes(&pa.raw).unwrap();
+        assert!(matches!(
+            a.current_policy_view().unwrap(),
+            PolicyView::Conflict
+        ));
+        assert!(matches!(
+            a.ensure_can_write("demo/dev/KEY"),
+            Err(Error::PolicyConflict)
+        ));
+        assert!(matches!(
+            a.put("demo/dev/KEY", b"x"),
+            Err(Error::PolicyConflict)
+        ));
+    }
+
+    #[test]
+    fn ci_excluded_from_ungranted_profile_recipients() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("replica.db");
+        let mut a = Replica::init(&path, "plektra", generate_device()).unwrap();
+        let ci = generate_device();
+        let ci_pub = ci.public();
+        let ci_member = "ci:nightly".to_string();
+        a.add_member(&ci_member, MemberRole::Ci, &ci_pub).unwrap();
+        let admin = a
+            .list_members()
+            .unwrap()
+            .into_iter()
+            .find(|m| matches!(m.role, MemberRole::Admin))
+            .unwrap()
+            .member_id;
+        a.set_policy(&StorePolicy {
+            rules: vec![PolicyRule {
+                profile: "nightly".into(),
+                readers: vec![admin.clone(), ci_member.clone()],
+                writers: vec![admin.clone()],
+            }],
+        })
+        .unwrap();
+        let keys_nightly = a.recipient_key_ids_for_item("demo/nightly/K").unwrap();
+        assert!(keys_nightly.iter().any(|k| k == &ci_pub.key_id));
+        let keys_prod = a.recipient_key_ids_for_item("demo/prod/K").unwrap();
+        assert!(
+            !keys_prod.iter().any(|k| k == &ci_pub.key_id),
+            "CI must not receive ungranted profile ciphertext"
+        );
+    }
+
+    #[test]
+    fn ci_identity_exact_rule_does_not_clone_wildcard() {
+        // Mirrors cmd_ci_identity's exact_rule usage.
+        let mut policy = StorePolicy {
+            rules: vec![PolicyRule {
+                profile: "*".into(),
+                readers: vec!["member:alice".into()],
+                writers: vec!["member:alice".into()],
+            }],
+        };
+        let profile = "nightly";
+        let member_id = "ci:nightly";
+        let mut rule = policy
+            .exact_rule(profile)
+            .cloned()
+            .unwrap_or_else(|| PolicyRule {
+                profile: profile.into(),
+                readers: Vec::new(),
+                writers: Vec::new(),
+            });
+        rule.profile = profile.into();
+        rule.readers.push(member_id.into());
+        rule.writers.push("member:alice".into());
+        policy.upsert_rule(rule);
+        assert!(policy.exact_rule("*").is_some());
+        assert_eq!(
+            policy.exact_rule("*").unwrap().readers,
+            vec!["member:alice".to_string()]
+        );
+        assert!(
+            policy
+                .exact_rule("nightly")
+                .unwrap()
+                .readers
+                .contains(&member_id.to_string())
+        );
+    }
+
+    #[test]
+    fn rotation_debt_includes_imported_puts() {
+        let dir = tempdir().unwrap();
+        let a_id = generate_device();
+        let b_id = generate_device();
+        let a_path = dir.path().join("a.db");
+        let b_path = dir.path().join("b.db");
+        let mut a = Replica::init(&a_path, "plektra", a_id).unwrap();
+        let b_pub = b_id.public();
+        let b_member = format!("member:{}", &b_pub.key_id[..16]);
+        a.add_member(&b_member, MemberRole::Member, &b_pub).unwrap();
+        std::fs::copy(&a_path, &b_path).unwrap();
+        let mut b = Replica::open(&b_path, b_id, [a.identity().public(), b_pub.clone()]).unwrap();
+        sync_from(&a, &mut b);
+        let put = b.put("demo/dev/SHARED", b"secret").unwrap();
+        assert!(matches!(
+            a.import_bytes(&put.raw).unwrap(),
+            ImportDisposition::Applied
+        ));
+        let debt = a.rotation_debt(&b_member).unwrap();
+        assert!(
+            debt.iter().any(|i| i == "demo/dev/SHARED"),
+            "imported put must appear in rotation debt, got {debt:?}"
+        );
+    }
+
+    #[test]
+    fn recipients_epoch_round_trip() {
+        let ids = vec!["aaa".into(), "bbb".into()];
+        let encoded = encode_recipients_epoch(&ids);
+        assert_eq!(parse_recipients_epoch(&encoded).unwrap(), ids);
+        assert!(parse_recipients_epoch("local").is_none());
     }
 }
