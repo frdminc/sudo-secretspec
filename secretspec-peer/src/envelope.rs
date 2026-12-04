@@ -3,9 +3,9 @@
 
 use crate::codec::{self, Reader};
 use crate::error::{Error, Result};
-use crate::identity::{verify_signature, DeviceIdentity, DevicePublic};
+use crate::identity::{DeviceIdentity, DevicePublic, verify_signature};
 use crate::types::{
-    AdminBody, InnerOp, KindClass, OpKind, OuterOp, VerifiedOp, FORMAT_DRAFT, Hlc, MAGIC,
+    AdminBody, FORMAT_DRAFT, Hlc, InnerOp, KindClass, MAGIC, OpKind, OuterOp, VerifiedOp,
 };
 use age::{Encryptor, Recipient};
 use sha2::{Digest, Sha256};
@@ -347,11 +347,7 @@ pub fn seal_op(
         signature,
     };
     let raw = encode_outer_bytes(&outer);
-    Ok(VerifiedOp {
-        outer,
-        inner,
-        raw,
-    })
+    Ok(VerifiedOp { outer, inner, raw })
 }
 
 /// Integrity-verify using a historical verifying key (may be a former member).
@@ -475,14 +471,22 @@ mod tests {
     fn seal_verify_round_trip_and_clear_parents() {
         let id = generate_device();
         let recipients = vec![id.age_recipient()];
-        let sealed =
-            seal_op("plektra", &id, sample_put(&id, vec![], b"secret-a"), &recipients).unwrap();
+        let sealed = seal_op(
+            "plektra",
+            &id,
+            sample_put(&id, vec![], b"secret-a"),
+            &recipients,
+        )
+        .unwrap();
         let outer = decode_outer_bytes(&sealed.raw).unwrap();
         assert_eq!(outer.kind, OpKind::Put);
         assert_eq!(outer.item, "demo/dev/API_KEY");
         assert!(outer.parents.is_empty());
         let verified = verify_and_decrypt(&sealed.raw, "plektra", &id.public(), &id).unwrap();
-        assert_eq!(verified.inner.value.as_deref(), Some(b"secret-a".as_slice()));
+        assert_eq!(
+            verified.inner.value.as_deref(),
+            Some(b"secret-a".as_slice())
+        );
     }
 
     #[test]

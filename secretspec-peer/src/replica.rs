@@ -343,7 +343,12 @@ impl Replica {
         Ok(out)
     }
 
-    fn item_write_inner(&self, kind: OpKind, item: &str, value: Option<Vec<u8>>) -> Result<InnerOp> {
+    fn item_write_inner(
+        &self,
+        kind: OpKind,
+        item: &str,
+        value: Option<Vec<u8>>,
+    ) -> Result<InnerOp> {
         let parents = if kind == OpKind::Delete {
             self.heads_for_item(item)?
         } else if kind == OpKind::Put {
@@ -464,12 +469,8 @@ impl Replica {
 
     fn append_member_add(&mut self, member_id: &str, role: MemberRole) -> Result<VerifiedOp> {
         let pub_dev = self.identity.public();
-        let inner = self.member_admin_inner(
-            OpKind::MemberAdd,
-            member_id,
-            Some(role),
-            Some(&pub_dev),
-        )?;
+        let inner =
+            self.member_admin_inner(OpKind::MemberAdd, member_id, Some(role), Some(&pub_dev))?;
         let sealed = seal_op(
             &self.store_id,
             &self.identity,
@@ -752,11 +753,9 @@ impl Replica {
 
     fn active_member_count(&self) -> Result<i64> {
         self.conn
-            .query_row(
-                "SELECT COUNT(*) FROM members WHERE active = 1",
-                [],
-                |row| row.get(0),
-            )
+            .query_row("SELECT COUNT(*) FROM members WHERE active = 1", [], |row| {
+                row.get(0)
+            })
             .map_err(Into::into)
     }
 

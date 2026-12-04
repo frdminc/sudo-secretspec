@@ -2,7 +2,7 @@
 
 use secretspec_peer::types::{AdminBody, Hlc, InnerOp};
 use secretspec_peer::{
-    generate_device, DevicePublic, ImportDisposition, ItemState, MemberRole, OpKind, Replica,
+    DevicePublic, ImportDisposition, ItemState, MemberRole, OpKind, Replica, generate_device,
     seal_op,
 };
 use std::os::unix::fs::PermissionsExt;
@@ -152,11 +152,12 @@ fn shuffled_remove_before_frontier_deps_buffers_then_applies() {
         other => panic!("pre-revoke chain must materialize, got {other:?}"),
     }
     // Remove should have drained from buffer.
-    assert!(recv
-        .export_all_raw()
-        .unwrap()
-        .iter()
-        .any(|raw| raw == &rm.raw));
+    assert!(
+        recv.export_all_raw()
+            .unwrap()
+            .iter()
+            .any(|raw| raw == &rm.raw)
+    );
 }
 
 #[test]
@@ -183,7 +184,9 @@ fn remove_reclassifies_already_applied_concurrent_put() {
 
     let item = "demo/dev/KEY";
     admin.put(item, b"base").unwrap();
-    writer.import_bytes(&admin.export_all_raw().unwrap().last().unwrap()).ok();
+    writer
+        .import_bytes(&admin.export_all_raw().unwrap().last().unwrap())
+        .ok();
     // Sync base properly:
     for raw in admin.export_all_raw().unwrap() {
         let _ = writer.import_bytes(&raw);
@@ -313,7 +316,10 @@ fn readd_same_member_id_does_not_bypass_old_key_revoke() {
             recipients_epoch: "local".into(),
             admin_body: None,
         },
-        &[old.identity().age_recipient(), admin.identity().age_recipient()],
+        &[
+            old.identity().age_recipient(),
+            admin.identity().age_recipient(),
+        ],
     )
     .unwrap();
 
