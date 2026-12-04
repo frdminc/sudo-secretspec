@@ -229,6 +229,13 @@ jobs:
       run: cargo clippy --workspace --exclude secretspec-php-native --exclude sudo-secretspec-cli
     - name: Run tests
       run: cargo test --workspace --exclude secretspec-php-native --exclude sudo-secretspec-cli
+    # Sibling workspace for the peer:// Phase 1 core (system SQLite; not a
+    # member of the main Cargo workspace). Skip Windows until Phase 4 packaging.
+    - name: Test secretspec-peer Phase 1 core
+      if: runner.os != 'Windows'
+      run: |
+        cargo fmt --manifest-path secretspec-peer/Cargo.toml -- --check
+        cargo test --locked --manifest-path secretspec-peer/Cargo.toml
     # The C client is standalone C11, so it is built with its own build systems
     # rather than the devenv shell: this job installs Rust directly and has no
     # Nix, and Windows runners cannot run devenv at all.
