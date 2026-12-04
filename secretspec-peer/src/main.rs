@@ -5,7 +5,7 @@ mod provider_endpoint;
 use clap::{Parser, Subcommand};
 use secretspec_peer::identity_store::{
     IdentityBundle, JoinDevice, JoinRequest, create_and_save_identity, resolve_identity,
-    save_identity,
+    save_identity, validate_member_id,
 };
 use secretspec_peer::paths::{
     claim_path, ensure_dir_private, identity_path, replica_db_path, store_dir, user_providers_d,
@@ -57,6 +57,9 @@ enum Commands {
         member: String,
         #[arg(long, default_value = "member")]
         role: String,
+        /// Allow rebinding an existing active member to a different device key.
+        #[arg(long)]
+        force_rebind: bool,
     },
     /// List members, devices, and roles.
     Members { store: String },
@@ -130,7 +133,8 @@ fn run(cli: Cli) -> Result<(), ExitCode> {
             store,
             member,
             role,
-        } => cmd_approve(&store, &member, &role),
+            force_rebind,
+        } => cmd_approve(&store, &member, &role, force_rebind),
         Commands::Members { store } => cmd_members(&store),
         Commands::Policy {
             store,
@@ -247,6 +251,24 @@ fn cmd_init(store: &str, relay: &str, on_conflict: &str) -> Result<(), ExitCode>
         eprintln!("error: {e}");
         ExitCode::from(1)
     })?;
+    let id_path = identity_path(store).map_err(|e| {
+        eprintln!("error: {e}");
+        ExitCode::from(1)
+    })?;
+    let db = replica_db_path(store).map_err(|e| {
+        eprintln!("error: {e}");
+        ExitCode::from(1)
+    })?;
+    // Refuse before generating a new identity so a retry cannot clobber keys.
+    if db.exists() {
+        return fail(format!("replica already exists at {}", db.display()));
+    }
+    if id_path.exists() {
+        return fail(format!(
+            "identity already exists at {}; refuse to overwrite",
+            id_path.display()
+        ));
+    }
     ensure_dir_private(&dir).map_err(|e| {
         eprintln!("error: {e}");
         ExitCode::from(1)
@@ -259,25 +281,10 @@ fn cmd_init(store: &str, relay: &str, on_conflict: &str) -> Result<(), ExitCode>
     // Fix member id to include key prefix after generation.
     let member_id = format!("member:{}", &identity.key_id[..16]);
     let bundle = IdentityBundle::from_identity(&identity, Some(&member_id), Some("admin"));
-    save_identity(
-        &identity_path(store).map_err(|e| {
-            eprintln!("error: {e}");
-            ExitCode::from(1)
-        })?,
-        &bundle,
-    )
-    .map_err(|e| {
+    save_identity(&id_path, &bundle).map_err(|e| {
         eprintln!("error: {e}");
         ExitCode::from(1)
     })?;
-
-    let db = replica_db_path(store).map_err(|e| {
-        eprintln!("error: {e}");
-        ExitCode::from(1)
-    })?;
-    if db.exists() {
-        return fail(format!("replica already exists at {}", db.display()));
-    }
     let mut replica = Replica::init(&db, store, identity.clone()).map_err(|e| {
         eprintln!("error: {e}");
         ExitCode::from(1)
@@ -323,10 +330,27 @@ fn cmd_join(store: &str, relay: &str, as_label: Option<&str>) -> Result<(), Exit
         eprintln!("error: {e}");
         ExitCode::from(1)
     })?;
+    let id_path = identity_path(store).map_err(|e| {
+        eprintln!("error: {e}");
+        ExitCode::from(1)
+    })?;
+    let db = replica_db_path(store).map_err(|e| {
+        eprintln!("error: {e}");
+        ExitCode::from(1)
+    })?;
+    if id_path.exists() || db.exists() {
+        return fail(format!(
+            "store '{store}' already has local identity/replica; refuse to overwrite"
+        ));
+    }
     let identity = generate_device();
     let member_id = as_label
         .map(|s| s.to_string())
         .unwrap_or_else(|| format!("member:{}", &identity.key_id[..16]));
+    validate_member_id(&member_id).map_err(|e| {
+        eprintln!("error: {e}");
+        ExitCode::from(1)
+    })?;
     let bundle = IdentityBundle::from_identity(&identity, Some(&member_id), Some("member"));
     let dir = store_dir(store).map_err(|e| {
         eprintln!("error: {e}");
@@ -336,15 +360,11 @@ fn cmd_join(store: &str, relay: &str, as_label: Option<&str>) -> Result<(), Exit
         eprintln!("error: {e}");
         ExitCode::from(1)
     })?;
-    save_identity(&identity_path(store).unwrap(), &bundle).map_err(|e| {
+    save_identity(&id_path, &bundle).map_err(|e| {
         eprintln!("error: {e}");
         ExitCode::from(1)
     })?;
-    let db = replica_db_path(store).map_err(|e| {
-        eprintln!("error: {e}");
-        ExitCode::from(1)
-    })?;
-    if !db.exists() {
+    {
         let bootstrap =
             secretspec_peer::bootstrap::read_bootstrap(&relay_uri, store).map_err(|e| {
                 eprintln!("error: {e}");
@@ -370,13 +390,21 @@ fn cmd_join(store: &str, relay: &str, as_label: Option<&str>) -> Result<(), Exit
             })?;
         let _ = secretspec_peer::pull_into(&mut replica, &relay_uri);
     }
-    let request = JoinRequest {
-        format: 0,
-        store_id: store.to_string(),
-        member_id: member_id.clone(),
-        as_label: as_label.map(str::to_string),
-        device: JoinDevice::from_public(&identity.public()),
-    };
+    let request = JoinRequest::signed(
+        &identity,
+        JoinRequest {
+            format: 0,
+            store_id: store.to_string(),
+            member_id: member_id.clone(),
+            as_label: as_label.map(str::to_string),
+            device: JoinDevice::from_public(&identity.public()),
+            signature_hex: String::new(),
+        },
+    )
+    .map_err(|e| {
+        eprintln!("error: {e}");
+        ExitCode::from(1)
+    })?;
     let bytes = serde_json::to_vec_pretty(&request).map_err(|e| {
         eprintln!("error: {e}");
         ExitCode::from(1)
@@ -414,27 +442,15 @@ fn cmd_join(store: &str, relay: &str, as_label: Option<&str>) -> Result<(), Exit
                 eprintln!("error: {e}");
                 ExitCode::from(1)
             })?;
-            // Best-effort commit/push of joins/ (not ops).
-            let _ = std::process::Command::new("git")
-                .args(["add", "joins"])
-                .current_dir(&work)
-                .status();
-            let _ = std::process::Command::new("git")
-                .args([
-                    "-c",
-                    "user.name=secretspec-peer",
-                    "-c",
-                    "user.email=secretspec-peer@localhost",
-                    "commit",
-                    "-m",
-                    "secretspec-peer: join request",
-                ])
-                .current_dir(&work)
-                .status();
-            let _ = std::process::Command::new("git")
-                .args(["push", "origin", "HEAD"])
-                .current_dir(&work)
-                .status();
+            secretspec_peer::git_relay::commit_and_push(
+                &work,
+                &["joins"],
+                "secretspec-peer: join request",
+            )
+            .map_err(|e| {
+                eprintln!("error: {e}");
+                ExitCode::from(1)
+            })?;
             println!("published join request for {member_id} via git relay");
         }
     }
@@ -442,7 +458,7 @@ fn cmd_join(store: &str, relay: &str, as_label: Option<&str>) -> Result<(), Exit
     Ok(())
 }
 
-fn cmd_approve(store: &str, member: &str, role: &str) -> Result<(), ExitCode> {
+fn cmd_approve(store: &str, member: &str, role: &str, force_rebind: bool) -> Result<(), ExitCode> {
     let role = MemberRole::parse(role).ok_or_else(|| {
         eprintln!("error: role must be admin|member|ci");
         ExitCode::from(1)
@@ -452,10 +468,43 @@ fn cmd_approve(store: &str, member: &str, role: &str) -> Result<(), ExitCode> {
         let _ = secretspec_peer::pull_into(&mut replica, relay);
     }
     let request = load_join_request(store, member, relay.as_ref())?;
+    request.verify_signature().map_err(|e| {
+        eprintln!("error: {e}");
+        ExitCode::from(1)
+    })?;
+    // Never enroll a member_id that does not match the CLI argument (when the
+    // argument is a member id rather than a filesystem path).
+    let member_is_path = PathBuf::from(member).exists();
+    if !member_is_path && request.member_id != member {
+        return fail(format!(
+            "join request member_id '{}' does not match approve argument '{}'",
+            request.member_id, member
+        ));
+    }
+    if member_is_path {
+        validate_member_id(&request.member_id).map_err(|e| {
+            eprintln!("error: {e}");
+            ExitCode::from(1)
+        })?;
+    }
     let device = request.device.to_public().map_err(|e| {
         eprintln!("error: {e}");
         ExitCode::from(1)
     })?;
+    if let Some(existing) = replica
+        .existing_member_device(&request.member_id)
+        .map_err(|e| {
+            eprintln!("error: {e}");
+            ExitCode::from(1)
+        })?
+    {
+        if existing != device.key_id && !force_rebind {
+            return fail(format!(
+                "member '{}' is already active with a different device; pass --force-rebind to confirm",
+                request.member_id
+            ));
+        }
+    }
     replica
         .add_member(&request.member_id, role, &device)
         .map_err(|e| {
@@ -463,10 +512,14 @@ fn cmd_approve(store: &str, member: &str, role: &str) -> Result<(), ExitCode> {
             ExitCode::from(1)
         })?;
     if let Some(relay) = &relay {
-        let _ = secretspec_peer::push_from(&replica, relay);
+        let report = secretspec_peer::push_from(&replica, relay).map_err(|e| {
+            eprintln!("error: {e}");
+            ExitCode::from(1)
+        })?;
+        if let Some(e) = report.push_error {
+            eprintln!("push warning: {e}");
+        }
     }
-    // Applicant still needs a replica: copy admin DB is wrong. They import via sync
-    // after creating an empty replica — Phase 2 helper: write a bootstrap note.
     println!("approved {}", request.member_id);
     Ok(())
 }
@@ -633,16 +686,42 @@ fn cmd_status(store: &str) -> Result<(), ExitCode> {
     for (op_id, item) in quarantine {
         println!("quarantine  {item}  op={}", &op_id[..16.min(op_id.len())]);
     }
-    if let Some(RelayUri::Dir(root)) = &relay {
-        let remote: std::collections::HashSet<_> = list_op_files(root)
-            .unwrap_or_default()
-            .into_iter()
-            .map(|(id, _)| id)
-            .collect();
-        let unpushed = replica.unpushed_op_ids(&remote).unwrap_or_default();
-        if !unpushed.is_empty() {
-            println!("unpushed  {} ops", unpushed.len());
+    match &relay {
+        Some(RelayUri::Dir(root)) => {
+            let remote: std::collections::HashSet<_> = list_op_files(root)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|(id, _)| id)
+                .collect();
+            let unpushed = replica.unpushed_op_ids(&remote).unwrap_or_default();
+            if !unpushed.is_empty() {
+                println!("unpushed  {} ops", unpushed.len());
+            }
         }
+        Some(RelayUri::Git(remote)) => {
+            let work = secretspec_peer::git_relay::default_worktree(store).ok();
+            if let Some(work) = work {
+                if let Err(e) = secretspec_peer::git_relay::prepare_worktree(remote, &work) {
+                    println!("unpushed  (git worktree unavailable: {e})");
+                } else {
+                    let remote_ids: std::collections::HashSet<_> = list_op_files(&work)
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|(id, _)| id)
+                        .collect();
+                    let unpushed_ops = replica.unpushed_op_ids(&remote_ids).unwrap_or_default();
+                    let unpushed_commits =
+                        secretspec_peer::git_relay::unpushed_commit_count(&work).unwrap_or(0);
+                    if !unpushed_ops.is_empty() {
+                        println!("unpushed  {} ops", unpushed_ops.len());
+                    }
+                    if unpushed_commits > 0 {
+                        println!("unpushed  {unpushed_commits} git commits");
+                    }
+                }
+            }
+        }
+        None => {}
     }
     Ok(())
 }
@@ -751,14 +830,16 @@ fn cmd_ci_identity(store: &str, name: &str, profiles: &[String]) -> Result<(), E
         ExitCode::from(1)
     })?;
     for profile in profiles {
+        // Exact profile only — never clone a `*` wildcard into a CI grant.
         let mut rule = policy
-            .rule_for_profile(profile)
+            .exact_rule(profile)
             .cloned()
             .unwrap_or_else(|| PolicyRule {
                 profile: profile.clone(),
                 readers: Vec::new(),
                 writers: Vec::new(),
             });
+        rule.profile = profile.clone();
         if !rule.readers.iter().any(|r| r == &member_id) {
             rule.readers.push(member_id.clone());
         }

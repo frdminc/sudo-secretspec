@@ -1,7 +1,9 @@
 //! Persist device identities and CI identity bundles.
 
 use crate::error::{Error, Result};
-use crate::identity::{DeviceIdentity, DevicePublic, generate_device};
+use crate::identity::{
+    DeviceIdentity, DevicePublic, generate_device, verify_signature, verifying_key_from_bytes,
+};
 use ed25519_dalek::SigningKey;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -71,6 +73,30 @@ impl IdentityBundle {
     }
 }
 
+/// Reject path traversal / separators in join `--as` and member ids used as
+/// `joins/{id}.json` filenames.
+pub fn validate_member_id(id: &str) -> Result<()> {
+    if id.is_empty() || id.len() > 128 {
+        return Err(Error::msg(
+            "member id must be 1..=128 characters ([A-Za-z0-9:_-])",
+        ));
+    }
+    if id.contains("..") || id.contains('/') || id.contains('\\') || id.contains('\0') {
+        return Err(Error::msg(
+            "member id must not contain '/', '\\\\', '..', or NUL",
+        ));
+    }
+    if !id
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b':' | b'-' | b'_'))
+    {
+        return Err(Error::msg(
+            "member id must be [A-Za-z0-9:_-] only (no path separators)",
+        ));
+    }
+    Ok(())
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct JoinRequest {
     pub format: u8,
@@ -78,6 +104,9 @@ pub struct JoinRequest {
     pub member_id: String,
     pub as_label: Option<String>,
     pub device: JoinDevice,
+    /// Ed25519 signature (hex) over [`JoinRequest::sign_preimage`], by `device`.
+    #[serde(default)]
+    pub signature_hex: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -113,6 +142,50 @@ impl JoinDevice {
             age_recipient: self.age_recipient.clone(),
             verifying_key: key,
         })
+    }
+}
+
+impl JoinRequest {
+    pub fn sign_preimage(&self) -> Vec<u8> {
+        format!(
+            "secretspec-peer-join-v0\n{}\n{}\n{}\n{}\n{}",
+            self.store_id,
+            self.member_id,
+            self.device.key_id,
+            self.device.age_recipient,
+            self.device.verifying_key_hex
+        )
+        .into_bytes()
+    }
+
+    pub fn signed(identity: &DeviceIdentity, mut request: Self) -> Result<Self> {
+        let device = identity.public();
+        if request.device.key_id != device.key_id {
+            return Err(Error::msg(
+                "join request device does not match signing identity",
+            ));
+        }
+        let sig = identity.sign(&request.sign_preimage());
+        request.signature_hex = hex::encode(sig);
+        Ok(request)
+    }
+
+    pub fn verify_signature(&self) -> Result<()> {
+        if self.signature_hex.is_empty() {
+            return Err(Error::msg(
+                "join request is unsigned; refuse enroll without device signature",
+            ));
+        }
+        let device = self.device.to_public()?;
+        let vk = verifying_key_from_bytes(&device.verifying_key)?;
+        let bytes = hex::decode(&self.signature_hex)
+            .map_err(|e| Error::crypto(format!("bad join signature hex: {e}")))?;
+        if bytes.len() != 64 {
+            return Err(Error::crypto("join signature must be 64 bytes"));
+        }
+        let mut sig = [0u8; 64];
+        sig.copy_from_slice(&bytes);
+        verify_signature(&vk, &self.sign_preimage(), &sig)
     }
 }
 
@@ -185,4 +258,39 @@ fn base64_decode(value: &str) -> Result<Vec<u8>> {
     base64::engine::general_purpose::STANDARD
         .decode(value.as_bytes())
         .map_err(|e| Error::msg(format!("bad base64 identity: {e}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_path_traversal_member_ids() {
+        assert!(validate_member_id("../evil").is_err());
+        assert!(validate_member_id("a/b").is_err());
+        assert!(validate_member_id("a\\b").is_err());
+        assert!(validate_member_id("member:alice").is_ok());
+        assert!(validate_member_id("ci:nightly").is_ok());
+    }
+
+    #[test]
+    fn join_request_round_trip_signature() {
+        let id = generate_device();
+        let req = JoinRequest::signed(
+            &id,
+            JoinRequest {
+                format: 0,
+                store_id: "team".into(),
+                member_id: "member:alice".into(),
+                as_label: Some("member:alice".into()),
+                device: JoinDevice::from_public(&id.public()),
+                signature_hex: String::new(),
+            },
+        )
+        .unwrap();
+        req.verify_signature().unwrap();
+        let mut bad = req.clone();
+        bad.member_id = "member:bob".into();
+        assert!(bad.verify_signature().is_err());
+    }
 }

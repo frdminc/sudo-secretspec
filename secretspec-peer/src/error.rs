@@ -12,6 +12,9 @@ pub enum Error {
     #[error("permission denied: {0}")]
     PermissionDenied(String),
 
+    #[error("policy conflict: concurrent policy_set heads; resolve before read/write grants")]
+    PolicyConflict,
+
     #[error("invalid envelope: {0}")]
     InvalidEnvelope(String),
 

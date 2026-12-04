@@ -54,26 +54,11 @@ pub fn write_bootstrap(relay: &RelayUri, bootstrap: &StoreBootstrap) -> Result<(
             let work = crate::git_relay::default_worktree(&bootstrap.store_id)?;
             crate::git_relay::prepare_worktree(remote, &work)?;
             std::fs::write(work.join("store.json"), bytes)?;
-            let _ = std::process::Command::new("git")
-                .args(["add", "store.json"])
-                .current_dir(&work)
-                .status();
-            let _ = std::process::Command::new("git")
-                .args([
-                    "-c",
-                    "user.name=secretspec-peer",
-                    "-c",
-                    "user.email=secretspec-peer@localhost",
-                    "commit",
-                    "-m",
-                    "secretspec-peer: store bootstrap",
-                ])
-                .current_dir(&work)
-                .status();
-            let _ = std::process::Command::new("git")
-                .args(["push", "origin", "HEAD"])
-                .current_dir(&work)
-                .status();
+            crate::git_relay::commit_and_push(
+                &work,
+                &["store.json"],
+                "secretspec-peer: store bootstrap",
+            )?;
             Ok(())
         }
     }

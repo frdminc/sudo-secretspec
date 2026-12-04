@@ -9,15 +9,15 @@ Spec: [`docs/design/peer-provider-v1.md`](../docs/design/peer-provider-v1.md).
 This workspace is separate from the main SecretSpec workspace (same pattern as
 `privileged-endpoint-proto/`).
 
-## Phase 2 (this tree)
+## Phase 2 (`0.21.1-sudo.13+`)
 
 - Binary `secretspec-peer` with: `setup`, `init`, `join`, `approve`, `members`,
   `policy`, `sync`, `status`, `conflicts`, `resolve`, `log`, `revoke`,
-  `ci-identity`, `provider`
-- IPC endpoint `secretspec-peer provider` (`secretspec.provider/1`)
+  `ci-identity`, `provider` (`0.21.1-sudo.13+`)
+- IPC endpoint `secretspec-peer provider` (`secretspec.provider/1`) (`0.21.1-sudo.13+`)
 - User claim `peer.secretspec.json` via explicit `setup` (absolute `executable`)
 - Relays: complete `dir:` pull/push; `git:` via system `git` (ops only, never
-  `replica.db`); session pull on first provider op when stale
+  `replica.db`); session pull on first provider op when stale (`0.21.1-sudo.13+`)
 - Packaging: Homebrew formula sketch under `packaging/homebrew/secretspec-peer.rb`;
   Linux builds use `cargo build -p`-style install of this crate (companion
   tarball path can attach the binary in a later release stamp)
@@ -34,7 +34,7 @@ cargo build --manifest-path secretspec-peer/Cargo.toml
 Requires system SQLite development headers (`libsqlite3-dev` / Homebrew `sqlite`).
 No `rusqlite` `bundled` feature.
 
-## Quick start
+## Quick start (`0.21.1-sudo.13+`)
 
 ```bash
 secretspec-peer init myteam --relay dir:/path/to/relay
