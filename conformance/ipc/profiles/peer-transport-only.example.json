@@ -1,0 +1,22 @@
+{
+  "schema_version": 1,
+  "kind": "transport_only",
+  "scheme": "peer",
+  "uri": "peer://conformance",
+  "provider_name": "peer",
+  "expected_methods": [
+    "provider.resolve_address",
+    "provider.get",
+    "provider.get_many",
+    "provider.exists",
+    "provider.set",
+    "provider.delete",
+    "provider.clear",
+    "provider.check_writable",
+    "provider.check_deletable",
+    "provider.describe_write_target",
+    "provider.reflect"
+  ],
+  "arguments": ["provider", "--conformance"],
+  "environment": {}
+}

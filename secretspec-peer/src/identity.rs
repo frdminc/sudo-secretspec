@@ -82,6 +82,16 @@ impl DeviceIdentity {
             .expect("stored age identity is valid")
             .to_public()
     }
+
+    /// Bech32 `AGE-SECRET-KEY-1…` for persistence / CI bundles.
+    pub fn age_secret_bech32(&self) -> &str {
+        &self.age_secret
+    }
+
+    /// Raw Ed25519 signing seed (32 bytes) for persistence / CI bundles.
+    pub fn signing_key_bytes(&self) -> [u8; 32] {
+        self.signing
+    }
 }
 
 pub fn key_id_from_verifying(verifying: &[u8; 32]) -> KeyId {

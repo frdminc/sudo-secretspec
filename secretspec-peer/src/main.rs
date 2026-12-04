@@ -1,0 +1,809 @@
+//! secretspec-peer CLI and `provider` endpoint.
+
+mod provider_endpoint;
+
+use clap::{Parser, Subcommand};
+use secretspec_peer::identity_store::{
+    IdentityBundle, JoinDevice, JoinRequest, create_and_save_identity, resolve_identity,
+    save_identity,
+};
+use secretspec_peer::paths::{
+    claim_path, ensure_dir_private, identity_path, replica_db_path, store_dir, user_providers_d,
+};
+use secretspec_peer::policy::PolicyRule;
+use secretspec_peer::sync::{RelayUri, sync_both};
+use secretspec_peer::{MemberRole, Replica, generate_device, list_op_files};
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+#[derive(Parser, Debug)]
+#[command(
+    name = "secretspec-peer",
+    about = "Shared peer:// secret store (CLI + secretspec.provider/1 endpoint)",
+    version
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Subcommand, Debug)]
+enum Commands {
+    /// Write the user providers.d claim (explicit; packages never do this silently).
+    Setup {
+        /// Absolute path to the secretspec-peer executable.
+        #[arg(long)]
+        executable: Option<PathBuf>,
+    },
+    /// Create a store, local replica, first admin identity, and default relay.
+    Init {
+        store: String,
+        #[arg(long)]
+        relay: String,
+        #[arg(long, default_value = "fail")]
+        on_conflict: String,
+    },
+    /// Create a device identity and publish a join request on the relay.
+    Join {
+        store: String,
+        #[arg(long)]
+        relay: String,
+        #[arg(long = "as")]
+        as_label: Option<String>,
+    },
+    /// Admin: accept a join request (member id or path to request JSON).
+    Approve {
+        store: String,
+        member: String,
+        #[arg(long, default_value = "member")]
+        role: String,
+    },
+    /// List members, devices, and roles.
+    Members { store: String },
+    /// Show or set reader/writer groups for a profile.
+    Policy {
+        store: String,
+        #[arg(long)]
+        profile: Option<String>,
+        #[arg(long, value_delimiter = ',')]
+        readers: Option<Vec<String>>,
+        #[arg(long, value_delimiter = ',')]
+        writers: Option<Vec<String>>,
+    },
+    /// Pull + push now.
+    Sync { store: String },
+    /// Freshness, unpushed ops, conflicts, quarantine.
+    Status { store: String },
+    /// List conflicts.
+    Conflicts { store: String },
+    /// Resolve a conflict by keeping one head op id.
+    Resolve {
+        /// Item address `project/profile/key`.
+        item: String,
+        #[arg(long)]
+        keep: String,
+        #[arg(long)]
+        store: Option<String>,
+    },
+    /// Who changed which item when (metadata only).
+    Log { store: String },
+    /// Remove a member and print rotation debt.
+    Revoke { store: String, member: String },
+    /// Mint a read-only CI identity bundle for given profiles.
+    CiIdentity {
+        store: String,
+        name: String,
+        #[arg(long = "profile", required = true)]
+        profiles: Vec<String>,
+    },
+    /// Stdio Secret Provider Protocol endpoint (not for humans).
+    Provider {
+        #[arg(long, hide = true)]
+        conformance: bool,
+        #[arg(long)]
+        store: Option<String>,
+    },
+}
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    match run(cli) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(code) => code,
+    }
+}
+
+fn run(cli: Cli) -> Result<(), ExitCode> {
+    match cli.command {
+        Commands::Setup { executable } => cmd_setup(executable),
+        Commands::Init {
+            store,
+            relay,
+            on_conflict,
+        } => cmd_init(&store, &relay, &on_conflict),
+        Commands::Join {
+            store,
+            relay,
+            as_label,
+        } => cmd_join(&store, &relay, as_label.as_deref()),
+        Commands::Approve {
+            store,
+            member,
+            role,
+        } => cmd_approve(&store, &member, &role),
+        Commands::Members { store } => cmd_members(&store),
+        Commands::Policy {
+            store,
+            profile,
+            readers,
+            writers,
+        } => cmd_policy(&store, profile.as_deref(), readers, writers),
+        Commands::Sync { store } => cmd_sync(&store),
+        Commands::Status { store } => cmd_status(&store),
+        Commands::Conflicts { store } => cmd_conflicts(&store),
+        Commands::Resolve { item, keep, store } => cmd_resolve(store.as_deref(), &item, &keep),
+        Commands::Log { store } => cmd_log(&store),
+        Commands::Revoke { store, member } => cmd_revoke(&store, &member),
+        Commands::CiIdentity {
+            store,
+            name,
+            profiles,
+        } => cmd_ci_identity(&store, &name, &profiles),
+        Commands::Provider { conformance, store } => {
+            let rt = tokio::runtime::Runtime::new().map_err(|_| ExitCode::from(1))?;
+            let result = if conformance {
+                rt.block_on(provider_endpoint::run_conformance())
+            } else {
+                let store = match store {
+                    Some(s) => s,
+                    None => provider_endpoint::resolve_provider_store().map_err(|e| {
+                        eprintln!("error: {e}");
+                        ExitCode::from(1)
+                    })?,
+                };
+                rt.block_on(provider_endpoint::run_provider(&store))
+            };
+            result.map_err(|code| ExitCode::from(code as u8))
+        }
+    }
+}
+
+fn fail(msg: impl std::fmt::Display) -> Result<(), ExitCode> {
+    eprintln!("error: {msg}");
+    Err(ExitCode::from(1))
+}
+
+fn open_store(store: &str) -> Result<(Replica, Option<RelayUri>), ExitCode> {
+    let (identity, _) = resolve_identity(store).map_err(|e| {
+        eprintln!("error: {e}");
+        ExitCode::from(1)
+    })?;
+    let db = replica_db_path(store).map_err(|e| {
+        eprintln!("error: {e}");
+        ExitCode::from(1)
+    })?;
+    let replica = Replica::open(&db, identity, []).map_err(|e| {
+        eprintln!("error: {e}");
+        ExitCode::from(1)
+    })?;
+    let relay = replica
+        .get_meta("relay")
+        .ok()
+        .flatten()
+        .and_then(|u| RelayUri::parse(&u).ok());
+    Ok((replica, relay))
+}
+
+fn cmd_setup(executable: Option<PathBuf>) -> Result<(), ExitCode> {
+    let exe = match executable {
+        Some(p) => p,
+        None => std::env::current_exe().map_err(|e| {
+            eprintln!("error: {e}");
+            ExitCode::from(1)
+        })?,
+    };
+    if !exe.is_absolute() {
+        return fail("executable must be an absolute path");
+    }
+    let dir = user_providers_d().map_err(|e| {
+        eprintln!("error: {e}");
+        ExitCode::from(1)
+    })?;
+    ensure_dir_private(&dir).map_err(|e| {
+        eprintln!("error: {e}");
+        ExitCode::from(1)
+    })?;
+    let claim = claim_path().map_err(|e| {
+        eprintln!("error: {e}");
+        ExitCode::from(1)
+    })?;
+    let body = serde_json::json!({
+        "executable": exe,
+        "environment": ["SECRETSPEC_PEER_IDENTITY", "SECRETSPEC_PEER_STORE"]
+    });
+    let bytes = serde_json::to_vec_pretty(&body).map_err(|e| {
+        eprintln!("error: {e}");
+        ExitCode::from(1)
+    })?;
+    std::fs::write(&claim, bytes).map_err(|e| {
+        eprintln!("error: {e}");
+        ExitCode::from(1)
+    })?;
+    println!("wrote {}", claim.display());
+    println!("Homebrew and packages do not write this claim; setup is explicit.");
+    Ok(())
+}
+
+fn cmd_init(store: &str, relay: &str, on_conflict: &str) -> Result<(), ExitCode> {
+    validate_store_id(store)?;
+    let relay_uri = RelayUri::parse(relay).map_err(|e| {
+        eprintln!("error: {e}");
+        ExitCode::from(1)
+    })?;
+    if secretspec_peer::ConflictPolicy::parse(on_conflict).is_none() {
+        return fail("on_conflict must be fail or newest");
+    }
+    let dir = store_dir(store).map_err(|e| {
+        eprintln!("error: {e}");
+        ExitCode::from(1)
+    })?;
+    ensure_dir_private(&dir).map_err(|e| {
+        eprintln!("error: {e}");
+        ExitCode::from(1)
+    })?;
+    let member_id = format!("admin:{}", store);
+    let (identity, _) = create_and_save_identity(store, &member_id, "admin").map_err(|e| {
+        eprintln!("error: {e}");
+        ExitCode::from(1)
+    })?;
+    // Fix member id to include key prefix after generation.
+    let member_id = format!("member:{}", &identity.key_id[..16]);
+    let bundle = IdentityBundle::from_identity(&identity, Some(&member_id), Some("admin"));
+    save_identity(
+        &identity_path(store).map_err(|e| {
+            eprintln!("error: {e}");
+            ExitCode::from(1)
+        })?,
+        &bundle,
+    )
+    .map_err(|e| {
+        eprintln!("error: {e}");
+        ExitCode::from(1)
+    })?;
+
+    let db = replica_db_path(store).map_err(|e| {
+        eprintln!("error: {e}");
+        ExitCode::from(1)
+    })?;
+    if db.exists() {
+        return fail(format!("replica already exists at {}", db.display()));
+    }
+    let mut replica = Replica::init(&db, store, identity.clone()).map_err(|e| {
+        eprintln!("error: {e}");
+        ExitCode::from(1)
+    })?;
+    replica
+        .set_meta("relay", &relay_uri.as_string())
+        .map_err(|e| {
+            eprintln!("error: {e}");
+            ExitCode::from(1)
+        })?;
+    replica.set_meta("on_conflict", on_conflict).map_err(|e| {
+        eprintln!("error: {e}");
+        ExitCode::from(1)
+    })?;
+    if let RelayUri::Dir(path) = &relay_uri {
+        std::fs::create_dir_all(path).map_err(|e| {
+            eprintln!("error: {e}");
+            ExitCode::from(1)
+        })?;
+    }
+    let bootstrap =
+        secretspec_peer::bootstrap::StoreBootstrap::from_admin(store, &identity.public());
+    secretspec_peer::bootstrap::write_bootstrap(&relay_uri, &bootstrap).map_err(|e| {
+        eprintln!("error: {e}");
+        ExitCode::from(1)
+    })?;
+    let report = sync_both(&mut replica, &relay_uri).map_err(|e| {
+        eprintln!("error: {e}");
+        ExitCode::from(1)
+    })?;
+    println!(
+        "initialized store '{store}' relay={} pushed={}",
+        relay_uri.as_string(),
+        report.pushed
+    );
+    println!("run: secretspec-peer setup --executable $(command -v secretspec-peer)");
+    Ok(())
+}
+
+fn cmd_join(store: &str, relay: &str, as_label: Option<&str>) -> Result<(), ExitCode> {
+    validate_store_id(store)?;
+    let relay_uri = RelayUri::parse(relay).map_err(|e| {
+        eprintln!("error: {e}");
+        ExitCode::from(1)
+    })?;
+    let identity = generate_device();
+    let member_id = as_label
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| format!("member:{}", &identity.key_id[..16]));
+    let bundle = IdentityBundle::from_identity(&identity, Some(&member_id), Some("member"));
+    let dir = store_dir(store).map_err(|e| {
+        eprintln!("error: {e}");
+        ExitCode::from(1)
+    })?;
+    ensure_dir_private(&dir).map_err(|e| {
+        eprintln!("error: {e}");
+        ExitCode::from(1)
+    })?;
+    save_identity(&identity_path(store).unwrap(), &bundle).map_err(|e| {
+        eprintln!("error: {e}");
+        ExitCode::from(1)
+    })?;
+    let db = replica_db_path(store).map_err(|e| {
+        eprintln!("error: {e}");
+        ExitCode::from(1)
+    })?;
+    if !db.exists() {
+        let bootstrap =
+            secretspec_peer::bootstrap::read_bootstrap(&relay_uri, store).map_err(|e| {
+                eprintln!("error: {e}");
+                ExitCode::from(1)
+            })?;
+        let genesis = bootstrap.genesis_public().map_err(|e| {
+            eprintln!("error: {e}");
+            ExitCode::from(1)
+        })?;
+        let mut replica = Replica::bootstrap_empty(&db, store, identity.clone()).map_err(|e| {
+            eprintln!("error: {e}");
+            ExitCode::from(1)
+        })?;
+        replica.register_device(genesis).map_err(|e| {
+            eprintln!("error: {e}");
+            ExitCode::from(1)
+        })?;
+        replica
+            .set_meta("relay", &relay_uri.as_string())
+            .map_err(|e| {
+                eprintln!("error: {e}");
+                ExitCode::from(1)
+            })?;
+        let _ = secretspec_peer::pull_into(&mut replica, &relay_uri);
+    }
+    let request = JoinRequest {
+        format: 0,
+        store_id: store.to_string(),
+        member_id: member_id.clone(),
+        as_label: as_label.map(str::to_string),
+        device: JoinDevice::from_public(&identity.public()),
+    };
+    let bytes = serde_json::to_vec_pretty(&request).map_err(|e| {
+        eprintln!("error: {e}");
+        ExitCode::from(1)
+    })?;
+    match &relay_uri {
+        RelayUri::Dir(root) => {
+            let joins = root.join("joins");
+            std::fs::create_dir_all(&joins).map_err(|e| {
+                eprintln!("error: {e}");
+                ExitCode::from(1)
+            })?;
+            let path = joins.join(format!("{member_id}.json"));
+            std::fs::write(&path, &bytes).map_err(|e| {
+                eprintln!("error: {e}");
+                ExitCode::from(1)
+            })?;
+            println!("wrote join request {}", path.display());
+        }
+        RelayUri::Git(remote) => {
+            let work = secretspec_peer::git_relay::default_worktree(store).map_err(|e| {
+                eprintln!("error: {e}");
+                ExitCode::from(1)
+            })?;
+            secretspec_peer::git_relay::prepare_worktree(remote, &work).map_err(|e| {
+                eprintln!("error: {e}");
+                ExitCode::from(1)
+            })?;
+            let joins = work.join("joins");
+            std::fs::create_dir_all(&joins).map_err(|e| {
+                eprintln!("error: {e}");
+                ExitCode::from(1)
+            })?;
+            let path = joins.join(format!("{member_id}.json"));
+            std::fs::write(&path, &bytes).map_err(|e| {
+                eprintln!("error: {e}");
+                ExitCode::from(1)
+            })?;
+            // Best-effort commit/push of joins/ (not ops).
+            let _ = std::process::Command::new("git")
+                .args(["add", "joins"])
+                .current_dir(&work)
+                .status();
+            let _ = std::process::Command::new("git")
+                .args([
+                    "-c",
+                    "user.name=secretspec-peer",
+                    "-c",
+                    "user.email=secretspec-peer@localhost",
+                    "commit",
+                    "-m",
+                    "secretspec-peer: join request",
+                ])
+                .current_dir(&work)
+                .status();
+            let _ = std::process::Command::new("git")
+                .args(["push", "origin", "HEAD"])
+                .current_dir(&work)
+                .status();
+            println!("published join request for {member_id} via git relay");
+        }
+    }
+    println!("waiting for admin: secretspec-peer approve {store} {member_id}");
+    Ok(())
+}
+
+fn cmd_approve(store: &str, member: &str, role: &str) -> Result<(), ExitCode> {
+    let role = MemberRole::parse(role).ok_or_else(|| {
+        eprintln!("error: role must be admin|member|ci");
+        ExitCode::from(1)
+    })?;
+    let (mut replica, relay) = open_store(store)?;
+    if let Some(relay) = &relay {
+        let _ = secretspec_peer::pull_into(&mut replica, relay);
+    }
+    let request = load_join_request(store, member, relay.as_ref())?;
+    let device = request.device.to_public().map_err(|e| {
+        eprintln!("error: {e}");
+        ExitCode::from(1)
+    })?;
+    replica
+        .add_member(&request.member_id, role, &device)
+        .map_err(|e| {
+            eprintln!("error: {e}");
+            ExitCode::from(1)
+        })?;
+    if let Some(relay) = &relay {
+        let _ = secretspec_peer::push_from(&replica, relay);
+    }
+    // Applicant still needs a replica: copy admin DB is wrong. They import via sync
+    // after creating an empty replica — Phase 2 helper: write a bootstrap note.
+    println!("approved {}", request.member_id);
+    Ok(())
+}
+
+fn load_join_request(
+    store: &str,
+    member: &str,
+    relay: Option<&RelayUri>,
+) -> Result<JoinRequest, ExitCode> {
+    let path = PathBuf::from(member);
+    if path.exists() {
+        let bytes = std::fs::read(&path).map_err(|e| {
+            eprintln!("error: {e}");
+            ExitCode::from(1)
+        })?;
+        return serde_json::from_slice(&bytes).map_err(|e| {
+            eprintln!("error: {e}");
+            ExitCode::from(1)
+        });
+    }
+    let candidates = match relay {
+        Some(RelayUri::Dir(root)) => vec![root.join("joins").join(format!("{member}.json"))],
+        Some(RelayUri::Git(_)) => {
+            let work = secretspec_peer::git_relay::default_worktree(store).map_err(|e| {
+                eprintln!("error: {e}");
+                ExitCode::from(1)
+            })?;
+            vec![work.join("joins").join(format!("{member}.json"))]
+        }
+        None => Vec::new(),
+    };
+    for path in candidates {
+        if path.exists() {
+            let bytes = std::fs::read(&path).map_err(|e| {
+                eprintln!("error: {e}");
+                ExitCode::from(1)
+            })?;
+            return serde_json::from_slice(&bytes).map_err(|e| {
+                eprintln!("error: {e}");
+                ExitCode::from(1)
+            });
+        }
+    }
+    eprintln!("error: join request for {member} not found");
+    Err(ExitCode::from(1))
+}
+
+fn cmd_members(store: &str) -> Result<(), ExitCode> {
+    let (replica, _) = open_store(store)?;
+    for m in replica.list_members().map_err(|e| {
+        eprintln!("error: {e}");
+        ExitCode::from(1)
+    })? {
+        println!(
+            "{}\t{}\t{}\t{}",
+            m.member_id,
+            m.role.as_str(),
+            if m.active { "active" } else { "inactive" },
+            &m.key_id[..16]
+        );
+    }
+    Ok(())
+}
+
+fn cmd_policy(
+    store: &str,
+    profile: Option<&str>,
+    readers: Option<Vec<String>>,
+    writers: Option<Vec<String>>,
+) -> Result<(), ExitCode> {
+    let (mut replica, relay) = open_store(store)?;
+    if let (Some(profile), Some(readers), Some(writers)) = (profile, readers, writers) {
+        let mut policy = replica.current_policy().map_err(|e| {
+            eprintln!("error: {e}");
+            ExitCode::from(1)
+        })?;
+        policy.upsert_rule(PolicyRule {
+            profile: profile.to_string(),
+            readers,
+            writers,
+        });
+        replica.set_policy(&policy).map_err(|e| {
+            eprintln!("error: {e}");
+            ExitCode::from(1)
+        })?;
+        if let Some(relay) = &relay {
+            let _ = secretspec_peer::push_from(&replica, relay);
+        }
+        println!("updated policy for profile {profile}");
+    } else {
+        let policy = replica.current_policy().map_err(|e| {
+            eprintln!("error: {e}");
+            ExitCode::from(1)
+        })?;
+        if policy.rules.is_empty() {
+            println!("(no policy; all active members are readers/writers)");
+        }
+        for rule in policy.rules {
+            println!(
+                "profile={} readers={} writers={}",
+                rule.profile,
+                rule.readers.join(","),
+                rule.writers.join(",")
+            );
+        }
+    }
+    Ok(())
+}
+
+fn cmd_sync(store: &str) -> Result<(), ExitCode> {
+    let (mut replica, relay) = open_store(store)?;
+    let Some(relay) = relay else {
+        return fail("store has no relay configured");
+    };
+    let report = sync_both(&mut replica, &relay).map_err(|e| {
+        eprintln!("error: {e}");
+        ExitCode::from(1)
+    })?;
+    println!(
+        "pulled={} applied={} pushed={}",
+        report.pulled, report.applied, report.pushed
+    );
+    if let Some(e) = report.pull_error {
+        eprintln!("pull warning: {e}");
+    }
+    if let Some(e) = report.push_error {
+        eprintln!("push warning: {e}");
+    }
+    Ok(())
+}
+
+fn cmd_status(store: &str) -> Result<(), ExitCode> {
+    let (replica, relay) = open_store(store)?;
+    println!("store={}", replica.store_id());
+    println!("replica={}", replica.path().display());
+    println!(
+        "relay={}",
+        relay
+            .as_ref()
+            .map(|r| r.as_string())
+            .unwrap_or_else(|| "(none)".into())
+    );
+    println!(
+        "last_pull={}",
+        replica
+            .get_meta("last_pull_unix")
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| "never".into())
+    );
+    let conflicts = replica.list_conflicts().unwrap_or_default();
+    for (item, heads) in &conflicts {
+        let summary: Vec<_> = heads
+            .iter()
+            .map(|h| format!("{}@{}", &h.author_key_id[..8], h.hlc.wall_ms))
+            .collect();
+        println!(
+            "conflict  {item}  {} values: {}",
+            heads.len(),
+            summary.join(", ")
+        );
+    }
+    let quarantine = replica.list_quarantine().unwrap_or_default();
+    for (op_id, item) in quarantine {
+        println!("quarantine  {item}  op={}", &op_id[..16.min(op_id.len())]);
+    }
+    if let Some(RelayUri::Dir(root)) = &relay {
+        let remote: std::collections::HashSet<_> = list_op_files(root)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        let unpushed = replica.unpushed_op_ids(&remote).unwrap_or_default();
+        if !unpushed.is_empty() {
+            println!("unpushed  {} ops", unpushed.len());
+        }
+    }
+    Ok(())
+}
+
+fn cmd_conflicts(store: &str) -> Result<(), ExitCode> {
+    let (replica, _) = open_store(store)?;
+    for (item, heads) in replica.list_conflicts().map_err(|e| {
+        eprintln!("error: {e}");
+        ExitCode::from(1)
+    })? {
+        for h in heads {
+            println!("{item}\t{}\t{}", h.op_id, &h.author_key_id[..16]);
+        }
+    }
+    Ok(())
+}
+
+fn cmd_resolve(store: Option<&str>, item: &str, keep: &str) -> Result<(), ExitCode> {
+    let store = match store {
+        Some(s) => s.to_string(),
+        None => item
+            .split('/')
+            .next()
+            .filter(|s| !s.is_empty())
+            .map(|_| {
+                // Prefer SECRETSPEC_PEER_STORE / single store.
+                provider_endpoint::resolve_provider_store().unwrap_or_else(|_| {
+                    eprintln!("error: pass --store");
+                    String::new()
+                })
+            })
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                eprintln!("error: pass --store");
+                ExitCode::from(1)
+            })?,
+    };
+    let (mut replica, relay) = open_store(&store)?;
+    replica.resolve_keep(item, keep).map_err(|e| {
+        eprintln!("error: {e}");
+        ExitCode::from(1)
+    })?;
+    if let Some(relay) = &relay {
+        let _ = secretspec_peer::push_from(&replica, relay);
+    }
+    println!("resolved {item} keeping {keep}");
+    Ok(())
+}
+
+fn cmd_log(store: &str) -> Result<(), ExitCode> {
+    let (replica, _) = open_store(store)?;
+    for (item, kind, author, wall, counter) in replica.list_log().map_err(|e| {
+        eprintln!("error: {e}");
+        ExitCode::from(1)
+    })? {
+        println!(
+            "{wall}.{counter}\t{kind}\t{item}\t{}",
+            &author[..16.min(author.len())]
+        );
+    }
+    Ok(())
+}
+
+fn cmd_revoke(store: &str, member: &str) -> Result<(), ExitCode> {
+    let (mut replica, relay) = open_store(store)?;
+    let debt = replica.rotation_debt(member).map_err(|e| {
+        eprintln!("error: {e}");
+        ExitCode::from(1)
+    })?;
+    replica.remove_member(member).map_err(|e| {
+        eprintln!("error: {e}");
+        ExitCode::from(1)
+    })?;
+    if let Some(relay) = &relay {
+        let _ = secretspec_peer::push_from(&replica, relay);
+    }
+    println!("revoked {member}");
+    println!("rotation debt (former member may still hold plaintext):");
+    if debt.is_empty() {
+        println!("  (no recorded recipient items)");
+    } else {
+        for item in debt {
+            println!("  {item}  — rotate at the vendor, then secretspec set again");
+        }
+    }
+    Ok(())
+}
+
+fn cmd_ci_identity(store: &str, name: &str, profiles: &[String]) -> Result<(), ExitCode> {
+    let (mut replica, relay) = open_store(store)?;
+    let identity = generate_device();
+    let member_id = if name.contains(':') {
+        name.to_string()
+    } else {
+        format!("ci:{name}")
+    };
+    let device = identity.public();
+    replica
+        .add_member(&member_id, MemberRole::Ci, &device)
+        .map_err(|e| {
+            eprintln!("error: {e}");
+            ExitCode::from(1)
+        })?;
+    let mut policy = replica.current_policy().map_err(|e| {
+        eprintln!("error: {e}");
+        ExitCode::from(1)
+    })?;
+    for profile in profiles {
+        let mut rule = policy
+            .rule_for_profile(profile)
+            .cloned()
+            .unwrap_or_else(|| PolicyRule {
+                profile: profile.clone(),
+                readers: Vec::new(),
+                writers: Vec::new(),
+            });
+        if !rule.readers.iter().any(|r| r == &member_id) {
+            rule.readers.push(member_id.clone());
+        }
+        // Ensure admins remain writers if empty.
+        if rule.writers.is_empty() {
+            for m in replica.list_members().unwrap_or_default() {
+                if m.active && matches!(m.role, MemberRole::Admin) {
+                    rule.writers.push(m.member_id);
+                }
+            }
+        }
+        for m in replica.list_members().unwrap_or_default() {
+            if m.active && matches!(m.role, MemberRole::Admin) {
+                if !rule.readers.iter().any(|r| r == &m.member_id) {
+                    rule.readers.push(m.member_id.clone());
+                }
+            }
+        }
+        policy.upsert_rule(rule);
+    }
+    replica.set_policy(&policy).map_err(|e| {
+        eprintln!("error: {e}");
+        ExitCode::from(1)
+    })?;
+    if let Some(relay) = &relay {
+        let _ = secretspec_peer::push_from(&replica, relay);
+    }
+    let bundle = IdentityBundle::from_identity(&identity, Some(&member_id), Some("ci"));
+    let encoded = bundle.encode_env().map_err(|e| {
+        eprintln!("error: {e}");
+        ExitCode::from(1)
+    })?;
+    println!("# export as Actions secret SECRETSPEC_PEER_IDENTITY");
+    println!("{encoded}");
+    Ok(())
+}
+
+fn validate_store_id(store: &str) -> Result<(), ExitCode> {
+    if store.is_empty()
+        || store.len() > 64
+        || !store
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return fail("store id must be [A-Za-z0-9_-]{{1,64}}");
+    }
+    Ok(())
+}

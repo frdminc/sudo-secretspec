@@ -1,6 +1,7 @@
 # Peer provider v1 specification
 
-**Status:** Phase 0 specification (accepted direction; not yet implemented).
+**Status:** Phase 0 specification (accepted). Phase 1 core library and Phase 2
+CLI/endpoint/relays/packaging live in `secretspec-peer/`.
 **Date:** 2026-12-04
 **Scope:** Shared, multi-writer secrets for this fork and for any SecretSpec
 ≥0.21 client that can load an external provider. Not upstream product docs
@@ -13,9 +14,9 @@ until Phase 4.
 
 This document is the Phase 0 gate: envelope, merge rules, membership and
 policy (including revoke races), crypto composition, relay layout, IPC
-mapping, CLI UX, threat model, test-vector plan, and fixed names. Phase 1
-implements the core library against this text. Format **1.0** freezes only
-after external review in Phase 4; until then the draft version is **0**.
+mapping, CLI UX, threat model, test-vector plan, and fixed names. Format
+**1.0** freezes only after external review in Phase 4; until then the draft
+version is **0**.
 
 Private, single-writer secrets stay on the in-tree `sqlite:` provider. This
 spec covers the shared store only.
