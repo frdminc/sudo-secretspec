@@ -1646,7 +1646,7 @@ dependencies = [
 
 [[package]]
 name = "secretspec-ipc"
-version = "0.21.1-sudo.12"
+version = "0.21.1-sudo.13"
 dependencies = [
  "async-trait",
  "serde",

@@ -74,10 +74,22 @@ def test_python_manifests_follow_the_downstream_release_stamp(
         dest.write_bytes((ROOT / relpath).read_bytes())
     monkeypatch.setattr(stamp, "ROOT", tmp_path)
     monkeypatch.setattr(stamp, "load_release_module", lambda: release)
-    monkeypatch.setattr(stamp.subprocess, "run", lambda *a, **kw: None)
+    cargo_calls = []
+    monkeypatch.setattr(
+        stamp.subprocess,
+        "run",
+        lambda argv, *, cwd, **kwargs: cargo_calls.append((cwd, argv)),
+    )
     for serial in (cut.serial, cut.serial + 1, cut.serial + 1):
+        cargo_calls.clear()
         version = f"{release.UPSTREAM_VERSION}-sudo.{serial}"
         assert stamp.main(["--version", version]) == 0
+        assert cargo_calls == [
+            (tmp_path, ["cargo", "update", "--workspace"]),
+            (tmp_path, ["cargo", "update", "--workspace", "--locked"]),
+            (tmp_path / "secretspec-peer", ["cargo", "update", "--workspace"]),
+            (tmp_path / "secretspec-peer", ["cargo", "update", "--workspace", "--locked"]),
+        ]
         assert f'version = "{version}"' in (tmp_path / "Cargo.toml").read_text()
         for relpath in ("secretspec-py/Cargo.toml", "secretspec-py/pyproject.toml"):
             assert (
@@ -295,23 +307,26 @@ def test_preflight_refuses_a_workspace_stamped_at_another_version(monkeypatch, r
         release.preflight(release.parse_release("0.21.1-sudo.999"), allow_dirty=False)
 
 
+@pytest.mark.parametrize("workspace", [Path("."), Path("secretspec-peer")])
 def test_preflight_refuses_a_lockfile_that_disagrees_with_the_manifest(
-    monkeypatch, release
+    monkeypatch, release, workspace
 ):
     """The guard that v0.19.1-sudo.4 shipped without.
 
     That release bumped Cargo.toml and left Cargo.lock naming the previous
     version. The formula builds with `cargo install --locked`, so the published
-    tag aborted before compiling anything. `cargo metadata --locked` is the
-    cheapest way to ask, and asking in preflight means the failure lands before
-    a tag exists rather than after it is public.
+    tag aborted before compiling anything. Check each workspace before a tag
+    exists, using a command that can validate the lock without downloading
+    package sources.
     """
 
     def fake_run(argv, **kwargs):
-        if argv[:2] == ["cargo", "metadata"]:
-            assert "--locked" in argv
+        if argv[:2] == ["cargo", "update"]:
+            assert argv == ["cargo", "update", "--workspace", "--locked"]
             assert kwargs.get("check") is False, "must not raise past the guard"
-            return completed(argv, returncode=101)
+            return completed(
+                argv, returncode=101 if kwargs["cwd"] == ROOT / workspace else 0
+            )
         if argv[:4] == ["gh", "repo", "view", "frdminc/sudo-secretspec"]:
             return completed(
                 argv,
@@ -326,7 +341,8 @@ def test_preflight_refuses_a_lockfile_that_disagrees_with_the_manifest(
         return completed(argv, PREFLIGHT_GIT_OUTPUTS.get(tuple(argv), ""))
 
     monkeypatch.setattr(release, "run", fake_run)
-    with pytest.raises(release.ReleaseError, match="Cargo.lock is out of date"):
+    lockfile = re.escape(str(workspace / "Cargo.lock"))
+    with pytest.raises(release.ReleaseError, match=f"{lockfile} is out of date"):
         release.preflight(workspace_release(release), allow_dirty=False)
 
 

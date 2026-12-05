@@ -44,6 +44,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 ROOT = Path(__file__).resolve().parents[1]
+CARGO_WORKSPACES = (Path("."), Path("secretspec-peer"))
 UPSTREAM_VERSION = "0.21.1"
 UPSTREAM_TAG = f"v{UPSTREAM_VERSION}"
 FORK_REPO = "frdminc/sudo-secretspec"
@@ -690,21 +691,19 @@ def preflight(release: Release, *, allow_dirty: bool) -> None:
         in (ROOT / "Cargo.toml").read_text(encoding="utf-8"),
         f"workspace is not stamped {release.version}; bump Cargo.toml first",
     )
-    # Cargo.lock records every workspace member's version, so bumping Cargo.toml
-    # without regenerating the lock leaves the two disagreeing. The formula
-    # builds with `cargo install --locked`, which refuses that tree outright, so
-    # the tag installs nowhere. This is exactly how v0.19.1-sudo.4 shipped
-    # broken; catch it here, before a tag exists to be un-published.
-    _require(
-        run(
-            ["cargo", "metadata", "--locked", "--format-version", "1"],
-            check=False,
-        ).returncode
-        == 0,
-        f"Cargo.lock is out of date for {release.version}; run `cargo check` to "
-        "regenerate it and commit the result, or the published tag will fail "
-        "`cargo install --locked`",
-    )
+    # The formula and sibling peer workspace both use locked resolution. The
+    # peer lock also records the downstream version of the in-tree IPC crate.
+    for workspace in CARGO_WORKSPACES:
+        _require(
+            run(
+                ["cargo", "update", "--workspace", "--locked"],
+                cwd=ROOT / workspace,
+                check=False,
+            ).returncode
+            == 0,
+            f"{workspace / 'Cargo.lock'} is out of date for {release.version}; "
+            f"run `packaging/stamp.py --version {release.version}` and commit the result",
+        )
     # Catch a re-used serial here rather than after the test suite has run and
     # a local tag already exists. The remote is the authority: a serial can be
     # published from another checkout.

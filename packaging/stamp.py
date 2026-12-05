@@ -11,10 +11,9 @@ Idempotent: re-running with the already-stamped version reports success and
 changes nothing, so a release interrupted after stamping can resume with the
 same command.
 
-After rewriting, the lockfile is synchronized (``cargo metadata`` writes it
-without compiling) and then verified with ``--locked`` — the exact check
-``release.py`` preflight repeats, because a stale Cargo.lock is how
-v0.19.1-sudo.4 shipped a tag that ``cargo install --locked`` refused.
+After rewriting, ``cargo update --workspace`` synchronizes the main and peer
+lockfiles without downloading or compiling the packages, then verifies them
+with ``--locked``. The release preflight repeats those checks.
 """
 
 from __future__ import annotations
@@ -91,24 +90,20 @@ def main(argv: list[str] | None = None) -> int:
     for path, text in changes.items():
         path.write_text(text, encoding="utf-8")
 
-    subprocess.run(
-        ["cargo", "metadata", "--format-version", "1"],
-        cwd=ROOT,
-        check=True,
-        stdout=subprocess.DEVNULL,
-    )
-    subprocess.run(
-        ["cargo", "metadata", "--locked", "--format-version", "1"],
-        cwd=ROOT,
-        check=True,
-        stdout=subprocess.DEVNULL,
-    )
+    for workspace in release.CARGO_WORKSPACES:
+        for resolution in ([], ["--locked"]):
+            subprocess.run(
+                ["cargo", "update", "--workspace", *resolution],
+                cwd=ROOT / workspace,
+                check=True,
+                stdout=subprocess.DEVNULL,
+            )
 
     if changes:
         changed = ", ".join(str(path.relative_to(ROOT)) for path in changes)
-        print(f"stamped {target}: {changed} (+ Cargo.lock)")
+        print(f"stamped {target}: {changed} (+ workspace lockfiles)")
     else:
-        print(f"already stamped {target}; nothing to do")
+        print(f"already stamped {target}; verified workspace lockfiles")
     return 0
 
 

@@ -112,7 +112,8 @@ release version *flags: preflight-disk
     #!/usr/bin/env bash
     set -euo pipefail
     packaging/stamp.py --version "$1"
-    git add Cargo.toml Cargo.lock secretspec-derive/Cargo.toml sudo-secretspec-cli/Cargo.toml \
+    git add Cargo.toml Cargo.lock secretspec-peer/Cargo.lock \
+        secretspec-derive/Cargo.toml sudo-secretspec-cli/Cargo.toml \
         secretspec-py/Cargo.toml secretspec-py/pyproject.toml
     if ! git diff --cached --quiet; then
         git commit -m "chore: stamp workspace $1"
