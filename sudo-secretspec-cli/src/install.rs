@@ -14,6 +14,7 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 use crate::platform;
+use crate::version_pair::{self, VERSION};
 
 /// Vault belonging to the retired `stayturgid` `_secretspec` wrapper.
 ///
@@ -43,10 +44,6 @@ pub(crate) const SNAPSHOT_PREFIX: &str = "sudo-secretspec-rollback-";
 /// Restorable snapshots retained after a successful install. Every install
 /// captures one, so without a bound they accumulate for the life of the host.
 const SNAPSHOT_KEEP: usize = 3;
-/// Version this binary installs, stamped into the protected config so a later
-/// install can report what it replaced.
-const VERSION: &str = env!("CARGO_PKG_VERSION");
-
 #[derive(Debug, Error)]
 pub enum InstallError {
     #[error("{0}")]
@@ -1257,8 +1254,9 @@ pub const BROKER_VERBS: &[&str] = &[
 ];
 
 /// The operator's NOPASSWD grant lines for the mediated broker operations, for
-/// one broker path. `audit-verify` is appended without a glob: it takes no
-/// argument and is a read-only integrity check, not a credential operation.
+/// one broker path. `audit-verify` has two exact grants: the current release
+/// argument and the legacy spelling, which the broker accepts only to print
+/// the upgrade diagnostic.
 fn operator_grant_lines(operator: &str, service_user: &str, broker: &str) -> String {
     grant_lines(operator, service_user, broker, "")
 }
@@ -1292,7 +1290,11 @@ fn grant_lines(operator: &str, service_user: &str, broker: &str, selector: &str)
         ));
     }
     lines.push_str(&format!(
-        "{operator} ALL=({service_user}) NOPASSWD: {broker} __broker audit-verify{selector}\n"
+        "{operator} ALL=({service_user}) NOPASSWD: {broker} __broker audit-verify{selector} {} {VERSION}\n",
+        version_pair::CLIENT_VERSION_OPTION,
+    ));
+    lines.push_str(&format!(
+        "{operator} ALL=({service_user}) NOPASSWD: {broker} __broker audit-verify{selector}\n",
     ));
     lines
 }
@@ -1736,6 +1738,15 @@ fn run_for_host(host: platform::Host, req: InstallRequest) -> Result<(), Install
         require_mode(&broker_dst)?,
         &owner(&broker_dst),
     )?;
+    let client_version = version_pair::installed_version(&client_dst);
+    let broker_version = version_pair::installed_version(&broker_dst);
+    if client_version.as_deref() != Some(VERSION) || broker_version.as_deref() != Some(VERSION) {
+        return Err(InstallError::Denied(format!(
+            "could not verify the installed release {VERSION}: client version {}, broker version {}; install both halves from the same release",
+            client_version.as_deref().unwrap_or("unavailable"),
+            broker_version.as_deref().unwrap_or("unavailable"),
+        )));
+    }
     if let Some(decl) = &req.declarations {
         install_file(
             host,
@@ -1831,6 +1842,7 @@ fn run_for_host(host: platform::Host, req: InstallRequest) -> Result<(), Install
         "installed sudo-secretspec {}",
         version_transition(previous_version.as_deref())
     );
+    println!("client_version={VERSION} broker_version={VERSION}");
     println!("source={}", media.broker.display());
     println!("config={}", config_dst.display());
     println!("vault={}", req.vault.display());
@@ -2204,7 +2216,7 @@ mod tests {
             "{text}"
         );
         let grants: Vec<_> = text.lines().filter(|l| l.contains("NOPASSWD:")).collect();
-        assert_eq!(grants.len(), BROKER_VERBS.len() + 1);
+        assert_eq!(grants.len(), BROKER_VERBS.len() + 2);
         for verb in BROKER_VERBS {
             assert!(
                 grants.contains(
@@ -2290,6 +2302,7 @@ mod tests {
              dann ALL=(sudo-secretspec) NOPASSWD: {broker} __broker source-schema *\n\
              dann ALL=(sudo-secretspec) NOPASSWD: {broker} __broker source-export-declarations *\n\
              dann ALL=(sudo-secretspec) NOPASSWD: {broker} __broker source-restore *\n\
+             dann ALL=(sudo-secretspec) NOPASSWD: {broker} __broker audit-verify --client-version {VERSION}\n\
              dann ALL=(sudo-secretspec) NOPASSWD: {broker} __broker audit-verify\n",
             broker = platform::BROKER_PATH,
         );
@@ -2406,7 +2419,7 @@ mod tests {
     #[test]
     fn named_grants_bind_mediated_verbs_to_one_pool_and_service_user() {
         let rules = named_pool_grants("opuser", "_service", "blue").unwrap();
-        assert_eq!(rules.lines().count(), BROKER_VERBS.len() + 1);
+        assert_eq!(rules.lines().count(), BROKER_VERBS.len() + 2);
         for verb in BROKER_VERBS {
             assert!(rules.lines().any(|line| line
                 == format!(

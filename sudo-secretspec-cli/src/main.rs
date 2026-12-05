@@ -10,6 +10,7 @@ use clap::{Parser, Subcommand};
 // They come from `platform` (per-OS defaults, compile-time overrides) and are
 // never resolved through `PATH` or the caller's environment.
 use sudo_secretspec_cli::platform::{self, BROKER_PATH, CONFIG_PATH, SUDO};
+use sudo_secretspec_cli::version_pair;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -1055,9 +1056,26 @@ fn authenticated_sudo() -> Command {
     cmd
 }
 
-/// Build the same privilege transition for every mediated verb. An implicit
-/// default retains the pre-pool argv, including the exact audit-verify grant.
+/// Gate every mediated verb before reading its pool configuration or starting
+/// sudo. The frame keeps the default and named-pool policy shapes distinct.
 fn pool_command(selector: Option<&str>, verb: &str, noninteractive: bool) -> Command {
+    let broker_version = version_pair::installed_broker_version();
+    let version_error =
+        version_pair::mismatch(Some(version_pair::VERSION), broker_version.as_deref()).or_else(
+            || {
+                if platform::host() == platform::Host::NixOs {
+                    return None;
+                }
+                version_pair::mismatch(
+                    version_pair::installed_client_version().as_deref(),
+                    broker_version.as_deref(),
+                )
+            },
+        );
+    if let Some(message) = version_error {
+        eprintln!("sudo-secretspec: {message}");
+        std::process::exit(2);
+    }
     let (config, _) = sudo_secretspec_cli::config::installed_pool(selector).unwrap_or_else(|e| {
         eprintln!("sudo-secretspec: {e}");
         std::process::exit(2);
@@ -1074,6 +1092,7 @@ fn pool_command(selector: Option<&str>, verb: &str, noninteractive: bool) -> Com
     if let Some(pool) = selector.filter(|&name| name != "default") {
         cmd.arg("--pool").arg(pool);
     }
+    cmd.args(version_pair::request_version_arguments());
     cmd
 }
 
@@ -1441,6 +1460,31 @@ fn doctor(
         }
     }
 
+    let client_version = version_pair::installed_client_version();
+    let broker_version = version_pair::installed_broker_version();
+    if let Some(detail) =
+        version_pair::mismatch(client_version.as_deref(), broker_version.as_deref())
+    {
+        let finding = sudo_secretspec_cli::Finding {
+            code: "BOUNDARY_VERSION_MISMATCH".into(),
+            detail,
+            path: None,
+            advisory: false,
+        };
+        if json {
+            println!(
+                "{}",
+                serde_json::json!({
+                    "ok": false, "client_version": client_version,
+                    "broker_version": broker_version, "findings": [finding],
+                })
+            );
+        } else {
+            print_finding("error", &finding);
+        }
+        std::process::exit(1);
+    }
+
     let caller_path = caller_path.or_else(|| {
         if unprivileged {
             std::env::var_os("PATH")
@@ -1592,8 +1636,13 @@ fn doctor(
         },
     );
     if json {
+        let report = serde_json::json!({
+            "ok": report.ok, "client_version": client_version,
+            "broker_version": broker_version, "findings": report.findings,
+        });
         println!("{}", serde_json::to_string_pretty(&report).unwrap());
     } else if report.ok {
+        print_boundary_versions(&client_version, &broker_version);
         println!("doctor: OK");
         // Advisories never fail the check, but the operator still needs to see
         // them; they are the only findings that can appear alongside OK.
@@ -1601,6 +1650,7 @@ fn doctor(
             print_finding("advisory", finding);
         }
     } else {
+        print_boundary_versions(&client_version, &broker_version);
         eprintln!("doctor: FAILED");
         for finding in &report.findings {
             print_finding(
@@ -1614,6 +1664,14 @@ fn doctor(
         }
         std::process::exit(1);
     }
+}
+
+fn print_boundary_versions(client: &Option<String>, broker: &Option<String>) {
+    println!(
+        "client_version={} broker_version={}",
+        client.as_deref().unwrap_or("unavailable"),
+        broker.as_deref().unwrap_or("unavailable"),
+    );
 }
 
 fn print_finding(label: &str, finding: &sudo_secretspec_cli::Finding) {

@@ -54,6 +54,11 @@ prevents the child from starting. Omitting `--scope` keeps whole-profile
 resolution. Named value and history operations work while unrelated required
 keys are missing.
 
+Starting with `0.21.1-sudo.14`, brokered commands require the installed
+client and broker to identify the same release. `doctor` shows both
+versions on supported platforms. If an upgrade leaves a mixed pair, run
+`install` from the new package media to replace both copies.
+
 `install` auto-detects common declaration paths and existing vaults, and
 prompts on a TTY when needed. Since `0.19.1-sudo.17` it adopts the vault the
 installed config names without `--adopt-existing`, announcing it on

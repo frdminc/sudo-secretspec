@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- Credential operations refuse to run when the installed `sudo-secretspec`
+  client and privileged broker report different releases (0.21.1-sudo.14+).
+  `doctor` reports both deployed versions, and `install` verifies both copies
+  and names their versions before reporting success. Run the installer from
+  the new package media to upgrade both copies together.
+
 - Peer provider Phase 4 prep documents format **1.0 freeze criteria** (external
   review plus completed human pilot; draft ops stay format `0` / `peer0:` until
   then), the remaining harden backlog (hardware-backed identities, admin

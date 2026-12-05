@@ -9,6 +9,7 @@ pub mod install;
 pub mod platform;
 pub mod rollback;
 pub mod uninstall;
+pub mod version_pair;
 
 pub use drift::{
     AvailableBuild, Finding, InspectOptions, Layout, Report, inspect, load_config,

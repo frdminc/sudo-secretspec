@@ -15,6 +15,8 @@ chmod 2775 /usr/local /usr/local/bin
 local_before=$(stat -c '%a %U:%G' /usr/local/bin)
 printf 'Debian /usr/local/bin before install: %s\n' "$local_before"
 binary=$(realpath "${1:-target/release/sudo-secretspec}")
+version=$("$binary" --version)
+version=${version#sudo-secretspec }
 # Actions' root container need not trust the mounted checkout's Git owner.
 # Only source fixtures are needed here, so derive their root from this script.
 root=$(realpath "$(dirname "${BASH_SOURCE[0]}")/..")
@@ -95,6 +97,7 @@ for verb in source-add source-set source-delete source-undeclare source-get sour
   grep -Fx "opuser ALL=(sudo-secretspec) NOPASSWD: /usr/libexec/sudo-secretspec __broker $verb *" "$policy"
 done
 grep -Fx 'opuser ALL=(sudo-secretspec) NOPASSWD: /usr/libexec/sudo-secretspec __broker audit-verify' "$policy"
+grep -Fx "opuser ALL=(sudo-secretspec) NOPASSWD: /usr/libexec/sudo-secretspec __broker audit-verify --client-version $version" "$policy"
 grep -F 'secure_path=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin' "$policy"
 grep -Fx 'Defaults!/usr/bin/sudo-secretspec timestamp_timeout=0' "$policy"
 ok 'only the twelve broker verbs are granted NOPASSWD; Debian PATH and client timeout are pinned'
@@ -286,8 +289,8 @@ mv "$work/audit-green-after" "$work/audit-green"
 if cmp -s "$work/audit-blue" "$work/audit-green"; then fail 'pools reported identical audit ledgers'; fi
 must_fail 'absent selector' su opuser -c 'sudo-secretspec --pool absent get SMOKE_OPTIONAL --reason named-pool-smoke' > "$work/unknown-pool.txt" 2>&1
 grep -F 'invalid sudo-secretspec config: unknown pool' "$work/unknown-pool.txt"
-must_fail 'mismatched sudoers pool and service account' su opuser -c 'sudo -n -u ss-smoke-blue /usr/libexec/sudo-secretspec __broker audit-verify --pool green'
-must_fail 'broker selected under the wrong effective UID' su -s /bin/sh ss-smoke-blue -c '/usr/libexec/sudo-secretspec __broker audit-verify --pool green' > "$work/wrong-uid" 2>&1
+must_fail 'mismatched sudoers pool and service account' su opuser -c "sudo -n -u ss-smoke-blue /usr/libexec/sudo-secretspec __broker audit-verify --pool green --client-version $version"
+must_fail 'broker selected under the wrong effective UID' su -s /bin/sh ss-smoke-blue -c "/usr/libexec/sudo-secretspec __broker audit-verify --pool green --client-version $version" > "$work/wrong-uid" 2>&1
 grep -F 'broker: must run as service user' "$work/wrong-uid"
 must_fail 'service account reading another pool vault' su -s /bin/sh ss-smoke-blue -c 'test -r /var/lib/ss-smoke-green/secrets.db'
 for pool in blue green; do
