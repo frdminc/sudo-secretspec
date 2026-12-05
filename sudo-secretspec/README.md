@@ -72,6 +72,36 @@ only to override defaults. For example, with Homebrew:
   --adopt-existing
 ```
 
+### Composing with a team SOPS share
+
+A developer who also uses a repository-owned SOPS share (SecretSpec's encrypted
+SOPS provider) can run both in one launch. Run the personal broker first, then
+have SecretSpec load the team share immediately before the application starts.
+From the team checkout, substitute the share's identity path, profile and SOPS
+provider alias:
+
+```sh
+sudo-secretspec run --scope gateway --reason "start gateway with team credentials" -- \
+  env SOPS_AGE_KEY_FILE="$HOME/.config/sops/age/team.keys" \
+  secretspec run --file "$PWD/secretspec.toml" --profile dev --provider team_sops -- \
+  ./gateway
+```
+
+Order matters because the broker filters the environment it inherits. Suppose
+the broker declares `GATEWAY_TOKEN` and `DEPLOY_TOKEN`, but its `gateway` scope
+selects only `GATEWAY_TOKEN`. If you load the share first, the broker can
+replace an inherited `GATEWAY_TOKEN` with its own value and remove an inherited
+`DEPLOY_TOKEN` before `./gateway` starts.
+
+Use disjoint names for the two sources. If that is uncertain, compare the
+declared names before launch and stop on any overlap until you have chosen
+which source should supply it. This check needs names only, never values.
+
+The team keeps its own encrypted file and recipient list, and
+`SOPS_AGE_KEY_FILE` points to the developer's local identity for that share.
+Consuming a team share needs no import, no broker setup and no broker storage
+change. See the [SOPS provider guide](../docs/src/content/docs/providers/sops.mdx).
+
 ## Operator-managed credential pools (0.21.1-sudo.8+)
 
 Omit `--pool` or pass `--pool default` to use the existing service user,
