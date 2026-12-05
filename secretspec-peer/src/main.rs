@@ -99,6 +99,12 @@ enum Commands {
         #[arg(long = "profile", required = true)]
         profiles: Vec<String>,
     },
+    /// Bootstrap a local replica for a pre-minted CI identity (fresh runner) (`0.21.1-sudo.14+`).
+    CiBootstrap {
+        store: String,
+        #[arg(long)]
+        relay: String,
+    },
     /// Stdio Secret Provider Protocol endpoint (not for humans).
     Provider {
         #[arg(long, hide = true)]
@@ -153,6 +159,7 @@ fn run(cli: Cli) -> Result<(), ExitCode> {
             name,
             profiles,
         } => cmd_ci_identity(&store, &name, &profiles),
+        Commands::CiBootstrap { store, relay } => cmd_ci_bootstrap(&store, &relay),
         Commands::Provider { conformance, store } => {
             let rt = tokio::runtime::Runtime::new().map_err(|_| ExitCode::from(1))?;
             let result = if conformance {
@@ -182,20 +189,10 @@ fn open_store(store: &str) -> Result<(Replica, Option<RelayUri>), ExitCode> {
         eprintln!("error: {e}");
         ExitCode::from(1)
     })?;
-    let db = replica_db_path(store).map_err(|e| {
+    secretspec_peer::bootstrap::open_or_bootstrap_ci(store, identity).map_err(|e| {
         eprintln!("error: {e}");
         ExitCode::from(1)
-    })?;
-    let replica = Replica::open(&db, identity, []).map_err(|e| {
-        eprintln!("error: {e}");
-        ExitCode::from(1)
-    })?;
-    let relay = replica
-        .get_meta("relay")
-        .ok()
-        .flatten()
-        .and_then(|u| RelayUri::parse(&u).ok());
-    Ok((replica, relay))
+    })
 }
 
 fn cmd_setup(executable: Option<PathBuf>) -> Result<(), ExitCode> {
@@ -223,7 +220,13 @@ fn cmd_setup(executable: Option<PathBuf>) -> Result<(), ExitCode> {
     })?;
     let body = serde_json::json!({
         "executable": exe,
-        "environment": ["SECRETSPEC_PEER_IDENTITY", "SECRETSPEC_PEER_STORE"]
+        // RELAY must be listed so the provider child inherits the workflow's
+        // SECRETSPEC_PEER_RELAY (external providers drop undeclared parent env).
+        "environment": [
+            "SECRETSPEC_PEER_IDENTITY",
+            "SECRETSPEC_PEER_STORE",
+            "SECRETSPEC_PEER_RELAY"
+        ]
     });
     let bytes = serde_json::to_vec_pretty(&body).map_err(|e| {
         eprintln!("error: {e}");
@@ -867,13 +870,67 @@ fn cmd_ci_identity(store: &str, name: &str, profiles: &[String]) -> Result<(), E
     if let Some(relay) = &relay {
         let _ = secretspec_peer::push_from(&replica, relay);
     }
-    let bundle = IdentityBundle::from_identity(&identity, Some(&member_id), Some("ci"));
+    let bundle = IdentityBundle::from_identity_for_store(
+        &identity,
+        Some(&member_id),
+        Some("ci"),
+        Some(store),
+    );
     let encoded = bundle.encode_env().map_err(|e| {
         eprintln!("error: {e}");
         ExitCode::from(1)
     })?;
     println!("# export as Actions secret SECRETSPEC_PEER_IDENTITY");
     println!("{encoded}");
+    Ok(())
+}
+
+fn cmd_ci_bootstrap(store: &str, relay: &str) -> Result<(), ExitCode> {
+    validate_store_id(store)?;
+    if !secretspec_peer::bootstrap::ci_identity_env_present() {
+        return fail(format!(
+            "set {} to a CI identity bundle before ci-bootstrap",
+            secretspec_peer::CI_IDENTITY_ENV
+        ));
+    }
+    let relay_uri = RelayUri::parse(relay).map_err(|e| {
+        eprintln!("error: {e}");
+        ExitCode::from(1)
+    })?;
+    let (identity, _) = resolve_identity(store).map_err(|e| {
+        eprintln!("error: {e}");
+        ExitCode::from(1)
+    })?;
+    // Prefer the CLI --relay; also export so open_or_bootstrap_ci / provider see it.
+    unsafe {
+        std::env::set_var(secretspec_peer::CI_RELAY_ENV, relay_uri.as_string());
+    }
+    let db = replica_db_path(store).map_err(|e| {
+        eprintln!("error: {e}");
+        ExitCode::from(1)
+    })?;
+    if db.exists() {
+        // Already bootstrapped: pull with the given relay.
+        let (mut replica, _) = open_store(store)?;
+        let report = secretspec_peer::pull_into(&mut replica, &relay_uri).map_err(|e| {
+            eprintln!("error: {e}");
+            ExitCode::from(1)
+        })?;
+        println!(
+            "ci replica for '{store}' already present; pulled={} errors={:?}",
+            report.pulled, report.pull_error
+        );
+        return Ok(());
+    }
+    let _replica = secretspec_peer::bootstrap::bootstrap_ci_replica(store, identity, &relay_uri)
+        .map_err(|e| {
+            eprintln!("error: {e}");
+            ExitCode::from(1)
+        })?;
+    println!(
+        "bootstrapped CI replica for '{store}' from {}",
+        relay_uri.as_string()
+    );
     Ok(())
 }
 

@@ -13,15 +13,22 @@ This workspace is separate from the main SecretSpec workspace (same pattern as
 
 - Binary `secretspec-peer` with: `setup`, `init`, `join`, `approve`, `members`,
   `policy`, `sync`, `status`, `conflicts`, `resolve`, `log`, `revoke`,
-  `ci-identity`, `provider` (`0.21.1-sudo.13+`)
+  `ci-identity`, `ci-bootstrap` (`0.21.1-sudo.14+`), `provider` (`0.21.1-sudo.13+`)
 - IPC endpoint `secretspec-peer provider` (`secretspec.provider/1`) (`0.21.1-sudo.13+`)
-- User claim `peer.secretspec.json` via explicit `setup` (absolute `executable`)
+- User claim `peer.secretspec.json` via explicit `setup` (absolute `executable`);
+  claim environment includes `SECRETSPEC_PEER_IDENTITY`, `SECRETSPEC_PEER_STORE`,
+  and `SECRETSPEC_PEER_RELAY` (`0.21.1-sudo.14+`)
+- CI on a fresh runner: mint with `ci-identity`, then either
+  `ci-bootstrap <store> --relay dir:…|git:…` or rely on lazy provider bootstrap
+  when `SECRETSPEC_PEER_IDENTITY` + `SECRETSPEC_PEER_RELAY` are set and
+  `replica.db` is missing (`0.21.1-sudo.14+`)
 - Relays: complete `dir:` pull/push; `git:` via system `git` (ops only, never
   `replica.db`); session pull on first provider op when stale (`0.21.1-sudo.13+`)
 - Packaging: Homebrew formula sketch under `packaging/homebrew/secretspec-peer.rb`;
   Linux builds use `cargo build -p`-style install of this crate (companion
   tarball path can attach the binary in a later release stamp)
-- E2E gate: `scripts/e2e-phase2.sh` / `cargo test --test e2e_phase2_gate`
+- E2E gate: `scripts/e2e-phase2.sh` / `cargo test --test e2e_phase2_gate`;
+  CI bootstrap gate: `cargo test --test ci_bootstrap_gate` (`0.21.1-sudo.14+`)
 
 ## Build and test
 
