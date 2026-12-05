@@ -870,8 +870,12 @@ fn cmd_ci_identity(store: &str, name: &str, profiles: &[String]) -> Result<(), E
     if let Some(relay) = &relay {
         let _ = secretspec_peer::push_from(&replica, relay);
     }
-    let bundle =
-        IdentityBundle::from_identity_for_store(&identity, Some(&member_id), Some("ci"), Some(store));
+    let bundle = IdentityBundle::from_identity_for_store(
+        &identity,
+        Some(&member_id),
+        Some("ci"),
+        Some(store),
+    );
     let encoded = bundle.encode_env().map_err(|e| {
         eprintln!("error: {e}");
         ExitCode::from(1)
@@ -918,13 +922,11 @@ fn cmd_ci_bootstrap(store: &str, relay: &str) -> Result<(), ExitCode> {
         );
         return Ok(());
     }
-    let _replica =
-        secretspec_peer::bootstrap::bootstrap_ci_replica(store, identity, &relay_uri).map_err(
-            |e| {
-                eprintln!("error: {e}");
-                ExitCode::from(1)
-            },
-        )?;
+    let _replica = secretspec_peer::bootstrap::bootstrap_ci_replica(store, identity, &relay_uri)
+        .map_err(|e| {
+            eprintln!("error: {e}");
+            ExitCode::from(1)
+        })?;
     println!(
         "bootstrapped CI replica for '{store}' from {}",
         relay_uri.as_string()

@@ -184,9 +184,8 @@ fn publish_replica(tmp: &Path, db: &Path) -> Result<()> {
                 "store already has a local replica; refuse to overwrite",
             ));
         }
-        std::fs::rename(tmp, db).map_err(|e| {
-            Error::msg(format!("publish CI replica to {}: {e}", db.display()))
-        })
+        std::fs::rename(tmp, db)
+            .map_err(|e| Error::msg(format!("publish CI replica to {}: {e}", db.display())))
     }
 }
 
@@ -272,9 +271,7 @@ fn apply_ci_relay_override(
     if let Some(err) = report.pull_error.as_ref() {
         // Leave last_pull_unix at 0 so the next attempt retries immediately.
         let _ = replica.set_meta("last_pull_unix", "0");
-        return Err(Error::msg(format!(
-            "CI relay override pull failed: {err}"
-        )));
+        return Err(Error::msg(format!("CI relay override pull failed: {err}")));
     }
     Ok(env_relay)
 }

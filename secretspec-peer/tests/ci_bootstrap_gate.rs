@@ -121,11 +121,18 @@ fn ci_identity_fresh_xdg_bootstraps_and_reads_nightly() {
     a.put("plektra/nightly/KEY", b"nightly-secret").unwrap();
     sync_both(&mut a, &relay).unwrap();
 
-    let bundle =
-        IdentityBundle::from_identity_for_store(&ci_id, Some(&ci_member), Some("ci"), Some("plektra"));
+    let bundle = IdentityBundle::from_identity_for_store(
+        &ci_id,
+        Some(&ci_member),
+        Some("ci"),
+        Some("plektra"),
+    );
     let encoded = bundle.encode_env().unwrap();
     assert_eq!(
-        IdentityBundle::decode_env(&encoded).unwrap().store_id.as_deref(),
+        IdentityBundle::decode_env(&encoded)
+            .unwrap()
+            .store_id
+            .as_deref(),
         Some("plektra")
     );
 
