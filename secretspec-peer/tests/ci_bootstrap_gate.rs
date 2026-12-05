@@ -13,7 +13,16 @@ use secretspec_peer::policy::{PolicyRule, StorePolicy};
 use secretspec_peer::sync::{RelayUri, sync_both};
 use secretspec_peer::{ItemState, MemberRole, Replica, generate_device};
 use std::ffi::OsString;
+use std::sync::{Mutex, OnceLock};
 use tempfile::tempdir;
+
+/// HOME / XDG_DATA_HOME / CI_* env mutations must not run in parallel.
+fn env_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
 
 struct EnvGuard {
     keys: Vec<(OsString, Option<OsString>)>,
@@ -60,6 +69,7 @@ impl Drop for EnvGuard {
 
 #[test]
 fn ci_identity_fresh_xdg_bootstraps_and_reads_nightly() {
+    let _env_lock = env_lock();
     let dir = tempdir().unwrap();
     let relay_root = dir.path().join("relay");
     std::fs::create_dir_all(&relay_root).unwrap();
@@ -159,6 +169,7 @@ fn ci_identity_fresh_xdg_bootstraps_and_reads_nightly() {
 
 #[test]
 fn ci_bootstrap_refuses_overwrite_existing_replica() {
+    let _env_lock = env_lock();
     let dir = tempdir().unwrap();
     let relay_root = dir.path().join("relay");
     std::fs::create_dir_all(&relay_root).unwrap();
@@ -184,4 +195,40 @@ fn ci_bootstrap_refuses_overwrite_existing_replica() {
             "{err}"
         ),
     }
+}
+
+#[test]
+fn ci_bootstrap_removes_incomplete_replica_when_pull_applies_nothing() {
+    let _env_lock = env_lock();
+    let dir = tempdir().unwrap();
+    let relay_root = dir.path().join("relay");
+    std::fs::create_dir_all(&relay_root).unwrap();
+    let relay = RelayUri::Dir(relay_root);
+    // store.json present, but no ops published yet.
+    let id = generate_device();
+    write_bootstrap(&relay, &StoreBootstrap::from_admin("empty", &id.public())).unwrap();
+
+    let home = dir.path().join("home");
+    let xdg = home.join("share");
+    std::fs::create_dir_all(&xdg).unwrap();
+    let _env = EnvGuard::set(&[("HOME", home.as_path()), ("XDG_DATA_HOME", xdg.as_path())]);
+    unsafe {
+        std::env::remove_var(CI_IDENTITY_ENV);
+        std::env::remove_var(CI_RELAY_ENV);
+        std::env::remove_var(CI_STORE_ENV);
+    }
+
+    let db = secretspec_peer::paths::replica_db_path("empty").unwrap();
+    assert!(!db.exists());
+    match bootstrap_ci_replica("empty", id, &relay) {
+        Ok(_) => panic!("expected empty-relay bootstrap failure"),
+        Err(err) => assert!(
+            err.to_string().contains("applied no ops") || err.to_string().contains("pull failed"),
+            "{err}"
+        ),
+    }
+    assert!(
+        !db.exists(),
+        "incomplete replica.db must be removed so retry can bootstrap"
+    );
 }

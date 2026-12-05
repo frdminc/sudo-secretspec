@@ -7,7 +7,7 @@ use crate::identity_store::{CI_IDENTITY_ENV, CI_RELAY_ENV};
 use crate::replica::Replica;
 use crate::sync::RelayUri;
 use serde::{Deserialize, Serialize};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct StoreBootstrap {
@@ -108,8 +108,45 @@ pub fn ci_identity_env_present() -> bool {
         .unwrap_or(false)
 }
 
+/// Remove a partially written replica and SQLite sidecars so a later retry can
+/// bootstrap cleanly (avoids a stuck empty `replica.db` that only session-pulls).
+fn remove_incomplete_replica(db: &Path) {
+    let _ = std::fs::remove_file(db);
+    let wal = PathBuf::from(format!("{}-wal", db.display()));
+    let shm = PathBuf::from(format!("{}-shm", db.display()));
+    let _ = std::fs::remove_file(&wal);
+    let _ = std::fs::remove_file(&shm);
+}
+
+struct IncompleteReplicaGuard<'a> {
+    db: &'a Path,
+    armed: bool,
+}
+
+impl<'a> IncompleteReplicaGuard<'a> {
+    fn arm(db: &'a Path) -> Self {
+        Self { db, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for IncompleteReplicaGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            remove_incomplete_replica(self.db);
+        }
+    }
+}
+
 /// Create a local replica for a pre-minted CI identity from the relay bootstrap
 /// + ops (no join request / approve). Sets `relay` meta and pulls.
+///
+/// On failure after `replica.db` is created (empty relay, pull error, …), the
+/// incomplete database is removed so lazy retry / `ci-bootstrap` can run again
+/// instead of hitting "already has a local replica" or a 60s stale session pull.
 pub fn bootstrap_ci_replica(
     store_id: &str,
     identity: DeviceIdentity,
@@ -123,6 +160,7 @@ pub fn bootstrap_ci_replica(
     }
     let dir = crate::paths::store_dir(store_id)?;
     crate::paths::ensure_dir_private(&dir)?;
+    // Validate relay bootstrap before creating any local DB.
     let bootstrap = read_bootstrap(relay, store_id)?;
     if bootstrap.store_id != store_id {
         return Err(Error::msg(format!(
@@ -131,11 +169,14 @@ pub fn bootstrap_ci_replica(
         )));
     }
     let genesis = bootstrap.genesis_public()?;
+    let mut cleanup = IncompleteReplicaGuard::arm(&db);
     let mut replica = Replica::bootstrap_empty(&db, store_id, identity)?;
     replica.register_device(genesis)?;
     replica.set_meta("relay", &relay.as_string())?;
     let report = crate::pull_into(&mut replica, relay)?;
     if report.applied == 0 {
+        // Drop the open connection before removing files.
+        drop(replica);
         if let Some(err) = report.pull_error.as_ref() {
             return Err(Error::msg(format!("CI bootstrap pull failed: {err}")));
         }
@@ -143,6 +184,7 @@ pub fn bootstrap_ci_replica(
             "CI bootstrap pull applied no ops; relay may be empty or unreachable",
         ));
     }
+    cleanup.disarm();
     Ok(replica)
 }
 

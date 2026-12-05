@@ -99,7 +99,7 @@ enum Commands {
         #[arg(long = "profile", required = true)]
         profiles: Vec<String>,
     },
-    /// Bootstrap a local replica for a pre-minted CI identity (fresh runner).
+    /// Bootstrap a local replica for a pre-minted CI identity (fresh runner) (`0.21.1-sudo.14+`).
     CiBootstrap {
         store: String,
         #[arg(long)]

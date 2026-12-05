@@ -576,7 +576,7 @@ Binary: `secretspec-peer`. Subcommands (names fixed for v1; flags may grow):
 | `log <store>` | Who changed which item when (metadata only; never values). |
 | `revoke <store> <member>` | Remove member; print rotation debt. |
 | `ci-identity <store> <name>` | Mint a read-only CI bundle for given profile grants. |
-| `ci-bootstrap <store>` | Create a local replica for a pre-minted CI identity from `--relay` (fresh runner; no join/approve). |
+| `ci-bootstrap <store>` | Create a local replica for a pre-minted CI identity from `--relay` (fresh runner; no join/approve) (`0.21.1-sudo.14+`). |
 | `provider` | Stdio Secret Provider Protocol endpoint (not for humans). |
 
 Everyday secret read/write remains `secretspec get|set|run|check` against
