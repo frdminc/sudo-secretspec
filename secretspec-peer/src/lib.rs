@@ -26,7 +26,12 @@ pub use envelope::{
 pub use error::{Error, Result};
 pub use identity::{DeviceIdentity, DevicePublic, KeyId, generate_device};
 pub use identity_store::{
-    CI_IDENTITY_ENV, IdentityBundle, JoinDevice, JoinRequest, validate_member_id,
+    CI_IDENTITY_ENV, CI_RELAY_ENV, CI_STORE_ENV, IdentityBundle, JoinDevice, JoinRequest,
+    validate_member_id,
+};
+pub use bootstrap::{
+    StoreBootstrap, bootstrap_ci_replica, ci_identity_env_present, open_or_bootstrap_ci,
+    read_bootstrap, relay_from_env, write_bootstrap,
 };
 pub use policy::{
     PolicyRule, PolicyView, StorePolicy, encode_recipients_epoch, parse_recipients_epoch,

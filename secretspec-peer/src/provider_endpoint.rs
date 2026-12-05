@@ -441,13 +441,8 @@ impl ProviderHandler for ConformanceProvider {
 pub async fn run_provider(store_id: &str) -> Result<(), i32> {
     let (identity, _bundle) =
         secretspec_peer::identity_store::resolve_identity(store_id).map_err(|_| 1)?;
-    let db = secretspec_peer::paths::replica_db_path(store_id).map_err(|_| 1)?;
-    let mut replica = Replica::open(&db, identity, []).map_err(|_| 1)?;
-    let relay = replica
-        .get_meta("relay")
-        .ok()
-        .flatten()
-        .and_then(|u| RelayUri::parse(&u).ok());
+    let (mut replica, relay) =
+        secretspec_peer::bootstrap::open_or_bootstrap_ci(store_id, identity).map_err(|_| 1)?;
     let mut policy = ConflictPolicy::Fail;
     if let Ok(Some(raw)) = replica.get_meta("on_conflict") {
         if let Some(p) = ConflictPolicy::parse(&raw) {
@@ -486,9 +481,19 @@ pub async fn run_conformance() -> Result<(), i32> {
 }
 
 pub fn resolve_provider_store() -> Result<String, String> {
-    if let Ok(store) = std::env::var("SECRETSPEC_PEER_STORE") {
+    if let Ok(store) = std::env::var(secretspec_peer::CI_STORE_ENV) {
         if !store.is_empty() {
             return Ok(store);
+        }
+    }
+    // CI identity bundles minted after this fix carry store_id.
+    if let Ok(env) = std::env::var(secretspec_peer::CI_IDENTITY_ENV) {
+        if !env.trim().is_empty() {
+            if let Ok(bundle) = secretspec_peer::IdentityBundle::decode_env(&env) {
+                if let Some(store) = bundle.store_id.filter(|s| !s.is_empty()) {
+                    return Ok(store);
+                }
+            }
         }
     }
     let home = secretspec_peer::paths::data_home().map_err(|e| e.to_string())?;
@@ -505,7 +510,13 @@ pub fn resolve_provider_store() -> Result<String, String> {
     }
     match stores.as_slice() {
         [one] => Ok(one.clone()),
-        [] => Err("no local peer store; run secretspec-peer init".into()),
-        _ => Err("multiple peer stores; set SECRETSPEC_PEER_STORE or use a per-store claim".into()),
+        [] => Err(format!(
+            "no local peer store; set {} or run secretspec-peer ci-bootstrap / init",
+            secretspec_peer::CI_STORE_ENV
+        )),
+        _ => Err(format!(
+            "multiple peer stores; set {} or use a per-store claim",
+            secretspec_peer::CI_STORE_ENV
+        )),
     }
 }

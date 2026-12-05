@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- `secretspec-peer` can bootstrap a CI replica on a fresh runner (0.21.1-sudo.14+).
+  A minted `SECRETSPEC_PEER_IDENTITY` no longer requires `join`/`approve` before
+  `secretspec run`: set `SECRETSPEC_PEER_RELAY` to `dir:…` or `git:…` (and
+  usually `SECRETSPEC_PEER_STORE`), or run `secretspec-peer ci-bootstrap <store>
+  --relay …`. The provider does the same lazily when `replica.db` is missing.
+  New CI identity bundles carry `store_id`; `setup` passes `SECRETSPEC_PEER_RELAY`
+  through the providers.d claim so Actions env reaches the child process.
+
 - Peer provider Phase 4 prep documents format **1.0 freeze criteria** (external
   review plus completed human pilot; draft ops stay format `0` / `peer0:` until
   then), the remaining harden backlog (hardware-backed identities, admin
