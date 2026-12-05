@@ -1,10 +1,13 @@
 //! Relay-side store metadata so joiners can verify the genesis author.
+//! Also CI replica bootstrap from a minted identity + relay (no join/approve).
 
 use crate::error::{Error, Result};
-use crate::identity::DevicePublic;
+use crate::identity::{DeviceIdentity, DevicePublic};
+use crate::identity_store::{CI_IDENTITY_ENV, CI_RELAY_ENV};
+use crate::replica::Replica;
 use crate::sync::RelayUri;
 use serde::{Deserialize, Serialize};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct StoreBootstrap {
@@ -80,4 +83,223 @@ pub fn read_bootstrap_path(path: &Path) -> Result<StoreBootstrap> {
     let bytes =
         std::fs::read(path).map_err(|e| Error::msg(format!("read {}: {e}", path.display())))?;
     serde_json::from_slice(&bytes).map_err(|e| Error::msg(format!("bad store.json: {e}")))
+}
+
+/// Parse `SECRETSPEC_PEER_RELAY` (`dir:…` or `git:…`).
+pub fn relay_from_env() -> Result<RelayUri> {
+    let raw = std::env::var(CI_RELAY_ENV).map_err(|_| {
+        Error::msg(format!(
+            "set {CI_RELAY_ENV} to dir:… or git:… to bootstrap a CI replica"
+        ))
+    })?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(Error::msg(format!(
+            "set {CI_RELAY_ENV} to dir:… or git:… to bootstrap a CI replica"
+        )));
+    }
+    RelayUri::parse(trimmed)
+}
+
+/// True when this process is using a CI identity from the environment.
+pub fn ci_identity_env_present() -> bool {
+    std::env::var(CI_IDENTITY_ENV)
+        .map(|v| !v.trim().is_empty())
+        .unwrap_or(false)
+}
+
+/// Remove a temp bootstrap DB and SQLite sidecars. Never points at the live
+/// `replica.db` path — only the attempt-private temp file.
+fn remove_replica_files(path: &Path) {
+    let _ = std::fs::remove_file(path);
+    let wal = PathBuf::from(format!("{}-wal", path.display()));
+    let shm = PathBuf::from(format!("{}-shm", path.display()));
+    let _ = std::fs::remove_file(&wal);
+    let _ = std::fs::remove_file(&shm);
+}
+
+struct TempReplicaGuard {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl TempReplicaGuard {
+    fn arm(path: PathBuf) -> Self {
+        Self { path, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for TempReplicaGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            remove_replica_files(&self.path);
+        }
+    }
+}
+
+fn validate_relay_bootstrap(relay: &RelayUri, store_id: &str) -> Result<StoreBootstrap> {
+    let bootstrap = read_bootstrap(relay, store_id)?;
+    if bootstrap.store_id != store_id {
+        return Err(Error::msg(format!(
+            "relay store.json store_id '{}' does not match requested '{store_id}'",
+            bootstrap.store_id
+        )));
+    }
+    Ok(bootstrap)
+}
+
+/// Publish a completed temp replica to `replica.db` without replacing a live DB.
+/// Uses `hard_link` on Unix so an existing destination fails instead of being
+/// overwritten; falls back to exists-check + rename elsewhere.
+fn publish_replica(tmp: &Path, db: &Path) -> Result<()> {
+    if db.exists() {
+        return Err(Error::msg(
+            "store already has a local replica; refuse to overwrite",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        match std::fs::hard_link(tmp, db) {
+            Ok(()) => {
+                remove_replica_files(tmp);
+                Ok(())
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(Error::msg(
+                "store already has a local replica; refuse to overwrite",
+            )),
+            Err(e) => Err(Error::msg(format!(
+                "publish CI replica to {}: {e}",
+                db.display()
+            ))),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        if db.exists() {
+            return Err(Error::msg(
+                "store already has a local replica; refuse to overwrite",
+            ));
+        }
+        std::fs::rename(tmp, db)
+            .map_err(|e| Error::msg(format!("publish CI replica to {}: {e}", db.display())))
+    }
+}
+
+fn require_complete_pull(report: &crate::sync::SyncReport) -> Result<()> {
+    if let Some(err) = report.pull_error.as_ref() {
+        return Err(Error::msg(format!("CI bootstrap pull failed: {err}")));
+    }
+    if report.applied == 0 {
+        return Err(Error::msg(
+            "CI bootstrap pull applied no ops; relay may be empty or unreachable",
+        ));
+    }
+    Ok(())
+}
+
+/// Create a local replica for a pre-minted CI identity from the relay bootstrap
+/// + ops (no join request / approve). Sets `relay` meta and pulls.
+///
+/// Work happens in an attempt-private temp DB; only a successful pull is
+/// published to `replica.db`. Failure removes the temp file only — never a
+/// live replica another process may already be using.
+pub fn bootstrap_ci_replica(
+    store_id: &str,
+    identity: DeviceIdentity,
+    relay: &RelayUri,
+) -> Result<Replica> {
+    let db = crate::paths::replica_db_path(store_id)?;
+    if db.exists() {
+        return Err(Error::msg(format!(
+            "store '{store_id}' already has a local replica; refuse to overwrite"
+        )));
+    }
+    let dir = crate::paths::store_dir(store_id)?;
+    crate::paths::ensure_dir_private(&dir)?;
+    let bootstrap = validate_relay_bootstrap(relay, store_id)?;
+    let genesis = bootstrap.genesis_public()?;
+
+    let tmp = dir.join(format!(
+        "replica.db.bootstrap-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    let mut cleanup = TempReplicaGuard::arm(tmp.clone());
+    let mut replica = Replica::bootstrap_empty(&tmp, store_id, identity.clone())?;
+    replica.register_device(genesis)?;
+    replica.set_meta("relay", &relay.as_string())?;
+    let report = crate::pull_into(&mut replica, relay)?;
+    if let Err(e) = require_complete_pull(&report) {
+        drop(replica);
+        return Err(e);
+    }
+    // Close before publishing so SQLite sidecars are flushed.
+    drop(replica);
+    publish_replica(&tmp, &db)?;
+    cleanup.disarm();
+    Replica::open(&db, identity, [])
+}
+
+/// Apply `SECRETSPEC_PEER_RELAY` to an existing replica: validate `store.json`,
+/// update meta, clear freshness, and pull immediately (do not wait 60s).
+fn apply_ci_relay_override(
+    replica: &mut Replica,
+    store_id: &str,
+    env_relay: RelayUri,
+) -> Result<RelayUri> {
+    let _ = validate_relay_bootstrap(&env_relay, store_id)?;
+    let previous = replica
+        .get_meta("relay")?
+        .and_then(|u| RelayUri::parse(&u).ok());
+    let changed = previous
+        .as_ref()
+        .map(|p| p.as_string() != env_relay.as_string())
+        .unwrap_or(true);
+    replica.set_meta("relay", &env_relay.as_string())?;
+    if changed {
+        // Force maybe_pull_if_stale / next session pull to refresh.
+        replica.set_meta("last_pull_unix", "0")?;
+    }
+    let report = crate::pull_into(replica, &env_relay)?;
+    if let Some(err) = report.pull_error.as_ref() {
+        // Leave last_pull_unix at 0 so the next attempt retries immediately.
+        let _ = replica.set_meta("last_pull_unix", "0");
+        return Err(Error::msg(format!("CI relay override pull failed: {err}")));
+    }
+    Ok(env_relay)
+}
+
+/// Open an existing replica, or bootstrap one when a CI identity + relay are set
+/// and `replica.db` is missing (fresh runner / empty `XDG_DATA_HOME`).
+pub fn open_or_bootstrap_ci(
+    store_id: &str,
+    identity: DeviceIdentity,
+) -> Result<(Replica, Option<RelayUri>)> {
+    let db = crate::paths::replica_db_path(store_id)?;
+    if db.exists() {
+        let mut replica = Replica::open(&db, identity, [])?;
+        let relay = if let Ok(env_relay) = relay_from_env() {
+            Some(apply_ci_relay_override(&mut replica, store_id, env_relay)?)
+        } else {
+            replica
+                .get_meta("relay")?
+                .and_then(|u| RelayUri::parse(&u).ok())
+        };
+        return Ok((replica, relay));
+    }
+    if !ci_identity_env_present() {
+        return Err(Error::msg(format!(
+            "no local replica for '{store_id}'; run secretspec-peer join or ci-bootstrap"
+        )));
+    }
+    let relay = relay_from_env()?;
+    let replica = bootstrap_ci_replica(store_id, identity, &relay)?;
+    Ok((replica, Some(relay)))
 }

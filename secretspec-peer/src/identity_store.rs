@@ -9,6 +9,10 @@ use serde::{Deserialize, Serialize};
 use std::path::Path;
 
 pub const CI_IDENTITY_ENV: &str = "SECRETSPEC_PEER_IDENTITY";
+/// Relay URI for CI bootstrap (`dir:…` or `git:…`). Must be listed in the
+/// providers.d claim `environment` so the provider child process can see it.
+pub const CI_RELAY_ENV: &str = "SECRETSPEC_PEER_RELAY";
+pub const CI_STORE_ENV: &str = "SECRETSPEC_PEER_STORE";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct IdentityBundle {
@@ -20,6 +24,10 @@ pub struct IdentityBundle {
     pub member_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub role: Option<String>,
+    /// Store id for CI bundles so a fresh runner can resolve the store without
+    /// an on-disk replica. Older bundles omit this; set `SECRETSPEC_PEER_STORE`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub store_id: Option<String>,
 }
 
 impl IdentityBundle {
@@ -28,6 +36,15 @@ impl IdentityBundle {
         member_id: Option<&str>,
         role: Option<&str>,
     ) -> Self {
+        Self::from_identity_for_store(identity, member_id, role, None)
+    }
+
+    pub fn from_identity_for_store(
+        identity: &DeviceIdentity,
+        member_id: Option<&str>,
+        role: Option<&str>,
+        store_id: Option<&str>,
+    ) -> Self {
         Self {
             format: 0,
             key_id: identity.key_id.clone(),
@@ -35,6 +52,7 @@ impl IdentityBundle {
             signing_key_hex: hex::encode(identity.signing_key_bytes()),
             member_id: member_id.map(str::to_string),
             role: role.map(str::to_string),
+            store_id: store_id.map(str::to_string),
         }
     }
 
