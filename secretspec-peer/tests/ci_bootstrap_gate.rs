@@ -219,6 +219,7 @@ fn ci_bootstrap_removes_incomplete_replica_when_pull_applies_nothing() {
     }
 
     let db = secretspec_peer::paths::replica_db_path("empty").unwrap();
+    let store = secretspec_peer::paths::store_dir("empty").unwrap();
     assert!(!db.exists());
     match bootstrap_ci_replica("empty", id, &relay) {
         Ok(_) => panic!("expected empty-relay bootstrap failure"),
@@ -227,8 +228,58 @@ fn ci_bootstrap_removes_incomplete_replica_when_pull_applies_nothing() {
             "{err}"
         ),
     }
-    assert!(
-        !db.exists(),
-        "incomplete replica.db must be removed so retry can bootstrap"
-    );
+    assert!(!db.exists(), "must not publish incomplete replica.db");
+    // Attempt-private temp DBs must be cleaned up (never leave bootstrap-* files).
+    if store.exists() {
+        for entry in std::fs::read_dir(&store).unwrap() {
+            let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+            assert!(
+                !name.starts_with("replica.db.bootstrap-"),
+                "leftover temp replica: {name}"
+            );
+        }
+    }
+}
+
+#[test]
+fn ci_relay_override_rejects_mismatched_store_json() {
+    let _env_lock = env_lock();
+    let dir = tempdir().unwrap();
+    let good_relay_root = dir.path().join("good-relay");
+    let bad_relay_root = dir.path().join("bad-relay");
+    std::fs::create_dir_all(&good_relay_root).unwrap();
+    std::fs::create_dir_all(&bad_relay_root).unwrap();
+    let good = RelayUri::Dir(good_relay_root);
+    let bad = RelayUri::Dir(bad_relay_root.clone());
+
+    let home = dir.path().join("home");
+    let xdg = home.join("share");
+    std::fs::create_dir_all(&xdg).unwrap();
+    let _paths = EnvGuard::set(&[("HOME", home.as_path()), ("XDG_DATA_HOME", xdg.as_path())]);
+    unsafe {
+        std::env::remove_var(CI_IDENTITY_ENV);
+        std::env::remove_var(CI_RELAY_ENV);
+        std::env::remove_var(CI_STORE_ENV);
+    }
+
+    let id = generate_device();
+    let db = secretspec_peer::paths::replica_db_path("plektra").unwrap();
+    let mut a = Replica::init(&db, "plektra", id.clone()).unwrap();
+    a.set_meta("relay", &good.as_string()).unwrap();
+    write_bootstrap(&good, &StoreBootstrap::from_admin("plektra", &id.public())).unwrap();
+    // Wrong store id on the override relay.
+    write_bootstrap(&bad, &StoreBootstrap::from_admin("other", &id.public())).unwrap();
+    a.put("plektra/nightly/K", b"v").unwrap();
+    sync_both(&mut a, &good).unwrap();
+    drop(a);
+
+    let bad_uri = format!("dir:{}", bad_relay_root.display());
+    let _ci = EnvGuard::set_str(&[(CI_RELAY_ENV, &bad_uri)]);
+    match open_or_bootstrap_ci("plektra", id) {
+        Ok(_) => panic!("expected mismatched store.json to fail"),
+        Err(err) => assert!(
+            err.to_string().contains("does not match") || err.to_string().contains("store_id"),
+            "{err}"
+        ),
+    }
 }
