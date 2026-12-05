@@ -88,7 +88,10 @@ def test_python_manifests_follow_the_downstream_release_stamp(
             (tmp_path, ["cargo", "update", "--workspace"]),
             (tmp_path, ["cargo", "update", "--workspace", "--locked"]),
             (tmp_path / "secretspec-peer", ["cargo", "update", "--workspace"]),
-            (tmp_path / "secretspec-peer", ["cargo", "update", "--workspace", "--locked"]),
+            (
+                tmp_path / "secretspec-peer",
+                ["cargo", "update", "--workspace", "--locked"],
+            ),
         ]
         assert f'version = "{version}"' in (tmp_path / "Cargo.toml").read_text()
         for relpath in ("secretspec-py/Cargo.toml", "secretspec-py/pyproject.toml"):
