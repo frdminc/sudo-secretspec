@@ -6,7 +6,7 @@
 # then asserts the boundary on each:
 #
 #   * exactly the eleven mediated broker verbs and `audit-verify` are NOPASSWD —
-#     12 grant lines, each naming the broker once;
+#     13 grant lines including the legacy audit-verify diagnostic entry;
 #   * no blanket `NOPASSWD: ALL` grant sneaks in;
 #   * the broker's `Defaults!` line is exactly as emitted (env_reset, HOME
 #     pinned, /run/current-system secure_path, umask 0077, always_set_home);
@@ -25,7 +25,7 @@
 # A granted verb is exercised with a real long option (`--client vmtest`, what
 # the public client appends): the grant is `<broker> __broker <verb> *`, and the
 # broker itself refuses a first argument that is not a long option.
-# `audit-verify` is granted exactly (no wildcard) and takes no argument.
+# `audit-verify` is granted exactly (no wildcard) with the compiled release.
 # `source-restore --all` matches the wildcard, so sudo does NOT prompt — but the
 # broker must refuse
 # the mass restore itself (exit 2); with `declarations = null` the broker bails
@@ -119,7 +119,7 @@
           sudoers = node.succeed("cat /etc/sudoers")
 
           broker_lines = [l for l in sudoers.splitlines() if "__broker" in l]
-          assert len(broker_lines) == 12, f"expected 12 broker grant lines, got {len(broker_lines)}\n{sudoers}"
+          assert len(broker_lines) == 13, f"expected 13 broker grant lines, got {len(broker_lines)}\n{sudoers}"
           assert all("NOPASSWD:" in l for l in broker_lines), f"broker grants must all be NOPASSWD:\n{sudoers}"
           assert not any("NOPASSWD: ALL" in l for l in broker_lines), f"no blanket grant may exist:\n{sudoers}"
 
@@ -131,6 +131,8 @@
           # No macOS-only client line, no doctor grant.
           assert sudoers.count("timestamp_timeout=0") == 1, "only the broker line sets timestamp_timeout=0"
           assert " doctor" not in sudoers, "Linux policy must not grant doctor"
+          version = node.succeed(f"{broker} --version").split()[-1]
+          frame = f"--client-version {version}"
 
           # ---- runtime: each mediated verb is NOPASSWD with a long option -------
           for verb in [
@@ -139,29 +141,29 @@
               "source-schema", "source-export-declarations", "source-restore",
           ]:
               out = node.execute(
-                  f"sudo -u dann sudo -n -u sudo-secretspec {broker} __broker {verb} --client vmtest 2>&1"
+                  f"sudo -u dann sudo -n -u sudo-secretspec {broker} __broker {verb} {frame} --client vmtest 2>&1"
               )
               assert not refused_by_sudo(out[1]), f"{verb} demanded a password:\n{out[1]}"
 
           # sudo lets a positional or short-option argument through the wildcard;
           # the broker refuses it before reading anything.
-          for arguments in ["source-get NAME", "source-get -h", "source-check x --client vmtest"]:
+          for verb, arguments in [("source-get", "NAME"), ("source-get", "-h"), ("source-check", "x --client vmtest")]:
               out = node.execute(
-                  f"sudo -u dann sudo -n -u sudo-secretspec {broker} __broker {arguments} 2>&1"
+                  f"sudo -u dann sudo -n -u sudo-secretspec {broker} __broker {verb} {frame} {arguments} 2>&1"
               )
               assert not refused_by_sudo(out[1]), f"{arguments}:\n{out[1]}"
               assert out[0] == 2 and "must be a --option" in out[1], f"{arguments} was not refused:\n{out[1]}"
 
-          # audit-verify is granted exactly (no wildcard) and takes no argument.
+          # audit-verify is granted exactly (no wildcard) for the current release.
           out = node.execute(
-              f"sudo -u dann sudo -n -u sudo-secretspec {broker} __broker audit-verify 2>&1"
+              f"sudo -u dann sudo -n -u sudo-secretspec {broker} __broker audit-verify {frame} 2>&1"
           )
           assert not refused_by_sudo(out[1]), f"audit-verify demanded a password:\n{out[1]}"
 
           # source-restore --all matches the wildcard (sudo does NOT prompt), but
           # the broker refuses the mass restore (exit 2).
           out = node.execute(
-              f"sudo -u dann sudo -n -u sudo-secretspec {broker} __broker source-restore --all --to 1 --client vmtest 2>&1"
+              f"sudo -u dann sudo -n -u sudo-secretspec {broker} __broker source-restore {frame} --all --to 1 --client vmtest 2>&1"
           )
           assert not refused_by_sudo(out[1]), f"source-restore --all demanded a password:\n{out[1]}"
           assert out[0] != 0, f"source-restore --all unexpectedly succeeded:\n{out[1]}"

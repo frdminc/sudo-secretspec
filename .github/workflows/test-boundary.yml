@@ -232,7 +232,10 @@ jobs:
             getfacl -p /opt
             sudo setfacl --remove-all --remove-default /opt
           fi
-          sudo "$bootstrap" install --non-interactive --declarations "$spec" --operator "$USER"
+          sudo "$bootstrap" install --non-interactive --declarations "$spec" --operator "$USER" | tee "$RUNNER_TEMP/install.log"
+          version=$("$client" --version)
+          version=${version#sudo-secretspec }
+          grep -Fx "client_version=$version broker_version=$version" "$RUNNER_TEMP/install.log"
           printf '%s' synthetic-value | "$client" set TEST_TOKEN --reason "lifecycle test"
           test "$("$client" get TEST_TOKEN --reason "lifecycle test")" = synthetic-value
           "$client" template-check --reason "lifecycle test"
@@ -240,6 +243,9 @@ jobs:
           "$client" doctor
           export SUDO_SECRETSPEC_CLIENT="$client"
           export SUDO_SECRETSPEC_CONFIG="$prefix/etc/sudo-secretspec.toml"
+          SUDO_SECRETSPEC_TEST_VERSION_PAIR=1 "$RUNNER_TEMP/venv/bin/pytest" \
+            tests/sudo_postinstall/test_version_pair.py -q -rs | tee "$RUNNER_TEMP/version-pair.log"
+          if grep -E '[0-9]+ skipped' "$RUNNER_TEMP/version-pair.log"; then exit 1; fi
           account_test() {
             SUDO_SECRETSPEC_EXPECT_SERVICE_USER="$1" \
             SUDO_SECRETSPEC_EXPECT_SERVICE_GROUP="$SERVICE_ACCOUNT" \

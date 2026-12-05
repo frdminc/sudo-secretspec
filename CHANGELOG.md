@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- Credential operations refuse to run when the installed `sudo-secretspec`
+  client and privileged broker report different releases (0.21.1-sudo.14+).
+  `doctor` reports both deployed versions, and `install` verifies both copies
+  and names their versions before reporting success. Run the installer from
+  the new package media to upgrade both copies together.
+
 - `secretspec-peer` can bootstrap a CI replica on a fresh runner (0.21.1-sudo.14+).
   A minted `SECRETSPEC_PEER_IDENTITY` no longer requires `join`/`approve` before
   `secretspec run`: set `SECRETSPEC_PEER_RELAY` to `dir:…` or `git:…` (and

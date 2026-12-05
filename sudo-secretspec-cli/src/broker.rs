@@ -20,6 +20,7 @@ use sha2::{Digest, Sha256};
 
 use crate::audit::{self, AppendEventRequest, ClientFamily, Outcome};
 use crate::config::Config;
+use crate::version_pair;
 
 // ---------------------------------------------------------------------------
 // Paths
@@ -118,7 +119,14 @@ pub fn parse_scope(scope: &str) -> Result<String, &'static str> {
 
 /// Parse broker args from raw trailing arguments and route to the operation.
 pub fn dispatch(raw: &[OsString]) -> Result<(), i32> {
-    let broker = match parse_argv(raw) {
+    let args = match versioned_arguments(raw) {
+        Ok(args) => args,
+        Err(message) => {
+            eprintln!("broker: {message}");
+            return Err(2);
+        }
+    };
+    let broker = match parse_argv(&args) {
         Ok(b) => b,
         Err(e) => {
             eprintln!("broker: {e}");
@@ -133,7 +141,39 @@ pub fn dispatch(raw: &[OsString]) -> Result<(), i32> {
         eprintln!("broker: --scope is only supported for source-export");
         return Err(2);
     }
+    if crate::platform::host() != crate::platform::Host::NixOs
+        && let Some(message) = version_pair::mismatch(
+            version_pair::installed_client_version().as_deref(),
+            Some(version_pair::VERSION),
+        )
+    {
+        eprintln!("broker: {message}");
+        return Err(2);
+    }
     run(&broker)
+}
+
+/// The release argument occupies a fixed slot after the verb and optional
+/// pool. Legacy brokers reject it as unknown, or refuse the audit-verify
+/// argument shape. New brokers reject requests without it before parsing any
+/// operation or reading the boundary configuration.
+fn versioned_arguments(raw: &[OsString]) -> Result<Vec<OsString>, String> {
+    let index = if raw.get(1).is_some_and(|arg| arg == "--pool") {
+        3
+    } else {
+        1
+    };
+    let version = raw
+        .get(index)
+        .filter(|arg| *arg == version_pair::CLIENT_VERSION_OPTION)
+        .and_then(|_| raw.get(index + 1))
+        .and_then(|arg| arg.to_str());
+    if let Some(message) = version_pair::mismatch(version, Some(version_pair::VERSION)) {
+        return Err(message);
+    }
+    let mut args = raw.to_vec();
+    drop(args.drain(index..index + 2));
+    Ok(args)
 }
 
 /// Check the argument shape, then parse.
@@ -2541,6 +2581,29 @@ secrets = ["BETA"]
         assert!(!parses(&["audit-verify", "--client", "claude"]));
         assert!(!parses(&["audit-verify", "--pool", "blue", "--machine"]));
         assert!(!parses(&["--pool", "blue", "audit-verify"]));
+    }
+
+    #[test]
+    fn a_versioned_request_validates_before_parsing_the_operation() {
+        let frame = version_pair::request_version_arguments();
+        let valid: Vec<OsString> = ["audit-verify", "--pool", "blue", frame[0], frame[1]]
+            .into_iter()
+            .map(Into::into)
+            .collect();
+        let broker = parse_argv(&versioned_arguments(&valid).unwrap()).unwrap();
+        assert_eq!(broker.operation, "audit-verify");
+        assert_eq!(broker.pool.as_deref(), Some("blue"));
+        for invalid in [
+            vec!["audit-verify"],
+            vec!["audit-verify", frame[0]],
+            vec!["not-an-operation", frame[0], "0.0.0-sudo.1"],
+            vec!["audit-verify", frame[0], "unsafe-looking-input"],
+        ] {
+            let raw: Vec<OsString> = invalid.into_iter().map(Into::into).collect();
+            let error = versioned_arguments(&raw).unwrap_err();
+            assert!(error.contains(version_pair::VERSION), "{error}");
+            assert!(!error.contains("unsafe-looking-input"), "{error}");
+        }
     }
 
     fn broker_op(operation: &str) -> Broker {

@@ -101,7 +101,7 @@ def _in_terminal(script: str, password: str) -> tuple[str, int]:
 
 
 @pytest.mark.skipif(not LINUX, reason="uses Linux account tools")
-def test_the_client_leaves_no_credential_for_a_later_sudo(password, config):
+def test_the_client_leaves_no_credential_for_a_later_sudo(password, config, version):
     assert CLIENT, "set SUDO_SECRETSPEC_CLIENT"
     client = shlex.quote(CLIENT)
     uninstall = f"{client} uninstall --dry-run --non-interactive"
@@ -109,7 +109,7 @@ def test_the_client_leaves_no_credential_for_a_later_sudo(password, config):
     broker = Path(CLIENT).parent.parent / "libexec" / "sudo-secretspec"
     verify = (
         f"-u {shlex.quote(config['service_user'])} "
-        f"{shlex.quote(str(broker))} __broker audit-verify"
+        f"{shlex.quote(str(broker))} __broker audit-verify --client-version {shlex.quote(version)}"
     )
     steps = [
         ("authenticate", "sudo true"),
@@ -152,9 +152,9 @@ def test_the_client_leaves_no_credential_for_a_later_sudo(password, config):
 
     # A hand-typed `sudo` is outside the client's control. The policy's
     # `timestamp_timeout=0` covers it on classic sudo only.
-    version = subprocess.run(
+    sudo_version = subprocess.run(
         ["sudo", "--version"], capture_output=True, text=True, check=True
     ).stdout
     print(f"after a typed sudo, `sudo -n` exited {status['after-typed']}")
-    if version.startswith("Sudo version "):
+    if sudo_version.startswith("Sudo version "):
         assert status["after-typed"] != 0, output

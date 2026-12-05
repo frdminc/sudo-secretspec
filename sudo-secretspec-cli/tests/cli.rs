@@ -36,7 +36,14 @@ fn scope_is_only_accepted_for_run_and_its_broker_export() {
     assert!(String::from_utf8_lossy(&output.stderr).contains("unexpected argument"));
 
     let output = binary()
-        .args(["__broker", "source-get", "--scope", "beta"])
+        .args([
+            "__broker",
+            "source-get",
+            "--client-version",
+            env!("CARGO_PKG_VERSION"),
+            "--scope",
+            "beta",
+        ])
         .output()
         .unwrap();
     assert_eq!(output.status.code(), Some(2));
