@@ -33,6 +33,7 @@ pub use identity_store::{
     CI_IDENTITY_ENV, CI_RELAY_ENV, CI_STORE_ENV, IdentityBundle, JoinDevice, JoinRequest,
     validate_member_id,
 };
+pub use paths::validate_store_id;
 pub use policy::{
     PolicyRule, PolicyView, StorePolicy, encode_recipients_epoch, parse_recipients_epoch,
     split_item,

@@ -3,9 +3,10 @@
 
 use crate::error::{Error, Result};
 use crate::identity::{DeviceIdentity, DevicePublic};
-use crate::identity_store::{CI_IDENTITY_ENV, CI_RELAY_ENV};
+use crate::identity_store::{CI_IDENTITY_ENV, CI_RELAY_ENV, IdentityBundle};
 use crate::replica::Replica;
 use crate::sync::RelayUri;
+use crate::types::MemberRole;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -212,6 +213,7 @@ pub fn bootstrap_ci_replica(
     identity: DeviceIdentity,
     relay: &RelayUri,
 ) -> Result<Replica> {
+    crate::paths::validate_store_id(store_id)?;
     let db = crate::paths::replica_db_path(store_id)?;
     if db.exists() {
         return Err(Error::msg(format!(
@@ -247,54 +249,107 @@ pub fn bootstrap_ci_replica(
     Replica::open(&db, identity, [])
 }
 
-/// Apply `SECRETSPEC_PEER_RELAY` to an existing replica: validate `store.json`,
-/// update meta, clear freshness, and pull immediately (do not wait 60s).
+fn ci_bundle_matches_identity(store_id: &str, identity: &DeviceIdentity) -> bool {
+    let Ok(raw) = std::env::var(CI_IDENTITY_ENV) else {
+        return false;
+    };
+    if raw.trim().is_empty() {
+        return false;
+    }
+    let Ok(bundle) = IdentityBundle::decode_env(&raw) else {
+        return false;
+    };
+    if bundle.role.as_deref() != Some("ci") {
+        return false;
+    }
+    if let Some(bundle_store) = bundle.store_id.as_deref().filter(|s| !s.is_empty()) {
+        if bundle_store != store_id {
+            return false;
+        }
+    }
+    match bundle.to_identity() {
+        Ok(bundle_id) => bundle_id.key_id == identity.key_id,
+        Err(_) => false,
+    }
+}
+
+fn is_verified_ci_context(replica: &Replica, store_id: &str, identity: &DeviceIdentity) -> bool {
+    if !ci_bundle_matches_identity(store_id, identity) {
+        return false;
+    }
+    replica
+        .list_members()
+        .map(|members| {
+            members.iter().any(|m| {
+                m.active && m.key_id == identity.key_id && matches!(m.role, MemberRole::Ci)
+            })
+        })
+        .unwrap_or(false)
+}
+
+fn ci_relay_env_present() -> bool {
+    std::env::var(CI_RELAY_ENV)
+        .map(|v| !v.trim().is_empty())
+        .unwrap_or(false)
+}
+
+fn restore_last_pull(replica: &Replica, prior: Option<&str>) {
+    match prior {
+        Some(value) => {
+            let _ = replica.set_meta("last_pull_unix", value);
+        }
+        None => {
+            let _ = replica.delete_meta("last_pull_unix");
+        }
+    }
+}
+
+/// Apply `SECRETSPEC_PEER_RELAY` for a verified CI session on an existing replica:
+/// validate `store.json` and pull immediately without persisting the override into
+/// `meta["relay"]`. On failure, preserve prior replica configuration and freshness.
 fn apply_ci_relay_override(
     replica: &mut Replica,
     store_id: &str,
     env_relay: RelayUri,
 ) -> Result<RelayUri> {
     let _ = validate_relay_bootstrap(&env_relay, store_id)?;
-    let previous = replica
-        .get_meta("relay")?
-        .and_then(|u| RelayUri::parse(&u).ok());
-    let changed = previous
-        .as_ref()
-        .map(|p| p.as_string() != env_relay.as_string())
-        .unwrap_or(true);
-    replica.set_meta("relay", &env_relay.as_string())?;
-    if changed {
-        // Force maybe_pull_if_stale / next session pull to refresh.
-        replica.set_meta("last_pull_unix", "0")?;
-    }
-    let report = crate::pull_into(replica, &env_relay)?;
+    let prior_last_pull = replica.get_meta("last_pull_unix")?;
+    let report = match crate::pull_into(replica, &env_relay) {
+        Ok(report) => report,
+        Err(err) => {
+            restore_last_pull(replica, prior_last_pull.as_deref());
+            return Err(err);
+        }
+    };
     if let Some(err) = report.pull_error.as_ref() {
-        // Leave last_pull_unix at 0 so the next attempt retries immediately.
-        let _ = replica.set_meta("last_pull_unix", "0");
+        restore_last_pull(replica, prior_last_pull.as_deref());
         return Err(Error::msg(format!("CI relay override pull failed: {err}")));
     }
     Ok(env_relay)
 }
 
-/// Open an existing replica, or bootstrap one when a CI identity + relay are set
-/// and `replica.db` is missing (fresh runner / empty `XDG_DATA_HOME`).
+/// Open an existing replica, or bootstrap one when a verified CI identity + relay
+/// are set and `replica.db` is missing (fresh runner / empty `XDG_DATA_HOME`).
 pub fn open_or_bootstrap_ci(
     store_id: &str,
     identity: DeviceIdentity,
 ) -> Result<(Replica, Option<RelayUri>)> {
+    crate::paths::validate_store_id(store_id)?;
     let db = crate::paths::replica_db_path(store_id)?;
     if db.exists() {
-        let mut replica = Replica::open(&db, identity, [])?;
-        let relay = if let Ok(env_relay) = relay_from_env() {
-            Some(apply_ci_relay_override(&mut replica, store_id, env_relay)?)
-        } else {
-            replica
-                .get_meta("relay")?
-                .and_then(|u| RelayUri::parse(&u).ok())
-        };
+        let mut replica = Replica::open(&db, identity.clone(), [])?;
+        let relay =
+            if is_verified_ci_context(&replica, store_id, &identity) && ci_relay_env_present() {
+                let env_relay = relay_from_env()?;
+                Some(apply_ci_relay_override(&mut replica, store_id, env_relay)?)
+            } else {
+                replica
+                    .get_meta("relay")?
+                    .and_then(|u| RelayUri::parse(&u).ok())
+            };
         return Ok((replica, relay));
     }
-    if !ci_identity_env_present() {
+    if !ci_bundle_matches_identity(store_id, &identity) {
         return Err(Error::msg(format!(
             "no local replica for '{store_id}'; run secretspec-peer join or ci-bootstrap"
         )));

@@ -156,8 +156,12 @@ impl ProviderHandler for PeerProvider {
             .strip_prefix("peer://")
             .ok_or_else(|| RpcError::new(ErrorKind::InvalidParams))?;
         let store = rest.split('?').next().unwrap_or(rest);
-        if !store.is_empty() && store != self.store_id {
-            return Err(RpcError::new(ErrorKind::InvalidRequest));
+        if !store.is_empty() {
+            secretspec_peer::validate_store_id(store)
+                .map_err(|_| RpcError::new(ErrorKind::InvalidParams))?;
+            if store != self.store_id {
+                return Err(RpcError::new(ErrorKind::InvalidRequest));
+            }
         }
         let identity = format!("peer://{}", self.store_id);
         Ok(Metadata {
@@ -439,6 +443,7 @@ impl ProviderHandler for ConformanceProvider {
 }
 
 pub async fn run_provider(store_id: &str) -> Result<(), i32> {
+    secretspec_peer::validate_store_id(store_id).map_err(|_| 1)?;
     let (identity, _bundle) =
         secretspec_peer::identity_store::resolve_identity(store_id).map_err(|_| 1)?;
     let (mut replica, relay) =
@@ -480,9 +485,15 @@ pub async fn run_conformance() -> Result<(), i32> {
     Ok(())
 }
 
-pub fn resolve_provider_store() -> Result<String, String> {
+pub fn resolve_provider_store_with_override(cli_store: Option<&str>) -> Result<String, String> {
+    if let Some(store) = cli_store {
+        secretspec_peer::validate_store_id(store).map_err(|e| format!("invalid --store: {e}"))?;
+        return Ok(store.to_string());
+    }
     if let Ok(store) = std::env::var(secretspec_peer::CI_STORE_ENV) {
         if !store.is_empty() {
+            secretspec_peer::validate_store_id(&store)
+                .map_err(|e| format!("invalid {}: {e}", secretspec_peer::CI_STORE_ENV))?;
             return Ok(store);
         }
     }
@@ -491,6 +502,12 @@ pub fn resolve_provider_store() -> Result<String, String> {
         if !env.trim().is_empty() {
             if let Ok(bundle) = secretspec_peer::IdentityBundle::decode_env(&env) {
                 if let Some(store) = bundle.store_id.filter(|s| !s.is_empty()) {
+                    secretspec_peer::validate_store_id(&store).map_err(|e| {
+                        format!(
+                            "invalid store_id in {}: {e}",
+                            secretspec_peer::CI_IDENTITY_ENV
+                        )
+                    })?;
                     return Ok(store);
                 }
             }
@@ -503,7 +520,9 @@ pub fn resolve_provider_store() -> Result<String, String> {
             let entry = entry.map_err(|e| e.to_string())?;
             if entry.path().join("replica.db").exists() {
                 if let Some(name) = entry.file_name().to_str() {
-                    stores.push(name.to_string());
+                    if secretspec_peer::validate_store_id(name).is_ok() {
+                        stores.push(name.to_string());
+                    }
                 }
             }
         }
@@ -519,4 +538,9 @@ pub fn resolve_provider_store() -> Result<String, String> {
             secretspec_peer::CI_STORE_ENV
         )),
     }
+}
+
+#[allow(dead_code)]
+pub fn resolve_provider_store() -> Result<String, String> {
+    resolve_provider_store_with_override(None)
 }

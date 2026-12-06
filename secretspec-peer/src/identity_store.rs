@@ -222,6 +222,7 @@ pub fn load_identity(path: &Path) -> Result<IdentityBundle> {
 
 /// Resolve the device identity for a store: CI env overrides the on-disk file.
 pub fn resolve_identity(store_id: &str) -> Result<(DeviceIdentity, IdentityBundle)> {
+    crate::paths::validate_store_id(store_id)?;
     if let Ok(env) = std::env::var(CI_IDENTITY_ENV) {
         if !env.trim().is_empty() {
             let bundle = IdentityBundle::decode_env(&env)?;

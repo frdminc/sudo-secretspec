@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- `secretspec-peer` validates store identifiers across all provider selector
+  sources (`--store`, `SECRETSPEC_PEER_STORE`, CI identity bundles, and local
+  discovery) before choosing a replica path, and limits `SECRETSPEC_PEER_RELAY`
+  overrides on existing replicas to verified CI identity contexts without
+  overwriting the replica's saved relay configuration (0.21.1-sudo.14+).
+
 - Credential operations refuse to run when the installed `sudo-secretspec`
   client and privileged broker report different releases (0.21.1-sudo.14+).
   `doctor` reports both deployed versions, and `install` verifies both copies

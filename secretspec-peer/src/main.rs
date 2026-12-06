@@ -165,13 +165,12 @@ fn run(cli: Cli) -> Result<(), ExitCode> {
             let result = if conformance {
                 rt.block_on(provider_endpoint::run_conformance())
             } else {
-                let store = match store {
-                    Some(s) => s,
-                    None => provider_endpoint::resolve_provider_store().map_err(|e| {
-                        eprintln!("error: {e}");
-                        ExitCode::from(1)
-                    })?,
-                };
+                let store =
+                    provider_endpoint::resolve_provider_store_with_override(store.as_deref())
+                        .map_err(|e| {
+                            eprintln!("error: {e}");
+                            ExitCode::from(1)
+                        })?;
                 rt.block_on(provider_endpoint::run_provider(&store))
             };
             result.map_err(|code| ExitCode::from(code as u8))
@@ -185,6 +184,7 @@ fn fail(msg: impl std::fmt::Display) -> Result<(), ExitCode> {
 }
 
 fn open_store(store: &str) -> Result<(Replica, Option<RelayUri>), ExitCode> {
+    validate_store_id(store)?;
     let (identity, _) = resolve_identity(store).map_err(|e| {
         eprintln!("error: {e}");
         ExitCode::from(1)
@@ -935,13 +935,8 @@ fn cmd_ci_bootstrap(store: &str, relay: &str) -> Result<(), ExitCode> {
 }
 
 fn validate_store_id(store: &str) -> Result<(), ExitCode> {
-    if store.is_empty()
-        || store.len() > 64
-        || !store
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-    {
-        return fail("store id must be [A-Za-z0-9_-]{{1,64}}");
-    }
-    Ok(())
+    secretspec_peer::validate_store_id(store).map_err(|e| {
+        eprintln!("error: {e}");
+        ExitCode::from(1)
+    })
 }

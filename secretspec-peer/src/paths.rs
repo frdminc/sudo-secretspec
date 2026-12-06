@@ -3,8 +3,23 @@
 use crate::error::{Error, Result};
 use std::path::PathBuf;
 
+/// Validate a plain store identifier (`[A-Za-z0-9_-]{1,64}`).
+/// Rejects path separators, `..`, NUL, whitespace, and other non-identifier characters.
+pub fn validate_store_id(store_id: &str) -> Result<()> {
+    if store_id.is_empty()
+        || store_id.len() > 64
+        || !store_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err(Error::msg("store id must be [A-Za-z0-9_-]{1,64}"));
+    }
+    Ok(())
+}
+
 /// `~/.local/share/secretspec-peer/<store-id>/` (XDG data home on Unix).
 pub fn store_dir(store_id: &str) -> Result<PathBuf> {
+    validate_store_id(store_id)?;
     Ok(data_home()?.join(store_id))
 }
 
@@ -55,4 +70,32 @@ pub fn ensure_dir_private(path: &std::path::Path) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_store_id_accepts_plain_identifiers_and_rejects_paths() {
+        assert!(validate_store_id("plektra").is_ok());
+        assert!(validate_store_id("team_store-01").is_ok());
+        assert!(validate_store_id(&"a".repeat(64)).is_ok());
+
+        for bad in [
+            "",
+            "../evil",
+            "..",
+            ".",
+            "a/b",
+            "a\\b",
+            "store.name",
+            "store name",
+            "store\0id",
+            &"a".repeat(65),
+        ] {
+            assert!(validate_store_id(bad).is_err(), "should reject {bad:?}");
+            assert!(store_dir(bad).is_err(), "store_dir should reject {bad:?}");
+        }
+    }
 }
