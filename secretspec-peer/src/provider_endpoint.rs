@@ -439,6 +439,7 @@ impl ProviderHandler for ConformanceProvider {
 }
 
 pub async fn run_provider(store_id: &str) -> Result<(), i32> {
+    secretspec_peer::paths::validate_store_id(store_id).map_err(|_| 1)?;
     let (identity, _bundle) =
         secretspec_peer::identity_store::resolve_identity(store_id).map_err(|_| 1)?;
     let (mut replica, relay) =
@@ -481,42 +482,5 @@ pub async fn run_conformance() -> Result<(), i32> {
 }
 
 pub fn resolve_provider_store() -> Result<String, String> {
-    if let Ok(store) = std::env::var(secretspec_peer::CI_STORE_ENV) {
-        if !store.is_empty() {
-            return Ok(store);
-        }
-    }
-    // CI identity bundles minted after this fix carry store_id.
-    if let Ok(env) = std::env::var(secretspec_peer::CI_IDENTITY_ENV) {
-        if !env.trim().is_empty() {
-            if let Ok(bundle) = secretspec_peer::IdentityBundle::decode_env(&env) {
-                if let Some(store) = bundle.store_id.filter(|s| !s.is_empty()) {
-                    return Ok(store);
-                }
-            }
-        }
-    }
-    let home = secretspec_peer::paths::data_home().map_err(|e| e.to_string())?;
-    let mut stores = Vec::new();
-    if home.exists() {
-        for entry in std::fs::read_dir(&home).map_err(|e| e.to_string())? {
-            let entry = entry.map_err(|e| e.to_string())?;
-            if entry.path().join("replica.db").exists() {
-                if let Some(name) = entry.file_name().to_str() {
-                    stores.push(name.to_string());
-                }
-            }
-        }
-    }
-    match stores.as_slice() {
-        [one] => Ok(one.clone()),
-        [] => Err(format!(
-            "no local peer store; set {} or run secretspec-peer ci-bootstrap / init",
-            secretspec_peer::CI_STORE_ENV
-        )),
-        _ => Err(format!(
-            "multiple peer stores; set {} or use a per-store claim",
-            secretspec_peer::CI_STORE_ENV
-        )),
-    }
+    secretspec_peer::bootstrap::resolve_provider_store().map_err(|e| e.to_string())
 }

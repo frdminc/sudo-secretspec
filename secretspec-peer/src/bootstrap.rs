@@ -3,7 +3,7 @@
 
 use crate::error::{Error, Result};
 use crate::identity::{DeviceIdentity, DevicePublic};
-use crate::identity_store::{CI_IDENTITY_ENV, CI_RELAY_ENV};
+use crate::identity_store::{CI_IDENTITY_ENV, CI_RELAY_ENV, CI_STORE_ENV, IdentityBundle};
 use crate::replica::Replica;
 use crate::sync::RelayUri;
 use serde::{Deserialize, Serialize};
@@ -106,6 +106,55 @@ pub fn ci_identity_env_present() -> bool {
     std::env::var(CI_IDENTITY_ENV)
         .map(|v| !v.trim().is_empty())
         .unwrap_or(false)
+}
+
+/// Resolve the peer store id for the provider / CI entrypoints.
+///
+/// Selector sources (first match wins), each checked with
+/// [`crate::paths::validate_store_id`]:
+/// 1. `SECRETSPEC_PEER_STORE`
+/// 2. `store_id` on a CI identity bundle
+/// 3. The sole plain-named local replica under the data home
+pub fn resolve_provider_store() -> Result<String> {
+    if let Ok(store) = std::env::var(CI_STORE_ENV) {
+        if !store.is_empty() {
+            crate::paths::validate_store_id(&store)?;
+            return Ok(store);
+        }
+    }
+    if let Ok(env) = std::env::var(CI_IDENTITY_ENV) {
+        if !env.trim().is_empty() {
+            if let Ok(bundle) = IdentityBundle::decode_env(&env) {
+                if let Some(store) = bundle.store_id.filter(|s| !s.is_empty()) {
+                    crate::paths::validate_store_id(&store)?;
+                    return Ok(store);
+                }
+            }
+        }
+    }
+    let home = crate::paths::data_home()?;
+    let mut stores = Vec::new();
+    if home.exists() {
+        for entry in std::fs::read_dir(&home)? {
+            let entry = entry?;
+            if entry.path().join("replica.db").exists() {
+                if let Some(name) = entry.file_name().to_str() {
+                    if crate::paths::validate_store_id(name).is_ok() {
+                        stores.push(name.to_string());
+                    }
+                }
+            }
+        }
+    }
+    match stores.as_slice() {
+        [one] => Ok(one.clone()),
+        [] => Err(Error::msg(format!(
+            "no local peer store; set {CI_STORE_ENV} or run secretspec-peer ci-bootstrap / init"
+        ))),
+        _ => Err(Error::msg(format!(
+            "multiple peer stores; set {CI_STORE_ENV} or use a per-store claim"
+        ))),
+    }
 }
 
 /// Remove a temp bootstrap DB and SQLite sidecars. Never points at the live
@@ -247,31 +296,75 @@ pub fn bootstrap_ci_replica(
     Replica::open(&db, identity, [])
 }
 
-/// Apply `SECRETSPEC_PEER_RELAY` to an existing replica: validate `store.json`,
-/// update meta, clear freshness, and pull immediately (do not wait 60s).
+/// Apply `SECRETSPEC_PEER_RELAY` for a verified CI session: validate
+/// `store.json`, try the pull on a disposable snapshot, and only then import
+/// new ops + persist relay meta on the live replica.
+///
+/// `pull_into` commits ops as it goes and may set `pull_error` after some
+/// imports succeed. Refreshing the live DB directly would leave foreign ops
+/// while `relay` still named the prior URI. A failed refresh therefore discards
+/// the snapshot and leaves the live replica untouched.
 fn apply_ci_relay_override(
     replica: &mut Replica,
     store_id: &str,
     env_relay: RelayUri,
 ) -> Result<RelayUri> {
-    let _ = validate_relay_bootstrap(&env_relay, store_id)?;
-    let previous = replica
-        .get_meta("relay")?
-        .and_then(|u| RelayUri::parse(&u).ok());
-    let changed = previous
-        .as_ref()
-        .map(|p| p.as_string() != env_relay.as_string())
-        .unwrap_or(true);
-    replica.set_meta("relay", &env_relay.as_string())?;
-    if changed {
-        // Force maybe_pull_if_stale / next session pull to refresh.
-        replica.set_meta("last_pull_unix", "0")?;
+    if !ci_identity_env_present() {
+        return Err(Error::msg(format!(
+            "CI relay override requires {CI_IDENTITY_ENV}"
+        )));
     }
-    let report = crate::pull_into(replica, &env_relay)?;
+    let _ = validate_relay_bootstrap(&env_relay, store_id)?;
+    let previous_relay = replica.get_meta("relay")?;
+    let before_ids = replica.known_op_ids()?;
+
+    let dir = crate::paths::store_dir(store_id)?;
+    let tmp = dir.join(format!(
+        "replica.db.override-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    let mut cleanup = TempReplicaGuard::arm(tmp.clone());
+    replica.snapshot_to(&tmp)?;
+    let identity = replica.identity().clone();
+    let mut trial = Replica::open(&tmp, identity, [])?;
+    let report = match crate::pull_into(&mut trial, &env_relay) {
+        Ok(report) => report,
+        Err(e) => {
+            drop(trial);
+            return Err(e);
+        }
+    };
     if let Some(err) = report.pull_error.as_ref() {
-        // Leave last_pull_unix at 0 so the next attempt retries immediately.
-        let _ = replica.set_meta("last_pull_unix", "0");
+        drop(trial);
         return Err(Error::msg(format!("CI relay override pull failed: {err}")));
+    }
+
+    // Trial succeeded: copy only newly seen ops into the live replica, then
+    // persist the override relay. Live meta/ops were untouched until here.
+    let trial_pull = trial.get_meta("last_pull_unix")?;
+    for (op_id, raw) in trial.export_all_raw_with_ids()? {
+        if before_ids.contains(&op_id) {
+            continue;
+        }
+        let _ = replica.import_bytes(&raw)?;
+    }
+    drop(trial);
+    cleanup.disarm();
+    remove_replica_files(&tmp);
+
+    let changed = previous_relay
+        .as_ref()
+        .map(|p| p != &env_relay.as_string())
+        .unwrap_or(true);
+    if changed {
+        replica.set_meta("relay", &env_relay.as_string())?;
+    }
+    if let Some(ts) = trial_pull {
+        replica.set_meta("last_pull_unix", &ts)?;
     }
     Ok(env_relay)
 }
@@ -282,11 +375,20 @@ pub fn open_or_bootstrap_ci(
     store_id: &str,
     identity: DeviceIdentity,
 ) -> Result<(Replica, Option<RelayUri>)> {
+    crate::paths::validate_store_id(store_id)?;
     let db = crate::paths::replica_db_path(store_id)?;
     if db.exists() {
         let mut replica = Replica::open(&db, identity, [])?;
-        let relay = if let Ok(env_relay) = relay_from_env() {
-            Some(apply_ci_relay_override(&mut replica, store_id, env_relay)?)
+        // Ambient SECRETSPEC_PEER_RELAY must not rewrite an existing replica
+        // unless this process also carries a CI identity.
+        let relay = if ci_identity_env_present() {
+            if let Ok(env_relay) = relay_from_env() {
+                Some(apply_ci_relay_override(&mut replica, store_id, env_relay)?)
+            } else {
+                replica
+                    .get_meta("relay")?
+                    .and_then(|u| RelayUri::parse(&u).ok())
+            }
         } else {
             replica
                 .get_meta("relay")?

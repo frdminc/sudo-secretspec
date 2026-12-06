@@ -165,6 +165,28 @@ impl Replica {
         &self.identity
     }
 
+    /// Consistent on-disk snapshot of this open replica (SQLite `VACUUM INTO`).
+    /// Used so CI relay refresh can try a pull without mutating the live DB.
+    pub fn snapshot_to(&self, path: impl AsRef<Path>) -> Result<()> {
+        let path = path.as_ref();
+        if path.exists() {
+            return Err(Error::msg(format!(
+                "snapshot destination already exists: {}",
+                path.display()
+            )));
+        }
+        ensure_private_parents(path)?;
+        let Some(path_str) = path.to_str() else {
+            return Err(Error::msg("snapshot path is not valid UTF-8"));
+        };
+        // VACUUM INTO requires a SQL string literal; escape single quotes.
+        let escaped = path_str.replace('\'', "''");
+        self.conn
+            .execute_batch(&format!("VACUUM INTO '{escaped}'"))?;
+        restrict_file(path)?;
+        Ok(())
+    }
+
     pub fn set_conflict_policy(&mut self, policy: ConflictPolicy) {
         self.conflict_policy = policy;
     }
@@ -842,6 +864,12 @@ impl Replica {
             "INSERT OR REPLACE INTO local_meta(key, value) VALUES (?1, ?2)",
             params![key, value],
         )?;
+        Ok(())
+    }
+
+    pub fn clear_meta(&self, key: &str) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM local_meta WHERE key = ?1", params![key])?;
         Ok(())
     }
 

@@ -3,8 +3,24 @@
 use crate::error::{Error, Result};
 use std::path::PathBuf;
 
+/// Plain store id accepted by the operator CLI and provider entrypoint:
+/// `[A-Za-z0-9_-]{1,64}`. Rejects empty, overlong, and any value that could
+/// escape the data-home join (path separators, `.`, `..`, spaces, etc.).
+pub fn validate_store_id(store_id: &str) -> Result<()> {
+    if store_id.is_empty()
+        || store_id.len() > 64
+        || !store_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err(Error::msg("store id must be [A-Za-z0-9_-]{1,64}"));
+    }
+    Ok(())
+}
+
 /// `~/.local/share/secretspec-peer/<store-id>/` (XDG data home on Unix).
 pub fn store_dir(store_id: &str) -> Result<PathBuf> {
+    validate_store_id(store_id)?;
     Ok(data_home()?.join(store_id))
 }
 
