@@ -1,0 +1,149 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Plektra peer materialize re-run</title>
+  <style>
+    :root {
+      --bg: #0f1419;
+      --panel: #1a222c;
+      --text: #e7ecf1;
+      --muted: #9aa7b5;
+      --accent: #3d8bfd;
+      --ok: #3dd68c;
+      --warn: #f0b429;
+      --line: #2a3542;
+      --font: "IBM Plex Sans", "Segoe UI", system-ui, sans-serif;
+      --mono: "IBM Plex Mono", ui-monospace, monospace;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      font-family: var(--font);
+      color: var(--text);
+      background:
+        radial-gradient(900px 500px at 10% -10%, #1c3a5c 0%, transparent 55%),
+        radial-gradient(700px 400px at 100% 0%, #163028 0%, transparent 50%),
+        var(--bg);
+      line-height: 1.45;
+    }
+    main {
+      max-width: 44rem;
+      margin: 0 auto;
+      padding: 2.5rem 1.25rem 4rem;
+    }
+    h1 {
+      font-size: 1.75rem;
+      font-weight: 650;
+      letter-spacing: -0.02em;
+      margin: 0 0 0.5rem;
+    }
+    .lead { color: var(--muted); margin: 0 0 1.75rem; }
+    section {
+      background: var(--panel);
+      border: 1px solid var(--line);
+      border-radius: 10px;
+      padding: 1.1rem 1.2rem 1.2rem;
+      margin: 0 0 1rem;
+    }
+    h2 {
+      font-size: 0.95rem;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--muted);
+      margin: 0 0 0.75rem;
+      font-weight: 600;
+    }
+    ol, ul { margin: 0; padding-left: 1.2rem; }
+    li { margin: 0.35rem 0; }
+    a { color: var(--accent); }
+    code, .pin {
+      font-family: var(--mono);
+      font-size: 0.88em;
+      background: #0c1015;
+      padding: 0.1em 0.35em;
+      border-radius: 4px;
+    }
+    .pin { display: inline-block; word-break: break-all; margin-top: 0.35rem; }
+    .callout {
+      border-left: 3px solid var(--warn);
+      padding-left: 0.85rem;
+      color: var(--muted);
+      margin: 0.75rem 0 0;
+    }
+    .ok { border-left-color: var(--ok); }
+    .grid {
+      display: grid;
+      gap: 0.65rem;
+    }
+    .row {
+      display: grid;
+      grid-template-columns: 8.5rem 1fr;
+      gap: 0.5rem;
+      align-items: start;
+    }
+    .k { color: var(--muted); font-size: 0.9rem; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>Peer materialize re-run</h1>
+    <p class="lead">
+      Drill step 6: prove Nightly signing loads from <code>peer://plektra</code> on the pinned sudo-secretspec, not only from Actions fallback secrets.
+    </p>
+
+    <section>
+      <h2>Dispatch</h2>
+      <div class="grid">
+        <div class="row"><span class="k">Workflow</span><span><strong>Android Nightly APK</strong> (= <code>debug.yml</code>)</span></div>
+        <div class="row"><span class="k">Open</span><span><a href="https://github.com/djbclark/plektra-djbclark/actions/workflows/debug.yml">actions/workflows/debug.yml</a></span></div>
+        <div class="row"><span class="k">Branch</span><span><code>main</code> (pin merge <code>26339c64</code>)</span></div>
+        <div class="row"><span class="k">CalVer month</span><span>Required. Example: <code>26.12</code> (empty → “Workflow could not be run”)</span></div>
+        <div class="row"><span class="k">Artifact suffix</span><span>Default <code>nightly</code> is fine</span></div>
+        <div class="row"><span class="k">UTC timestamp</span><span>Optional</span></div>
+        <div class="row"><span class="k">Pre-release</span><span>Leave default unless you want to skip the GitHub pre-release</span></div>
+      </div>
+      <p class="callout">You were already on the right workflow. Fill CalVer, then Run workflow / Retry run.</p>
+    </section>
+
+    <section>
+      <h2>What “peer materialize” means</h2>
+      <ol>
+        <li>If <code>SECRETSPEC_PEER_IDENTITY</code> is set → peer path enabled.</li>
+        <li>Clone private relay <code>djbclark/plektra-secrets</code> with <code>PLEKTRA_SECRETS_RELAY_TOKEN</code> (outside the app workspace).</li>
+        <li>Install <code>secretspec</code> + <code>secretspec-peer</code> from pin:
+          <div class="pin">f7049c2e31d6bbbdd50b40fc2f33c7bbefe20683</div>
+          (sudo-secretspec #50 harden on sudo-main).
+        </li>
+        <li>Step <strong>Materialize Nightly signing from peer store</strong> (<code>peer_materialize</code>):
+          <code>secretspec-peer ci-bootstrap plektra</code> then
+          <code>secretspec run --profile nightly -- ./scripts/ci-load-nightly-secrets.sh</code>
+          → writes <code>release/plektra-nightly.jks</code> + <code>release/keystore.properties</code>.
+        </li>
+        <li>If that step fails or peer is off → <strong>Actions secrets fallback</strong> (<code>PLEKTRA_NIGHTLY_*</code>). Build can still succeed; that is <em>not</em> a peer pass.</li>
+      </ol>
+    </section>
+
+    <section>
+      <h2>Pass / fail for the drill</h2>
+      <ul>
+        <li><strong>Peer pass:</strong> step <code>Materialize Nightly signing from peer store</code> is green / success (and fallback decode steps are skipped).</li>
+        <li><strong>Peer miss:</strong> that step skipped/failed and you see “Decode nightly keystore (Actions secrets fallback)” run instead.</li>
+        <li>StableDebug unit-test failures are <strong>unrelated</strong> to peer for this gate (same as run 47579530685).</li>
+      </ul>
+      <p class="callout ok">Reply in Project chat: peer materialize succeeded or fell back. No secret values.</p>
+    </section>
+
+    <section>
+      <h2>Prereqs already set (step 5)</h2>
+      <ul>
+        <li>Actions secret <code>SECRETSPEC_PEER_IDENTITY</code> (ci-nightly bundle)</li>
+        <li>Actions secret <code>PLEKTRA_SECRETS_RELAY_TOKEN</code> (read-only on plektra-secrets)</li>
+        <li>Keep existing <code>PLEKTRA_NIGHTLY_*</code> fallbacks for now</li>
+      </ul>
+    </section>
+  </main>
+</body>
+</html>
