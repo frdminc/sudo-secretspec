@@ -280,8 +280,15 @@ fn ci_relay_override_rejects_mismatched_store_json() {
     sync_both(&mut a, &good).unwrap();
     drop(a);
 
+    // Override requires a CI identity as well as the relay env.
+    let bundle = IdentityBundle::from_identity_for_store(&id, Some("ci:nightly"), Some("ci"), Some("plektra"));
+    let encoded = bundle.encode_env().unwrap();
     let bad_uri = format!("dir:{}", bad_relay_root.display());
-    let _ci = EnvGuard::set_str(&[(CI_RELAY_ENV, &bad_uri)]);
+    let _ci = EnvGuard::set_str(&[
+        (CI_IDENTITY_ENV, &encoded),
+        (CI_RELAY_ENV, &bad_uri),
+        (CI_STORE_ENV, "plektra"),
+    ]);
     match open_or_bootstrap_ci("plektra", id) {
         Ok(_) => panic!("expected mismatched store.json to fail"),
         Err(err) => assert!(
@@ -289,4 +296,223 @@ fn ci_relay_override_rejects_mismatched_store_json() {
             "{err}"
         ),
     }
+}
+
+#[test]
+fn ambient_relay_env_ignored_without_ci_identity() {
+    let _env_lock = env_lock();
+    let dir = tempdir().unwrap();
+    let good_relay_root = dir.path().join("good-relay");
+    let other_relay_root = dir.path().join("other-relay");
+    std::fs::create_dir_all(&good_relay_root).unwrap();
+    std::fs::create_dir_all(&other_relay_root).unwrap();
+    let good = RelayUri::Dir(good_relay_root);
+    let other = RelayUri::Dir(other_relay_root.clone());
+
+    let home = dir.path().join("home");
+    let xdg = home.join("share");
+    std::fs::create_dir_all(&xdg).unwrap();
+    let _paths = EnvGuard::set(&[("HOME", home.as_path()), ("XDG_DATA_HOME", xdg.as_path())]);
+    unsafe {
+        std::env::remove_var(CI_IDENTITY_ENV);
+        std::env::remove_var(CI_RELAY_ENV);
+        std::env::remove_var(CI_STORE_ENV);
+    }
+
+    let id = generate_device();
+    let db = secretspec_peer::paths::replica_db_path("plektra").unwrap();
+    let a = Replica::init(&db, "plektra", id.clone()).unwrap();
+    a.set_meta("relay", &good.as_string()).unwrap();
+    a.set_meta("last_pull_unix", "12345").unwrap();
+    write_bootstrap(&good, &StoreBootstrap::from_admin("plektra", &id.public())).unwrap();
+    write_bootstrap(
+        &other,
+        &StoreBootstrap::from_admin("plektra", &id.public()),
+    )
+    .unwrap();
+    drop(a);
+
+    let other_uri = format!("dir:{}", other_relay_root.display());
+    let _ambient = EnvGuard::set_str(&[(CI_RELAY_ENV, &other_uri)]);
+    // No CI identity: open must keep the stored relay and not rewrite meta.
+    let (opened, session_relay) = open_or_bootstrap_ci("plektra", id).unwrap();
+    assert_eq!(
+        opened.get_meta("relay").unwrap().as_deref(),
+        Some(good.as_string().as_str())
+    );
+    assert_eq!(
+        opened.get_meta("last_pull_unix").unwrap().as_deref(),
+        Some("12345")
+    );
+    assert_eq!(
+        session_relay.map(|r| r.as_string()),
+        Some(good.as_string())
+    );
+}
+
+#[test]
+fn ci_relay_override_preserves_meta_when_pull_fails() {
+    let _env_lock = env_lock();
+    let dir = tempdir().unwrap();
+    let good_relay_root = dir.path().join("good-relay");
+    let bad_relay_root = dir.path().join("bad-relay");
+    std::fs::create_dir_all(&good_relay_root).unwrap();
+    std::fs::create_dir_all(&bad_relay_root).unwrap();
+    let good = RelayUri::Dir(good_relay_root);
+    let bad = RelayUri::Dir(bad_relay_root.clone());
+
+    let home = dir.path().join("home");
+    let xdg = home.join("share");
+    std::fs::create_dir_all(&xdg).unwrap();
+    let _paths = EnvGuard::set(&[("HOME", home.as_path()), ("XDG_DATA_HOME", xdg.as_path())]);
+    unsafe {
+        std::env::remove_var(CI_IDENTITY_ENV);
+        std::env::remove_var(CI_RELAY_ENV);
+        std::env::remove_var(CI_STORE_ENV);
+    }
+
+    let id = generate_device();
+    let db = secretspec_peer::paths::replica_db_path("plektra").unwrap();
+    let a = Replica::init(&db, "plektra", id.clone()).unwrap();
+    a.set_meta("relay", &good.as_string()).unwrap();
+    a.set_meta("last_pull_unix", "4242").unwrap();
+    write_bootstrap(&good, &StoreBootstrap::from_admin("plektra", &id.public())).unwrap();
+    write_bootstrap(&bad, &StoreBootstrap::from_admin("plektra", &id.public())).unwrap();
+    // Matching store.json, but a corrupt op so the override pull fails.
+    let op_dir = bad_relay_root.join("ops/aa");
+    std::fs::create_dir_all(&op_dir).unwrap();
+    std::fs::write(
+        op_dir.join("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.op"),
+        b"PEEROP1\0not-a-real-envelope",
+    )
+    .unwrap();
+    drop(a);
+
+    let bundle =
+        IdentityBundle::from_identity_for_store(&id, Some("ci:nightly"), Some("ci"), Some("plektra"));
+    let encoded = bundle.encode_env().unwrap();
+    let bad_uri = format!("dir:{}", bad_relay_root.display());
+    let _ci = EnvGuard::set_str(&[
+        (CI_IDENTITY_ENV, &encoded),
+        (CI_RELAY_ENV, &bad_uri),
+        (CI_STORE_ENV, "plektra"),
+    ]);
+    match open_or_bootstrap_ci("plektra", id.clone()) {
+        Ok(_) => panic!("expected override pull failure"),
+        Err(err) => assert!(
+            err.to_string().contains("pull failed") || err.to_string().contains("CI relay"),
+            "{err}"
+        ),
+    }
+    // Prior configuration must survive the failed refresh.
+    let reopened = Replica::open(&db, id, []).unwrap();
+    assert_eq!(
+        reopened.get_meta("relay").unwrap().as_deref(),
+        Some(good.as_string().as_str())
+    );
+    assert_eq!(
+        reopened.get_meta("last_pull_unix").unwrap().as_deref(),
+        Some("4242")
+    );
+}
+
+#[test]
+fn resolve_provider_store_rejects_non_plain_selectors() {
+    use secretspec_peer::bootstrap::resolve_provider_store;
+
+    let _env_lock = env_lock();
+    let dir = tempdir().unwrap();
+    let home = dir.path().join("home");
+    let xdg = home.join("share");
+    std::fs::create_dir_all(&xdg).unwrap();
+    let _paths = EnvGuard::set(&[("HOME", home.as_path()), ("XDG_DATA_HOME", xdg.as_path())]);
+    unsafe {
+        std::env::remove_var(CI_IDENTITY_ENV);
+        std::env::remove_var(CI_RELAY_ENV);
+        std::env::remove_var(CI_STORE_ENV);
+    }
+
+    let long = "a".repeat(65);
+    for bad in ["../evil", "foo/bar", "has space", long.as_str()] {
+        let _store = EnvGuard::set_str(&[(CI_STORE_ENV, bad)]);
+        match resolve_provider_store() {
+            Ok(s) => panic!("expected reject for {bad:?}, got {s}"),
+            Err(err) => assert!(
+                err.to_string().contains("store id must be"),
+                "selector {bad:?} => {err}"
+            ),
+        }
+    }
+
+    // Identity-bundle store_id source.
+    unsafe {
+        std::env::remove_var(CI_STORE_ENV);
+    }
+    let id = generate_device();
+    let bundle =
+        IdentityBundle::from_identity_for_store(&id, Some("ci:x"), Some("ci"), Some("../evil"));
+    let encoded = bundle.encode_env().unwrap();
+    let _ci = EnvGuard::set_str(&[(CI_IDENTITY_ENV, &encoded)]);
+    match resolve_provider_store() {
+        Ok(s) => panic!("expected reject, got {s}"),
+        Err(err) => assert!(err.to_string().contains("store id must be"), "{err}"),
+    }
+}
+
+#[test]
+fn resolve_provider_store_skips_non_plain_data_home_dirs() {
+    use secretspec_peer::bootstrap::resolve_provider_store;
+
+    let _env_lock = env_lock();
+    let dir = tempdir().unwrap();
+    let home = dir.path().join("home");
+    let xdg = home.join("share");
+    let peer = xdg.join("secretspec-peer");
+    // A directory name that would be unsafe as a store id must not be selected.
+    let weird = peer.join("has space");
+    std::fs::create_dir_all(&weird).unwrap();
+    std::fs::write(weird.join("replica.db"), b"").unwrap();
+    let _paths = EnvGuard::set(&[("HOME", home.as_path()), ("XDG_DATA_HOME", xdg.as_path())]);
+    unsafe {
+        std::env::remove_var(CI_IDENTITY_ENV);
+        std::env::remove_var(CI_RELAY_ENV);
+        std::env::remove_var(CI_STORE_ENV);
+    }
+    match resolve_provider_store() {
+        Ok(s) => panic!("expected no selectable store, got {s}"),
+        Err(err) => assert!(
+            err.to_string().contains("no local peer store"),
+            "{err}"
+        ),
+    }
+}
+
+#[test]
+fn open_or_bootstrap_ci_rejects_non_plain_store_id() {
+    let _env_lock = env_lock();
+    let dir = tempdir().unwrap();
+    let home = dir.path().join("home");
+    let xdg = home.join("share");
+    std::fs::create_dir_all(&xdg).unwrap();
+    let _paths = EnvGuard::set(&[("HOME", home.as_path()), ("XDG_DATA_HOME", xdg.as_path())]);
+    unsafe {
+        std::env::remove_var(CI_IDENTITY_ENV);
+        std::env::remove_var(CI_RELAY_ENV);
+        std::env::remove_var(CI_STORE_ENV);
+    }
+    let id = generate_device();
+    match open_or_bootstrap_ci("../evil", id) {
+        Ok(_) => panic!("expected store id rejection"),
+        Err(err) => assert!(err.to_string().contains("store id must be"), "{err}"),
+    }
+}
+
+#[test]
+fn validate_store_id_accepts_plain_ids_only() {
+    assert!(secretspec_peer::paths::validate_store_id("plektra").is_ok());
+    assert!(secretspec_peer::paths::validate_store_id("a_B-1").is_ok());
+    assert!(secretspec_peer::paths::validate_store_id("").is_err());
+    assert!(secretspec_peer::paths::validate_store_id("../x").is_err());
+    assert!(secretspec_peer::paths::validate_store_id("a/b").is_err());
+    assert!(secretspec_peer::paths::validate_store_id(&"x".repeat(65)).is_err());
 }

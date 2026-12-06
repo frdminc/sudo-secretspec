@@ -13,6 +13,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and names their versions before reporting success. Run the installer from
   the new package media to upgrade both copies together.
 
+- `secretspec-peer` hardens CI bootstrap and store selection with shared plain
+  store-id checks and safer relay refresh for existing replicas (tests cover
+  disposable fixtures). Operator CLI and provider entrypoints share the same
+  store-id rules.
+
 - `secretspec-peer` can bootstrap a CI replica on a fresh runner (0.21.1-sudo.14+).
   A minted `SECRETSPEC_PEER_IDENTITY` no longer requires `join`/`approve` before
   `secretspec run`: set `SECRETSPEC_PEER_RELAY` to `dir:…` or `git:…` (and

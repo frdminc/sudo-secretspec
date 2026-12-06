@@ -20,7 +20,7 @@ pub mod types;
 
 pub use bootstrap::{
     StoreBootstrap, bootstrap_ci_replica, ci_identity_env_present, open_or_bootstrap_ci,
-    read_bootstrap, relay_from_env, write_bootstrap,
+    read_bootstrap, relay_from_env, resolve_provider_store, write_bootstrap,
 };
 pub use causality::{RevokeRelation, classify_revoke, happened_before};
 pub use envelope::{
@@ -37,6 +37,7 @@ pub use policy::{
     PolicyRule, PolicyView, StorePolicy, encode_recipients_epoch, parse_recipients_epoch,
     split_item,
 };
+pub use paths::validate_store_id;
 pub use relay::{export_ops_to_dir, list_op_files, op_rel_path, read_op_file, write_op_file};
 pub use replica::{ImportDisposition, MemberRecord, Replica};
 pub use sync::{RelayUri, SyncReport, maybe_pull_if_stale, pull_into, push_from, sync_both};

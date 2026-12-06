@@ -845,6 +845,12 @@ impl Replica {
         Ok(())
     }
 
+    pub fn clear_meta(&self, key: &str) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM local_meta WHERE key = ?1", params![key])?;
+        Ok(())
+    }
+
     pub fn export_all_raw_with_ids(&self) -> Result<Vec<(String, Vec<u8>)>> {
         let mut stmt = self
             .conn
