@@ -5,11 +5,11 @@
 class SudoSecretspec < Formula
   desc "SecretSpec engine with an opt-in macOS privilege-boundary companion"
   homepage "https://github.com/frdminc/sudo-secretspec"
-  url "https://github.com/frdminc/sudo-secretspec/archive/refs/tags/v0.21.1-sudo.14.tar.gz"
+  url "https://github.com/frdminc/sudo-secretspec/archive/refs/tags/v0.21.1-sudo.15.tar.gz"
   # Homebrew parses the trailing ".1" of the tag as the whole version, which
   # breaks upgrade detection. State it explicitly.
-  version "0.21.1-sudo.14"
-  sha256 "29cb594731be399cd3d2c8481b29413d2b11911f56973e06d4f370ee762444b2"
+  version "0.21.1-sudo.15"
+  sha256 "a2a79ced5da5864eecff08443b5a57de0a82a79d718567afef5b0d3e29bd867b"
   license "Apache-2.0"
   head "https://github.com/frdminc/sudo-secretspec.git", branch: "sudo-main"
 
@@ -106,8 +106,8 @@ class SudoSecretspec < Formula
   end
 
   test do
-    assert_match "0.21.1-sudo.14", shell_output("#{bin}/secretspec --version")
-    assert_match "sudo-secretspec 0.21.1-sudo.14", shell_output("#{libexec}/sudo-secretspec --version")
+    assert_match "0.21.1-sudo.15", shell_output("#{bin}/secretspec --version")
+    assert_match "sudo-secretspec 0.21.1-sudo.15", shell_output("#{libexec}/sudo-secretspec --version")
     ["git-credential-secretspec", "docker-credential-secretspec"].each do |helper|
       assert_equal "secretspec", (bin/helper).readlink.to_s
       assert_equal "#{helper} #{version}\n", shell_output("#{bin}/#{helper} --version")
