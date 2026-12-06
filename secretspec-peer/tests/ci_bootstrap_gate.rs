@@ -281,7 +281,12 @@ fn ci_relay_override_rejects_mismatched_store_json() {
     drop(a);
 
     // Override requires a CI identity as well as the relay env.
-    let bundle = IdentityBundle::from_identity_for_store(&id, Some("ci:nightly"), Some("ci"), Some("plektra"));
+    let bundle = IdentityBundle::from_identity_for_store(
+        &id,
+        Some("ci:nightly"),
+        Some("ci"),
+        Some("plektra"),
+    );
     let encoded = bundle.encode_env().unwrap();
     let bad_uri = format!("dir:{}", bad_relay_root.display());
     let _ci = EnvGuard::set_str(&[
@@ -325,11 +330,7 @@ fn ambient_relay_env_ignored_without_ci_identity() {
     a.set_meta("relay", &good.as_string()).unwrap();
     a.set_meta("last_pull_unix", "12345").unwrap();
     write_bootstrap(&good, &StoreBootstrap::from_admin("plektra", &id.public())).unwrap();
-    write_bootstrap(
-        &other,
-        &StoreBootstrap::from_admin("plektra", &id.public()),
-    )
-    .unwrap();
+    write_bootstrap(&other, &StoreBootstrap::from_admin("plektra", &id.public())).unwrap();
     drop(a);
 
     let other_uri = format!("dir:{}", other_relay_root.display());
@@ -344,10 +345,7 @@ fn ambient_relay_env_ignored_without_ci_identity() {
         opened.get_meta("last_pull_unix").unwrap().as_deref(),
         Some("12345")
     );
-    assert_eq!(
-        session_relay.map(|r| r.as_string()),
-        Some(good.as_string())
-    );
+    assert_eq!(session_relay.map(|r| r.as_string()), Some(good.as_string()));
 }
 
 #[test]
@@ -389,13 +387,17 @@ fn ci_relay_override_preserves_meta_when_pull_fails() {
     a.snapshot_to(&db).unwrap();
     let before_ids = {
         let snap = Replica::open(&db, id.clone(), []).unwrap();
-        assert_eq!(snap.get_meta("last_pull_unix").unwrap().as_deref(), Some("4242"));
+        assert_eq!(
+            snap.get_meta("last_pull_unix").unwrap().as_deref(),
+            Some("4242")
+        );
         snap.known_op_ids().unwrap()
     };
 
     // Publish one more valid op only to the override relay, then a corrupt op
     // that sorts after it so pull_into can apply the foreign op then fail.
-    a.put("plektra/nightly/FOREIGN", b"should-not-land").unwrap();
+    a.put("plektra/nightly/FOREIGN", b"should-not-land")
+        .unwrap();
     sync_both(&mut a, &bad).unwrap();
     let op_dir = bad_relay_root.join("ops/zz");
     std::fs::create_dir_all(&op_dir).unwrap();
@@ -406,8 +408,12 @@ fn ci_relay_override_preserves_meta_when_pull_fails() {
     .unwrap();
     drop(a);
 
-    let bundle =
-        IdentityBundle::from_identity_for_store(&id, Some("ci:nightly"), Some("ci"), Some("plektra"));
+    let bundle = IdentityBundle::from_identity_for_store(
+        &id,
+        Some("ci:nightly"),
+        Some("ci"),
+        Some("plektra"),
+    );
     let encoded = bundle.encode_env().unwrap();
     let bad_uri = format!("dir:{}", bad_relay_root.display());
     let _ci = EnvGuard::set_str(&[
@@ -514,10 +520,7 @@ fn resolve_provider_store_skips_non_plain_data_home_dirs() {
     }
     match resolve_provider_store() {
         Ok(s) => panic!("expected no selectable store, got {s}"),
-        Err(err) => assert!(
-            err.to_string().contains("no local peer store"),
-            "{err}"
-        ),
+        Err(err) => assert!(err.to_string().contains("no local peer store"), "{err}"),
     }
 }
 

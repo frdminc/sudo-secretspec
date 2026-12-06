@@ -33,11 +33,11 @@ pub use identity_store::{
     CI_IDENTITY_ENV, CI_RELAY_ENV, CI_STORE_ENV, IdentityBundle, JoinDevice, JoinRequest,
     validate_member_id,
 };
+pub use paths::validate_store_id;
 pub use policy::{
     PolicyRule, PolicyView, StorePolicy, encode_recipients_epoch, parse_recipients_epoch,
     split_item,
 };
-pub use paths::validate_store_id;
 pub use relay::{export_ops_to_dir, list_op_files, op_rel_path, read_op_file, write_op_file};
 pub use replica::{ImportDisposition, MemberRecord, Replica};
 pub use sync::{RelayUri, SyncReport, maybe_pull_if_stale, pull_into, push_from, sync_both};
