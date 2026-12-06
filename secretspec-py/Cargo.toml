@@ -1,7 +1,7 @@
 [package]
 name = "secretspec-py-native"
 # Maturin parses this as a Python version before reading pyproject.toml.
-version = "0.21.1+sudo.14"
+version = "0.21.1+sudo.15"
 edition.workspace = true
 repository = "https://github.com/cachix/secretspec"
 description = "pyo3 extension for the Python SDK"
