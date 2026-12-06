@@ -297,9 +297,13 @@ pub fn bootstrap_ci_replica(
 }
 
 /// Apply `SECRETSPEC_PEER_RELAY` for a verified CI session: validate
-/// `store.json`, pull from the env relay, and only then persist relay meta.
-/// On a failed refresh the prior relay / freshness meta are left unchanged and
-/// the env relay stays session-local (returned only after success).
+/// `store.json`, try the pull on a disposable snapshot, and only then import
+/// new ops + persist relay meta on the live replica.
+///
+/// `pull_into` commits ops as it goes and may set `pull_error` after some
+/// imports succeed. Refreshing the live DB directly would leave foreign ops
+/// while `relay` still named the prior URI. A failed refresh therefore discards
+/// the snapshot and leaves the live replica untouched.
 fn apply_ci_relay_override(
     replica: &mut Replica,
     store_id: &str,
@@ -312,22 +316,45 @@ fn apply_ci_relay_override(
     }
     let _ = validate_relay_bootstrap(&env_relay, store_id)?;
     let previous_relay = replica.get_meta("relay")?;
-    let previous_pull = replica.get_meta("last_pull_unix")?;
+    let before_ids = replica.known_op_ids()?;
 
-    // Pull with the session relay before touching persisted relay meta.
-    let report = match crate::pull_into(replica, &env_relay) {
+    let dir = crate::paths::store_dir(store_id)?;
+    let tmp = dir.join(format!(
+        "replica.db.override-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    let mut cleanup = TempReplicaGuard::arm(tmp.clone());
+    replica.snapshot_to(&tmp)?;
+    let identity = replica.identity().clone();
+    let mut trial = Replica::open(&tmp, identity, [])?;
+    let report = match crate::pull_into(&mut trial, &env_relay) {
         Ok(report) => report,
         Err(e) => {
-            restore_meta(replica, "last_pull_unix", previous_pull.as_deref())?;
+            drop(trial);
             return Err(e);
         }
     };
     if let Some(err) = report.pull_error.as_ref() {
-        restore_meta(replica, "last_pull_unix", previous_pull.as_deref())?;
-        // Relay meta was never written; keep prior configuration intact.
-        debug_assert_eq!(replica.get_meta("relay").ok().flatten(), previous_relay);
+        drop(trial);
         return Err(Error::msg(format!("CI relay override pull failed: {err}")));
     }
+
+    // Trial succeeded: copy only newly seen ops into the live replica, then
+    // persist the override relay. Live meta/ops were untouched until here.
+    let trial_pull = trial.get_meta("last_pull_unix")?;
+    for (op_id, raw) in trial.export_all_raw_with_ids()? {
+        if before_ids.contains(&op_id) {
+            continue;
+        }
+        let _ = replica.import_bytes(&raw)?;
+    }
+    drop(trial);
+    cleanup.disarm();
+    remove_replica_files(&tmp);
 
     let changed = previous_relay
         .as_ref()
@@ -336,14 +363,10 @@ fn apply_ci_relay_override(
     if changed {
         replica.set_meta("relay", &env_relay.as_string())?;
     }
-    Ok(env_relay)
-}
-
-fn restore_meta(replica: &Replica, key: &str, previous: Option<&str>) -> Result<()> {
-    match previous {
-        Some(value) => replica.set_meta(key, value),
-        None => replica.clear_meta(key),
+    if let Some(ts) = trial_pull {
+        replica.set_meta("last_pull_unix", &ts)?;
     }
+    Ok(env_relay)
 }
 
 /// Open an existing replica, or bootstrap one when a CI identity + relay are set

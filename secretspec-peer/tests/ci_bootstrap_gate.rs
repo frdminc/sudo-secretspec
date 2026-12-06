@@ -372,17 +372,35 @@ fn ci_relay_override_preserves_meta_when_pull_fails() {
     }
 
     let id = generate_device();
-    let db = secretspec_peer::paths::replica_db_path("plektra").unwrap();
-    let a = Replica::init(&db, "plektra", id.clone()).unwrap();
+    let admin_db = dir.path().join("admin.db");
+    let mut a = Replica::init(&admin_db, "plektra", id.clone()).unwrap();
     a.set_meta("relay", &good.as_string()).unwrap();
-    a.set_meta("last_pull_unix", "4242").unwrap();
     write_bootstrap(&good, &StoreBootstrap::from_admin("plektra", &id.public())).unwrap();
     write_bootstrap(&bad, &StoreBootstrap::from_admin("plektra", &id.public())).unwrap();
-    // Matching store.json, but a corrupt op so the override pull fails.
-    let op_dir = bad_relay_root.join("ops/aa");
+    a.put("plektra/nightly/BASE", b"base").unwrap();
+    sync_both(&mut a, &good).unwrap();
+    sync_both(&mut a, &bad).unwrap();
+    // Freeze freshness after sync so a failed override must not rewrite it.
+    a.set_meta("last_pull_unix", "4242").unwrap();
+
+    // Snapshot the device replica before the extra foreign op exists.
+    let db = secretspec_peer::paths::replica_db_path("plektra").unwrap();
+    std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+    a.snapshot_to(&db).unwrap();
+    let before_ids = {
+        let snap = Replica::open(&db, id.clone(), []).unwrap();
+        assert_eq!(snap.get_meta("last_pull_unix").unwrap().as_deref(), Some("4242"));
+        snap.known_op_ids().unwrap()
+    };
+
+    // Publish one more valid op only to the override relay, then a corrupt op
+    // that sorts after it so pull_into can apply the foreign op then fail.
+    a.put("plektra/nightly/FOREIGN", b"should-not-land").unwrap();
+    sync_both(&mut a, &bad).unwrap();
+    let op_dir = bad_relay_root.join("ops/zz");
     std::fs::create_dir_all(&op_dir).unwrap();
     std::fs::write(
-        op_dir.join("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.op"),
+        op_dir.join("zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz.op"),
         b"PEEROP1\0not-a-real-envelope",
     )
     .unwrap();
@@ -404,7 +422,8 @@ fn ci_relay_override_preserves_meta_when_pull_fails() {
             "{err}"
         ),
     }
-    // Prior configuration must survive the failed refresh.
+    // Prior configuration and op set must survive the failed refresh — no
+    // partial foreign ops, no rewritten relay / freshness.
     let reopened = Replica::open(&db, id, []).unwrap();
     assert_eq!(
         reopened.get_meta("relay").unwrap().as_deref(),
@@ -414,6 +433,21 @@ fn ci_relay_override_preserves_meta_when_pull_fails() {
         reopened.get_meta("last_pull_unix").unwrap().as_deref(),
         Some("4242")
     );
+    assert_eq!(reopened.known_op_ids().unwrap(), before_ids);
+    match reopened.get("plektra/nightly/FOREIGN").unwrap() {
+        ItemState::Missing | ItemState::Tombstone { .. } => {}
+        other => panic!("foreign op must not land on failed refresh: {other:?}"),
+    }
+    let store = secretspec_peer::paths::store_dir("plektra").unwrap();
+    if store.exists() {
+        for entry in std::fs::read_dir(&store).unwrap() {
+            let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+            assert!(
+                !name.starts_with("replica.db.override-"),
+                "leftover override snapshot: {name}"
+            );
+        }
+    }
 }
 
 #[test]
