@@ -216,6 +216,13 @@ interactive `sudo` even with `--dry-run`, so never loop or schedule them.
 - 0.21.1-sudo.5 `install --declarations` accepts a manifest without `[project] revision`, but
   the broker then refuses it (`missing field revision`). Include
   `revision = "1.0"`.
+- Run `template-check` before upgrading. A failure usually means names were
+  added with `add` and the installed template never refreshed. Releases before
+  0.21.1-sudo.16 cannot show the difference (no `export-declarations`). Upgrade
+  anyway: the installer keeps the runtime manifest and warns. Then commit the
+  value-free `export-declarations` output as the tracked declarations and run
+  `install --declarations` with it again; `template-check` then passes. Runtime
+  order and flags win (mac, 2026-12-13: order plus one `required` flag).
 - Never run `uninstall` to get around a failed check, and never pass
   `--purge-vault` or `--remove-service-user`.
 
