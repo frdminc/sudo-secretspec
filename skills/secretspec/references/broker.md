@@ -199,6 +199,23 @@ interactive `sudo` even with `--dry-run`, so never loop or schedule them.
   themselves; the flag is still needed for a vault found only by path scan.
 - Before 0.19.1-sudo.24, adoption refused a vault without a `.env` file although
   a migrated vault need not have one.
+- Rehearse a cross-version upgrade in a disposable macOS guest before the live
+  cutover (`tart` skill): baseline, install the new media, adopt, roll back,
+  and boot a pre-adoption clone, checking `doctor`, `template-check`,
+  `audit-verify` and a synthetic value at each step. The 0.21.1-sudo.5 → .16 →
+  .5 path passed this way on 2026-12-13. A passing rehearsal does not replace a
+  restore-tested recovery point for the live host.
+- Install the release through the package manager, not a hand-extracted bottle.
+  A hand-extracted 0.21.1-sudo.5 bottle crashed in `sqlite3_threadsafe()`
+  opening the ledger; the Homebrew install, with its `sqlite` dependency, did
+  not.
+- Homebrew 7 needs `HOMEBREW_DEVELOPER=1` to install a local bottle file
+  (otherwise `Invalid tap name`), and prompts `[y/n]` on a TTY when an upgrade
+  adds a dependency (0.21.1-sudo.16 adds `age`); pass `--yes` or
+  `HOMEBREW_NO_ASK=1` when scripted.
+- 0.21.1-sudo.5 `install --declarations` accepts a manifest without `[project] revision`, but
+  the broker then refuses it (`missing field revision`). Include
+  `revision = "1.0"`.
 - Never run `uninstall` to get around a failed check, and never pass
   `--purge-vault` or `--remove-service-user`.
 
