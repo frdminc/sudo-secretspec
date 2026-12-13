@@ -9,6 +9,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Add the signed, recipient-encrypted envelope library for managed vault
   replication.
+- Bind replication writer and recipient keys to an offline-signed enrollment
+  with a pinned group, epoch and credential slot list.
+- Validate replication batches against the enrolled slot list and preserve
+  explicit deletions in a complete checkpoint.
+- Commit replicated values, SQLite history, the stream position and the
+  pending audit receipt together.
+- Add a directory mailbox for transporting sealed envelopes with idempotent
+  retries and position conflict detection.
+- Capture approved SQLite slots as a sealed checkpoint and release its
+  ciphertext from the outbox after audit confirmation.
 
 - On an installer-managed single vault, `sudo-secretspec amend-declarations`
   (0.21.1-sudo.16+) applies a reviewed declaration document against the current runtime digest.

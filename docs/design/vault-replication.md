@@ -12,9 +12,12 @@ slots. The first multi-writer milestone adds independent writing and explicit
 resolution. This ordering lets the project qualify durable local commits
 before two hosts can independently create conflicting updates.
 
-The envelope library implements signing, encryption and contiguous stream
-verification. Enrollment, local transactions and relay integration are
-separate implementation steps before an operator can enable replication.
+The library implements signed enrollment, authenticated envelopes, bounded
+checkpoints, a directory mailbox, and SQLite capture and application with
+pending audit receipts. Host
+provisioning, the broker's audit and recovery entry points, and relay
+integration are separate implementation steps before an operator can enable
+replication.
 
 ## Trust boundary
 

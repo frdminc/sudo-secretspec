@@ -1410,6 +1410,49 @@ pub(crate) fn last_operation_outcome(
         .ok_or_else(|| AuditError::Denied("invalid recovery audit outcome".into()))
 }
 
+/// Verify the chain and the matching successful attempt in one read snapshot.
+/// The caller must provide the installed audit directory and its expected owner.
+pub(crate) fn verify_successful_operation(
+    directory: &Path,
+    uid: u32,
+    transaction: uuid::Uuid,
+    operation: &str,
+) -> Result<(), AuditError> {
+    let conn = open_connection(
+        directory,
+        DB_NAME,
+        Some(uid),
+        VerifyMode::ReadOnly,
+        READ_BUSY_TIMEOUT,
+    )?;
+    let snapshot = conn.unchecked_transaction()?;
+    verify_rows(&snapshot)?;
+    let valid: bool = snapshot.query_row(
+        "WITH matching AS (SELECT * FROM events WHERE transaction_id = ?1)
+         SELECT NOT EXISTS (SELECT 1 FROM events WHERE sequence <= 0)
+           AND (SELECT count(*) FROM matching) = 2 AND EXISTS (
+             SELECT 1 FROM matching AS attempt, matching AS success
+             WHERE attempt.sequence < success.sequence
+               AND attempt.phase = 'attempt' AND attempt.result_code IS NULL
+               AND success.phase = 'success' AND success.result_code = 0
+               AND attempt.operation = ?2 AND success.operation = attempt.operation
+               AND success.actor = attempt.actor AND success.client = attempt.client
+               AND success.reason_sha256 = attempt.reason_sha256
+               AND success.command_basename IS attempt.command_basename
+               AND success.names_json = attempt.names_json
+         )",
+        rusqlite::params![transaction.to_string(), operation],
+        |row| row.get(0),
+    )?;
+    if !valid {
+        return Err(AuditError::Denied(
+            "matching successful audit operation required".into(),
+        ));
+    }
+    snapshot.commit()?;
+    Ok(())
+}
+
 /// SQLite's unix VFS takes `RESERVED` as a POSIX write lock on the single byte
 /// after its `PENDING_BYTE` (`0x40000000`). A writer holds it from `BEGIN
 /// IMMEDIATE` until its commit finishes, and every other writer needs it.

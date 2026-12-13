@@ -298,37 +298,7 @@ impl Provider for SqliteProvider {
             .map_err(|error| {
                 operation_error(format!("failed to start sqlite transaction: {error}"))
             })?;
-        let text_column = stores_values_as_text(&tx).map_err(|error| {
-            operation_error(format!(
-                "failed to inspect sqlite provider schema on '{}': {error}",
-                self.config.path.display()
-            ))
-        })?;
-        let written = if text_column {
-            let text = std::str::from_utf8(value.expose_secret()).map_err(|_| {
-                operation_error(format!(
-                    "sqlite database '{}' stores values as TEXT and cannot hold the \
-                     non-UTF-8 value for '{item}'",
-                    self.config.path.display()
-                ))
-            })?;
-            tx.execute(
-                "INSERT INTO secrets (item, value) VALUES (?1, ?2) \
-                 ON CONFLICT(item) DO UPDATE SET value = excluded.value",
-                params![item.as_ref(), text],
-            )
-        } else {
-            tx.execute(
-                "INSERT INTO secrets (item, value) VALUES (?1, ?2) \
-                 ON CONFLICT(item) DO UPDATE SET value = excluded.value",
-                params![item.as_ref(), value.expose_secret()],
-            )
-        };
-        written.map_err(|error| {
-            operation_error(format!(
-                "failed to write sqlite provider entry '{item}': {error}"
-            ))
-        })?;
+        write_live_value(&tx, &self.config.path, item.as_ref(), value)?;
         if self.config.history {
             capture_history(&tx, "set")?;
         }
@@ -449,6 +419,49 @@ impl Provider for SqliteProvider {
         }
         Ok(results)
     }
+}
+
+/// Write one resolved SQLite item in the caller's transaction. The caller
+/// owns authorization, history capture and the transaction outcome.
+#[doc(hidden)]
+pub fn write_live_value(
+    tx: &rusqlite::Transaction<'_>,
+    path: &Path,
+    item: &str,
+    value: &SecretBytes,
+) -> Result<()> {
+    let text_column = stores_values_as_text(tx).map_err(|error| {
+        operation_error(format!(
+            "failed to inspect sqlite provider schema on '{}': {error}",
+            path.display()
+        ))
+    })?;
+    let written = if text_column {
+        let text = std::str::from_utf8(value.expose_secret()).map_err(|_| {
+            operation_error(format!(
+                "sqlite database '{}' stores values as TEXT and cannot hold the \
+                 non-UTF-8 value for '{item}'",
+                path.display()
+            ))
+        })?;
+        tx.execute(
+            "INSERT INTO secrets (item, value) VALUES (?1, ?2) \
+             ON CONFLICT(item) DO UPDATE SET value = excluded.value",
+            params![item, text],
+        )
+    } else {
+        tx.execute(
+            "INSERT INTO secrets (item, value) VALUES (?1, ?2) \
+             ON CONFLICT(item) DO UPDATE SET value = excluded.value",
+            params![item, value.expose_secret()],
+        )
+    };
+    written.map_err(|error| {
+        operation_error(format!(
+            "failed to write sqlite provider entry '{item}': {error}"
+        ))
+    })?;
+    Ok(())
 }
 
 fn operation_error(message: impl Into<String>) -> SecretSpecError {
