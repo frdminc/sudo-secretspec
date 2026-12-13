@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- Add the signed, recipient-encrypted envelope library for managed vault
+  replication.
+
 - On an installer-managed single vault, `sudo-secretspec amend-declarations`
   (0.21.1-sudo.16+) applies a reviewed declaration document against the current runtime digest.
   It can amend optional descriptions and add a matching explicit scope without

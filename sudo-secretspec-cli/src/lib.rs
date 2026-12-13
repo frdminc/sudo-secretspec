@@ -10,6 +10,7 @@ pub mod install;
 pub mod platform;
 pub mod rollback;
 pub mod uninstall;
+pub mod vault_replication;
 pub mod version_pair;
 
 pub use drift::{

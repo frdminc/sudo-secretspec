@@ -7050,8 +7050,11 @@ checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 name = "sudo-secretspec-cli"
 version = "0.21.1-sudo.16"
 dependencies = [
+ "age",
+ "bech32",
  "clap",
  "dotenv-ng",
+ "ed25519-dalek",
  "libc",
  "rusqlite",
  "secretspec",
@@ -7063,6 +7066,8 @@ dependencies = [
  "time",
  "toml 1.1.4+spec-1.1.0",
  "uuid",
+ "x25519-dalek",
+ "zeroize",
 ]
 
 [[package]]

@@ -181,6 +181,10 @@ jobs:
       - name: Test declaration amendment and recovery
         run: |
           cargo test --release --locked -p sudo-secretspec-cli --features test-boundary --lib declarations::
+      - name: Test vault replication envelope
+        if: runner.os == 'Linux' && matrix.os == 'linux'
+        run: |
+          cargo test --release --locked -p sudo-secretspec-cli --features test-boundary --lib vault_replication::
       - name: Run the lifecycle
         env:
           SUDOERS_FILE: ${{ matrix.sudoers }}
