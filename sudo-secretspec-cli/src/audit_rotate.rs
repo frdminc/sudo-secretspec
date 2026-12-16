@@ -668,14 +668,16 @@ pub fn rotate(
         }
     }
 
-    // 6. Validate any existing SQLite sidecars before modifying anything.
+    // 6. Validate any existing SQLite sidecars before modifying anything,
+    //    recording their (dev, ino) so post-swap cleanup only removes sidecars
+    //    that belonged to the rotated ledger.
     let mut present_sidecars = Vec::new();
     for &name in SIDECAR_FILES {
         let path = vault.join(name);
         match fs::symlink_metadata(&path) {
             Ok(_) => {
-                validate_audit_regular_file(&path, expected_uid)?;
-                present_sidecars.push((name, path));
+                let id = validate_audit_regular_file(&path, expected_uid)?;
+                present_sidecars.push((name, path, id));
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(RotateError::Io(e)),
@@ -706,7 +708,7 @@ pub fn rotate(
             ));
         }
         copy_regular_file_exclusive(&db_path, &archive.path().join(audit::DB_NAME))?;
-        for (name, src) in &present_sidecars {
+        for (name, src, _) in &present_sidecars {
             copy_regular_file_exclusive(src, &archive.path().join(name))?;
         }
     }
@@ -714,28 +716,11 @@ pub fn rotate(
     // 9. Final pre-swap gate while still holding `BEGIN EXCLUSIVE`: refuse if
     //    any new .inflight marker appeared (meaning a broker started mid-staging).
     verify_no_new_inflight_markers(vault, &held_marker_names)?;
-    let mut rotated_files = vec![audit::DB_NAME.to_owned()];
-    for &name in SIDECAR_FILES {
-        let path = vault.join(name);
-        match fs::symlink_metadata(&path) {
-            Ok(_) => {
-                validate_audit_regular_file(&path, expected_uid)?;
-                if let Some(archive) = &archive_guard
-                    && !archive.path().join(name).exists()
-                {
-                    copy_regular_file_exclusive(&path, &archive.path().join(name))?;
-                }
-                fs::remove_file(&path)?;
-                rotated_files.push(name.to_owned());
-            }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(RotateError::Io(e)),
-        }
-    }
 
     // 10. Atomically replace `<vault>/broker-audit.sqlite3` with the staged,
     //     pre-verified fresh ledger while still holding `BEGIN EXCLUSIVE` on
-    //     the old inode.
+    //     the old inode. Sidecars are only removed after rename succeeds so a
+    //     failed rename leaves the old ledger and any sidecars completely intact.
     fs::rename(staging.path().join(audit::DB_NAME), &db_path)?;
 
     // The live ledger is now replaced; keep any archive directory on disk.
@@ -744,6 +729,19 @@ pub fn rotate(
         g.disarm();
         p
     });
+
+    let mut rotated_files = vec![audit::DB_NAME.to_owned()];
+    for (name, path, expected_id) in &present_sidecars {
+        match fs::symlink_metadata(path) {
+            Ok(meta) if (meta.dev(), meta.ino()) == *expected_id => {
+                fs::remove_file(path)?;
+                rotated_files.push((*name).to_owned());
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(RotateError::Io(e)),
+        }
+    }
 
     // 11. Move or discard the held unlocked .inflight markers.
     let rotated_inflight_markers = held_markers.len();

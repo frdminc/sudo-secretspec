@@ -147,11 +147,6 @@ pub fn read_health() -> Result<Health, HealthError> {
 ///
 /// Rotating to sequence 1 while an old anchor remains configured would cause
 /// every backup capture to fail with `AUDIT_ANCHOR_PREFIX_MISMATCH`.
-pub fn check_no_audit_anchor_for_vault(vault_realpath: &Path) -> Result<(), String> {
-    let store = sticky_store(platform::host());
-    check_no_audit_anchor_at(Path::new(CONFIG_PATH), vault_realpath, 0, store)
-}
-
 pub(crate) fn check_no_audit_anchor_at(
     config_path: &Path,
     vault_realpath: &Path,
