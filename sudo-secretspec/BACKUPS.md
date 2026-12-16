@@ -52,14 +52,26 @@ event itself and exits `128` plus the signal number. Backups do not include
 
 This covers only attempts written by a broker of that version, and only those: an
 attempt without a marker (every earlier one) is never touched, because nothing
-proves it is dead. Those stay unfinished. Today the only resolution for them is
-a new offline anchor (`build_offline_anchor` in the helper, run by an operator
-against a protected image of the vault) which lists the interrupted attempts,
-installed as `audit_anchor` in the protected configuration. It records the
+proves it is dead. Those stay unfinished. To preserve the existing audit chain,
+install an offline anchor (`build_offline_anchor` in the helper, run by an
+operator against a protected image of the vault) listing the interrupted
+attempts as `audit_anchor` in the protected configuration. It records the
 attempts as honestly incomplete history and never changes a byte of the ledger.
 Acknowledging an attempt on the strength of its age or of a live-vault claim is
 deliberately not offered: a service that learned exceptions that way would let a
 process which can kill the broker, or write the ledger, hide its own attempts.
+
+If preserving historical audit events is not required for a vault, an
+authenticated host operator can instead start a fresh ledger chain with
+`sudo-secretspec audit-rotate` (0.21.1-sudo.18+). It always requires
+authenticated `sudo` (never granted via NOPASSWD sudoers), refuses while any
+broker write or `.inflight` lock is active or while `audit_anchor` is set for
+that vault, moves `broker-audit.sqlite3` (its SQLite sidecars, and unlocked
+`.inflight` markers) into a root-only archive directory — or removes them with
+`--discard` — and initializes a fresh empty ledger while leaving `secrets.db`,
+`secretspec.toml`, and `broker-history.sqlite3` untouched. After rotation,
+confirm with `sudo-secretspec audit-verify`, `sudo-secretspec doctor`, and
+`sudo-secretspec backup run`.
 
 Capture remembers its last audit verification (0.21.1-sudo.12+) in
 `audit-verified.json` in the state directory, readable by root only. A captured

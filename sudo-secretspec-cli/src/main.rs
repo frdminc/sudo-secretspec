@@ -262,6 +262,25 @@ enum Cmd {
     /// compare it on later runs -- that external pin is what gives
     /// tamper-evidence against a principal who can write the ledger.
     AuditVerify,
+    /// Rotate the audit ledger to start a fresh chain without touching secrets (0.21.1-sudo.18+).
+    ///
+    /// Requires authenticated sudo (never granted via NOPASSWD sudoers). Moves
+    /// `broker-audit.sqlite3` (its SQLite sidecars, and unlocked `.inflight`
+    /// markers) into a root-only archive directory — or discards them with
+    /// `--discard` — and initializes a fresh empty ledger owned by the service
+    /// user. Leaves `secrets.db`, `secretspec.toml`, and
+    /// `broker-history.sqlite3` untouched.
+    AuditRotate {
+        /// Discard the rotated audit ledger instead of archiving it.
+        #[arg(long)]
+        discard: bool,
+        /// Archive destination directory (root-only, absolute, must not exist yet).
+        #[arg(long, conflicts_with = "discard")]
+        archive_dir: Option<PathBuf>,
+        /// Skip the interactive confirmation prompt.
+        #[arg(long)]
+        yes: bool,
+    },
     Rollback {
         snapshot: PathBuf,
     },
@@ -524,6 +543,11 @@ fn main() {
                 .map(|(path, version)| sudo_secretspec_cli::AvailableBuild { path, version }),
         ),
         Cmd::AuditVerify => audit_verify(selector),
+        Cmd::AuditRotate {
+            discard,
+            archive_dir,
+            yes,
+        } => run_audit_rotate(selector, discard, archive_dir, yes),
         Cmd::Rollback { snapshot } => {
             require_imperative_installer("rollback");
             if unsafe { libc::geteuid() } != 0 {
@@ -1223,6 +1247,98 @@ fn audit_verify(selector: Option<&str>) {
     if !status.success() {
         exit_from_broker(status.code().unwrap_or(UNKNOWN_OUTCOME), &broker_stderr);
     }
+}
+
+fn run_audit_rotate(
+    selector: Option<&str>,
+    discard: bool,
+    archive_dir: Option<PathBuf>,
+    yes: bool,
+) {
+    use sudo_secretspec_cli::audit_rotate::{self, RotateOptions};
+
+    if let Some(dir) = archive_dir.as_deref()
+        && let Err(e) = audit_rotate::validate_archive_dir_syntax(dir)
+    {
+        eprintln!("sudo-secretspec: {e}");
+        std::process::exit(2);
+    }
+
+    if !yes {
+        if !is_tty() {
+            eprintln!(
+                "sudo-secretspec: audit-rotate requires an interactive terminal or --yes to confirm"
+            );
+            std::process::exit(2);
+        }
+        let prompt = if discard {
+            "Discard the current audit ledger and start a fresh empty chain? Secrets are untouched."
+        } else {
+            "Rotate the current audit ledger into a root-only archive and start a fresh empty chain? Secrets are untouched."
+        };
+        if !prompt_yes_no(prompt, false) {
+            eprintln!("audit-rotate aborted");
+            std::process::exit(2);
+        }
+    }
+
+    if unsafe { libc::geteuid() } != 0 {
+        let mut cmd = authenticated_sudo();
+        cmd.arg(self_exe());
+        if let Some(pool) = selector {
+            cmd.arg("--pool").arg(pool);
+        }
+        cmd.arg("audit-rotate").arg("--yes");
+        if discard {
+            cmd.arg("--discard");
+        }
+        if let Some(dir) = &archive_dir {
+            cmd.arg("--archive-dir").arg(dir);
+        }
+        match cmd.status() {
+            Ok(s) if s.success() => return,
+            Ok(s) => std::process::exit(s.code().unwrap_or(1)),
+            Err(e) => {
+                eprintln!("cannot elevate audit-rotate: {e}");
+                std::process::exit(2);
+            }
+        }
+    }
+
+    let report = match audit_rotate::run_installed(
+        selector,
+        &RotateOptions {
+            discard,
+            archive_dir,
+        },
+    ) {
+        Ok(report) => report,
+        Err(e) => {
+            eprintln!("audit-rotate denied: {e}");
+            std::process::exit(2);
+        }
+    };
+
+    println!("audit-rotate: vault {}", report.vault.display());
+    match &report.archive_dir {
+        Some(dir) => println!("archived: {}", dir.display()),
+        None => println!("archived: discarded (--discard)"),
+    }
+    println!(
+        "rotated: {} ({} inflight marker(s))",
+        report.rotated_files.join(", "),
+        report.rotated_inflight_markers
+    );
+    println!("new_tip: {}", report.new_tip);
+    if !report.protected_files_verified.is_empty() {
+        println!(
+            "protected_unchanged: {}",
+            report.protected_files_verified.join(", ")
+        );
+    }
+    println!(
+        "next: verify with `sudo-secretspec audit-verify`, `sudo-secretspec doctor`, and (if backups are configured) `sudo-secretspec backup run`"
+    );
 }
 
 fn source_command(selector: Option<&str>, op: &str, name: &str, reason: &str) -> Command {
@@ -2066,5 +2182,46 @@ mod tests {
         let (status, said) = run_broker(&mut command).unwrap();
         assert!(status.success());
         assert_eq!(said.len(), BROKER_STDERR_KEPT);
+    }
+
+    #[test]
+    fn audit_rotate_parses_pool_discard_archive_dir_and_rejects_conflict() {
+        let cli = Cli::try_parse_from(["sudo-secretspec", "audit-rotate", "--yes"]).unwrap();
+        assert!(matches!(
+            cli.cmd,
+            Cmd::AuditRotate {
+                discard: false,
+                archive_dir: None,
+                yes: true
+            }
+        ));
+        let cli = Cli::try_parse_from([
+            "sudo-secretspec",
+            "--pool",
+            "blue",
+            "audit-rotate",
+            "--discard",
+            "--yes",
+        ])
+        .unwrap();
+        assert_eq!(cli.pool.as_deref(), Some("blue"));
+        assert!(matches!(
+            cli.cmd,
+            Cmd::AuditRotate {
+                discard: true,
+                archive_dir: None,
+                yes: true
+            }
+        ));
+        assert!(
+            Cli::try_parse_from([
+                "sudo-secretspec",
+                "audit-rotate",
+                "--discard",
+                "--archive-dir",
+                "/var/db/custom",
+            ])
+            .is_err()
+        );
     }
 }

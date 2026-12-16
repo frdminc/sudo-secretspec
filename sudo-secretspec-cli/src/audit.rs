@@ -399,7 +399,10 @@ fn is_valid_secret_name(s: &str) -> bool {
 // ---------------------------------------------------------------------------
 
 /// Check that `path` is a directory with mode `0700` and the expected owner.
-fn check_protected_dir(path: &Path, expected_uid: Option<u32>) -> Result<(), AuditError> {
+pub(crate) fn check_protected_dir(
+    path: &Path,
+    expected_uid: Option<u32>,
+) -> Result<(), AuditError> {
     let meta = std::fs::symlink_metadata(path)?;
 
     // Must not be a symlink
@@ -989,6 +992,43 @@ pub fn verify_read_only(
     expected_uid: Option<u32>,
 ) -> Result<VerifyResult, AuditError> {
     verify_with(directory, expected_uid, VerifyMode::ReadOnly)
+}
+
+/// Create and verify a fresh empty audit ledger in `directory`.
+///
+/// Refuses if a ledger file already exists, sets `0600` ownership to the vault
+/// service identity (when running as root), initializes the schema, and
+/// verifies the empty chain read-only.
+pub(crate) fn init_fresh_ledger(
+    directory: &Path,
+    expected_uid: Option<u32>,
+) -> Result<VerifyResult, AuditError> {
+    let db_path = directory.join(DB_NAME);
+    match std::fs::symlink_metadata(&db_path) {
+        Ok(_) => {
+            return Err(AuditError::Denied(
+                "audit ledger already exists when initializing fresh ledger".into(),
+            ));
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(AuditError::Io(e)),
+    }
+    let conn = open_connection(
+        directory,
+        DB_NAME,
+        expected_uid,
+        VerifyMode::ReadWrite,
+        WRITE_BUSY_TIMEOUT,
+    )?;
+    ensure_schema(&conn)?;
+    drop(conn);
+    let result = verify_read_only(directory, expected_uid)?;
+    if result.count != 0 || result.hash != ZERO_HASH {
+        return Err(AuditError::Denied(
+            "freshly initialized audit ledger did not verify as empty".into(),
+        ));
+    }
+    Ok(result)
 }
 
 fn verify_with(

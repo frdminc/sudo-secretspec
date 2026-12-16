@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- Add an authenticated root-only `sudo-secretspec audit-rotate` command
+  (0.21.1-sudo.18+) to start a fresh audit ledger chain without touching
+  stored secrets, declarations, or declaration history. It refuses while any
+  broker write or `.inflight` lock is active or while a backup `audit_anchor`
+  is configured for the vault, moves `broker-audit.sqlite3` (plus its sidecars
+  and unlocked `.inflight` markers) into a root-only archive directory (or
+  discards them with `--discard`), and initializes a verified empty ledger. It
+  is never granted through NOPASSWD sudoers.
 - Let the backup installer select a dedicated SSH mirror account with
   `--remote-user` (0.21.1-sudo.17+).
 - Reject a missing or unsupported project revision before installing a broker

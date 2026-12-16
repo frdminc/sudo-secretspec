@@ -25,6 +25,7 @@ const NOT_CONFIGURED: &str =
 const NOT_CONFIGURED: &str =
     "no verified backup health record; complete explicit backup setup (0.21.1-sudo.10+)";
 const MAX_HEALTH_BYTES: u64 = 16 * 1024;
+const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
 const MAX_AGE_SECONDS: i64 = 2 * 60 * 60;
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -139,6 +140,64 @@ pub fn helper_command(host: Host, args: &[std::ffi::OsString]) -> Command {
 
 pub fn read_health() -> Result<Health, HealthError> {
     read_health_at(Path::new(HEALTH_PATH), 0)
+}
+
+/// Refuse audit-ledger rotation while the protected backup configuration still
+/// carries an `audit_anchor` targeting `vault_realpath`.
+///
+/// Rotating to sequence 1 while an old anchor remains configured would cause
+/// every backup capture to fail with `AUDIT_ANCHOR_PREFIX_MISMATCH`.
+pub fn check_no_audit_anchor_for_vault(vault_realpath: &Path) -> Result<(), String> {
+    let store = sticky_store(platform::host());
+    check_no_audit_anchor_at(Path::new(CONFIG_PATH), vault_realpath, 0, store)
+}
+
+fn check_no_audit_anchor_at(
+    config_path: &Path,
+    vault_realpath: &Path,
+    expected_uid: u32,
+    store: Option<&Path>,
+) -> Result<(), String> {
+    let file = match open_protected(config_path, expected_uid, store) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(_) => {
+            return Err(
+                "backup configuration is unreadable or not root-protected; inspect it before rotating the audit ledger"
+                    .into(),
+            );
+        }
+    };
+    let mut bytes = Vec::new();
+    file.take(MAX_CONFIG_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| "backup configuration could not be read".to_string())?;
+    if bytes.len() as u64 > MAX_CONFIG_BYTES {
+        return Err("backup configuration exceeds size limit".into());
+    }
+    let parsed: serde_json::Value = serde_json::from_slice(&bytes)
+        .map_err(|_| "backup configuration is not valid JSON".to_string())?;
+    let Some(obj) = parsed.as_object() else {
+        return Err("backup configuration is not a JSON object".into());
+    };
+    let cfg_vault_raw = obj
+        .get("vault")
+        .and_then(|v| v.as_str())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(platform::DEFAULT_VAULT));
+    let cfg_vault = std::fs::canonicalize(&cfg_vault_raw).unwrap_or(cfg_vault_raw);
+    let target_vault =
+        std::fs::canonicalize(vault_realpath).unwrap_or_else(|_| vault_realpath.to_path_buf());
+    if cfg_vault == target_vault
+        && let Some(anchor) = obj.get("audit_anchor")
+        && !anchor.is_null()
+    {
+        return Err(format!(
+            "backup configuration ({}) sets audit_anchor for this vault; remove audit_anchor before rotating the audit ledger",
+            config_path.display()
+        ));
+    }
+    Ok(())
 }
 
 fn read_health_at(path: &Path, expected_uid: u32) -> Result<Health, HealthError> {
@@ -475,5 +534,40 @@ mod tests {
                 Err(HealthError::Invalid)
             ));
         }
+    }
+
+    #[test]
+    fn check_no_audit_anchor_refuses_matching_vault_with_anchor_and_allows_absent() {
+        let dir = protected_fixture_dir();
+        let uid = unsafe { libc::geteuid() };
+        let vault = dir.path().join("vault");
+        let other_vault = dir.path().join("other-vault");
+        std::fs::create_dir_all(&vault).unwrap();
+        std::fs::create_dir_all(&other_vault).unwrap();
+        let cfg = dir.path().join("backup.json");
+
+        // Absent backup config is allowed.
+        assert!(check_no_audit_anchor_at(&cfg, &vault, uid, None).is_ok());
+
+        // Matching vault with null/absent audit_anchor is allowed.
+        std::fs::write(
+            &cfg,
+            serde_json::json!({"vault": vault, "audit_anchor": null}).to_string(),
+        )
+        .unwrap();
+        std::fs::set_permissions(&cfg, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(check_no_audit_anchor_at(&cfg, &vault, uid, None).is_ok());
+
+        // Matching vault with non-null audit_anchor is refused.
+        std::fs::write(
+            &cfg,
+            serde_json::json!({"vault": vault, "audit_anchor": "/var/db/anchor.json"}).to_string(),
+        )
+        .unwrap();
+        let err = check_no_audit_anchor_at(&cfg, &vault, uid, None).unwrap_err();
+        assert!(err.contains("audit_anchor"), "{err}");
+
+        // Different vault is unaffected by this config's anchor.
+        assert!(check_no_audit_anchor_at(&cfg, &other_vault, uid, None).is_ok());
     }
 }

@@ -55,8 +55,8 @@ broker's own store, manifest or backing files.
 
 The companion is not a wrapper around the whole engine. It exposes `add`, `undeclare`, `set`,
 `delete`, `get`, `check`, `export`, `export-declarations` (0.21.1-sudo.7+), `run`, `template-check`, `schema`, `audit-verify`, and
-`doctor`, plus the operator-only lifecycle commands `install`, `uninstall`, and
-`rollback`. Five engine subcommands have **no** companion equivalent: `config`,
+`doctor`, plus the operator-only lifecycle commands `install`, `uninstall`,
+`rollback`, and `audit-rotate` (0.21.1-sudo.18+). Five engine subcommands have **no** companion equivalent: `config`,
 `import`, `init`, `cache`, and `audit`.
 
 Their absence is deliberate, not an oversight, and it is not a gap to route

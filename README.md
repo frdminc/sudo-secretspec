@@ -82,7 +82,8 @@ shell history or arguments.
 
 The companion exposes `add`, `undeclare`, `set`, `delete`, `get`, `check`,
 `export`, `run`, `template-check`, `schema`, `audit-verify` and `doctor`, plus
-the operator-only `install`, `uninstall` and `rollback`. It deliberately has no
+the operator-only `install`, `uninstall`, `rollback` and `audit-rotate`
+(0.21.1-sudo.18+). It deliberately has no
 `config`, `import`, `init`, `cache` or `audit`: `config` and `import` would let a
 caller choose which store answers or copy secrets out of the boundary.
 

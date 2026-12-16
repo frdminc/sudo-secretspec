@@ -2294,6 +2294,7 @@ mod tests {
                 " install",
                 " uninstall",
                 " rollback",
+                "audit-rotate",
                 "source-restore-force",
                 "source-destroy",
                 "NOPASSWD: ALL",
@@ -2583,7 +2584,7 @@ mod tests {
             !text.contains(" doctor"),
             "doctor is a macOS-only diagnostic and must have no Linux grant:\n{text}"
         );
-        for absent in ["source-restore-force", "source-destroy"] {
+        for absent in ["audit-rotate", "source-restore-force", "source-destroy"] {
             assert!(
                 !text.contains(absent),
                 "{absent} must have no Linux grant:\n{text}"
