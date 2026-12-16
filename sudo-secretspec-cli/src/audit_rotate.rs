@@ -2,32 +2,44 @@
 //!
 //! Rotates `broker-audit.sqlite3` (plus its SQLite sidecars and any unlocked
 //! `.inflight` markers) out of the live vault into a root-only archive
-//! directory — or discards them with `--discard` — and immediately initializes
-//! a fresh empty ledger owned by the vault service identity.
+//! directory — or discards them with `--discard` — and atomically swaps in a
+//! freshly initialized empty ledger owned by the vault service identity.
+//!
+//! Concurrency safety: holds SQLite's `BEGIN EXCLUSIVE` lock on the existing
+//! `broker-audit.sqlite3` inode across `.inflight` inspection, staging of the
+//! fresh ledger, archival copying, a final pre-swap `.inflight` re-check, and
+//! atomic `rename()` of the fresh ledger over the live path. Because the fresh
+//! ledger is initialized and verified in a private staging directory on the
+//! same filesystem *before* `rename()`, there is never a gap where
+//! `broker-audit.sqlite3` is absent and no concurrently starting broker can
+//! split an attempt and its terminal event across the two chains.
 //!
 //! Never reads or modifies `secrets.db`, `secretspec.toml`, or
 //! `broker-history.sqlite3`, and verifies their `(dev, ino, size)` identity
 //! before and after rotation. Never exposed through `__broker` or NOPASSWD
 //! sudoers policy.
 
-use std::ffi::c_int;
+use std::collections::BTreeSet;
+use std::ffi::{CString, c_int};
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
+use std::time::Duration;
 
+use rusqlite::{Connection, OpenFlags};
 use thiserror::Error;
 use time::OffsetDateTime;
 
 use crate::audit::{self, AuditError};
 use crate::backup;
-use crate::config;
+use crate::config::{self, Config};
 use crate::drift;
 use crate::inflight;
+use crate::platform;
 
-const AUDIT_FILES: &[&str] = &[
-    audit::DB_NAME,
+const SIDECAR_FILES: &[&str] = &[
     "broker-audit.sqlite3-wal",
     "broker-audit.sqlite3-shm",
     "broker-audit.sqlite3-journal",
@@ -181,10 +193,66 @@ fn utc_stamp() -> String {
     )
 }
 
+/// Removes a staging directory on drop so early error returns leave nothing behind.
+struct DirCleanup {
+    path: Option<PathBuf>,
+}
+
+impl DirCleanup {
+    fn new(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    fn path(&self) -> &Path {
+        self.path.as_deref().expect("staging dir active")
+    }
+
+    fn disarm(&mut self) {
+        self.path = None;
+    }
+}
+
+impl Drop for DirCleanup {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take() {
+            let _ = fs::remove_dir_all(&path);
+        }
+    }
+}
+
+fn create_staging_dir(vault_canonical: &Path) -> Result<DirCleanup, RotateError> {
+    // SAFETY: geteuid has no preconditions.
+    let euid = unsafe { libc::geteuid() };
+    let parent = vault_canonical.parent().ok_or_else(|| {
+        RotateError::VaultInvalid("vault has no parent directory for staging".into())
+    })?;
+    check_protected_ancestors(parent, euid)?;
+
+    let vault_meta = fs::symlink_metadata(vault_canonical)?;
+    let nonce = uuid::Uuid::new_v4();
+    let dest = parent.join(format!(".sudo-secretspec-audit-rotate-{nonce}"));
+    with_private_umask(|| DirBuilder::new().mode(0o700).create(&dest))?;
+    let guard = DirCleanup::new(dest.clone());
+    fs::set_permissions(&dest, fs::Permissions::from_mode(0o700))?;
+
+    // Match the vault owner when running as root so `audit::init_fresh_ledger`
+    // creates the fresh ledger with the exact service ownership and mode.
+    if euid == 0 {
+        let c_path = CString::new(dest.as_os_str().as_encoded_bytes())
+            .map_err(|_| RotateError::VaultInvalid("invalid staging directory path".into()))?;
+        // SAFETY: `c_path` is a valid NUL-terminated path pointing to our newly created dir.
+        let rc = unsafe { libc::chown(c_path.as_ptr(), vault_meta.uid(), vault_meta.gid()) };
+        if rc != 0 {
+            return Err(RotateError::Io(io::Error::last_os_error()));
+        }
+    }
+    Ok(guard)
+}
+
 fn prepare_archive_dir(
     vault_canonical: &Path,
     requested: Option<&Path>,
-) -> Result<PathBuf, RotateError> {
+) -> Result<DirCleanup, RotateError> {
     // SAFETY: geteuid has no preconditions.
     let euid = unsafe { libc::geteuid() };
 
@@ -216,8 +284,9 @@ fn prepare_archive_dir(
                 dest.display()
             ))
         })?;
+        let guard = DirCleanup::new(dest.clone());
         fs::set_permissions(&dest, fs::Permissions::from_mode(0o700))?;
-        return Ok(dest);
+        return Ok(guard);
     }
 
     let parent = vault_canonical.parent().ok_or_else(|| {
@@ -234,8 +303,9 @@ fn prepare_archive_dir(
         let dest = parent.join(name);
         match with_private_umask(|| DirBuilder::new().mode(0o700).create(&dest)) {
             Ok(()) => {
+                let guard = DirCleanup::new(dest.clone());
                 fs::set_permissions(&dest, fs::Permissions::from_mode(0o700))?;
-                return Ok(dest);
+                return Ok(guard);
             }
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(e) => {
@@ -336,38 +406,134 @@ fn collect_and_lock_inflight(
     Ok(held)
 }
 
+/// Confirm no new entries appeared in `<vault>/.inflight` since our initial scan.
+fn verify_no_new_inflight_markers(
+    vault: &Path,
+    held_names: &BTreeSet<String>,
+) -> Result<(), RotateError> {
+    let dir = vault.join(inflight::DIR_NAME);
+    let entries = match fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(RotateError::Io(e)),
+    };
+    for entry in entries {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            return Err(RotateError::Busy(
+                "new in-flight entry appeared during rotation; retry when idle".into(),
+            ));
+        };
+        if !held_names.contains(name_str) {
+            return Err(RotateError::Busy(format!(
+                "new operation started during rotation (marker {name_str}); retry when idle"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn validate_audit_regular_file(
+    path: &Path,
+    expected_uid: Option<u32>,
+) -> Result<(u64, u64), RotateError> {
+    let meta = fs::symlink_metadata(path)?;
+    if meta.is_symlink() || !meta.is_file() {
+        return Err(RotateError::VaultInvalid(format!(
+            "audit file {} must be a regular file",
+            path.display()
+        )));
+    }
+    if meta.nlink() != 1 {
+        return Err(RotateError::VaultInvalid(format!(
+            "audit file {} has link count {} (hardlinks are refused)",
+            path.display(),
+            meta.nlink()
+        )));
+    }
+    if let Some(uid) = expected_uid
+        && meta.uid() != uid
+        && meta.uid() != 0
+    {
+        return Err(RotateError::VaultInvalid(format!(
+            "audit file {} has unexpected owner uid {}",
+            path.display(),
+            meta.uid()
+        )));
+    }
+    Ok((meta.dev(), meta.ino()))
+}
+
+fn copy_regular_file_exclusive(src: &Path, dst: &Path) -> Result<(), RotateError> {
+    let mut input = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(src)?;
+    let meta = input.metadata()?;
+    if !meta.is_file() || meta.nlink() != 1 {
+        return Err(RotateError::VaultInvalid(format!(
+            "refusing copy of non-regular or hardlinked file: {}",
+            src.display()
+        )));
+    }
+    let mut output = with_private_umask(|| {
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(dst)
+    })?;
+    io::copy(&mut input, &mut output)?;
+    output.sync_all()?;
+    Ok(())
+}
+
 fn move_regular_file(src: &Path, dst: &Path) -> Result<(), RotateError> {
     match fs::rename(src, dst) {
         Ok(()) => Ok(()),
         Err(e) if e.raw_os_error() == Some(libc::EXDEV) => {
-            let mut input = OpenOptions::new()
-                .read(true)
-                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-                .open(src)?;
-            let meta = input.metadata()?;
-            if !meta.is_file() || meta.nlink() != 1 {
-                return Err(RotateError::VaultInvalid(format!(
-                    "refusing cross-device move of non-regular or hardlinked file: {}",
-                    src.display()
-                )));
-            }
-            let mut output = with_private_umask(|| {
-                OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .mode(0o600)
-                    .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-                    .open(dst)
-            })?;
-            io::copy(&mut input, &mut output)?;
-            output.sync_all()?;
-            drop(output);
-            drop(input);
+            copy_regular_file_exclusive(src, dst)?;
             fs::remove_file(src)?;
             Ok(())
         }
         Err(e) => Err(RotateError::Io(e)),
     }
+}
+
+/// Open the existing ledger without blocking and take SQLite's `BEGIN EXCLUSIVE`
+/// lock on its inode so no concurrent broker can begin a transaction while we
+/// check `.inflight`, archive, and atomically swap in the replacement ledger.
+fn lock_existing_ledger_exclusive(
+    db_path: &Path,
+    expected_identity: (u64, u64),
+) -> Result<Connection, RotateError> {
+    let conn = Connection::open_with_flags(
+        db_path,
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(AuditError::from)?;
+
+    let after = fs::symlink_metadata(db_path)?;
+    if (after.dev(), after.ino()) != expected_identity {
+        return Err(RotateError::VaultInvalid(
+            "audit ledger was replaced while acquiring lock".into(),
+        ));
+    }
+
+    conn.busy_timeout(Duration::ZERO)
+        .map_err(AuditError::from)?;
+    conn.execute_batch("BEGIN EXCLUSIVE;").map_err(|err| {
+        if audit::is_busy(&err) {
+            RotateError::Busy(
+                "audit ledger is locked by an active reader or writer; retry when idle".into(),
+            )
+        } else {
+            RotateError::Audit(AuditError::from(err))
+        }
+    })?;
+    Ok(conn)
 }
 
 /// Rotate the audit ledger for the installed boundary (or named pool).
@@ -401,6 +567,22 @@ pub fn run_installed(
         ))
     })?;
 
+    run_with_config(
+        &cfg,
+        Some(service_uid),
+        Path::new(backup::CONFIG_PATH),
+        0,
+        options,
+    )
+}
+
+fn run_with_config(
+    cfg: &Config,
+    expected_uid: Option<u32>,
+    backup_config_path: &Path,
+    backup_config_uid: u32,
+    options: &RotateOptions,
+) -> Result<RotateReport, RotateError> {
     let resolved = fs::canonicalize(&cfg.vault).map_err(|e| {
         RotateError::VaultInvalid(format!("cannot resolve vault {}: {e}", cfg.vault.display()))
     })?;
@@ -413,21 +595,28 @@ pub fn run_installed(
         )));
     }
     if let Some(parent) = resolved.parent() {
-        check_protected_ancestors(parent, 0)?;
+        check_protected_ancestors(parent, backup_config_uid)?;
     }
 
-    backup::check_no_audit_anchor_for_vault(&cfg.vault_realpath)
-        .map_err(RotateError::BackupAnchor)?;
+    let store = (platform::host() == platform::Host::NixOs).then(|| Path::new("/nix/store"));
+    backup::check_no_audit_anchor_at(
+        backup_config_path,
+        &cfg.vault_realpath,
+        backup_config_uid,
+        store,
+    )
+    .map_err(RotateError::BackupAnchor)?;
 
-    rotate(&cfg.vault, Some(service_uid), options)
+    rotate(&cfg.vault, expected_uid, options)
 }
 
 /// Core vault audit-ledger rotation.
 ///
-/// Validates vault safety and active-writer absence before modifying anything,
-/// verifies protected vault files (`secrets.db`, `secretspec.toml`,
-/// `broker-history.sqlite3`) remain inode- and size-identical before and after,
-/// and initializes a verified empty `broker-audit.sqlite3`.
+/// Holds SQLite's `BEGIN EXCLUSIVE` lock on the existing `broker-audit.sqlite3`
+/// across `.inflight` checks, staging of a freshly verified ledger, archival
+/// copy, and atomic `rename()` replacement. Verifies protected vault files
+/// (`secrets.db`, `secretspec.toml`, `broker-history.sqlite3`) remain inode-
+/// and size-identical before and after rotation.
 pub fn rotate(
     vault: &Path,
     expected_uid: Option<u32>,
@@ -442,20 +631,33 @@ pub fn rotate(
     audit::check_protected_dir(vault, expected_uid)?;
     let vault_canonical = fs::canonicalize(vault)?;
 
-    // 1. Refuse if a live writer holds SQLite's RESERVED write lock.
+    // 1. Validate broker-audit.sqlite3 exists and is a regular, un-hardlinked file.
     let db_path = vault.join(audit::DB_NAME);
+    let db_identity = match fs::symlink_metadata(&db_path) {
+        Ok(_) => validate_audit_regular_file(&db_path, expected_uid)?,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            return Err(RotateError::LedgerMissing(db_path));
+        }
+        Err(e) => return Err(RotateError::Io(e)),
+    };
+
+    // 2. Check cross-process SQLite write-lock probe before opening SQLite.
     if let Some(pid) = audit::write_lock_holder(&db_path)? {
         return Err(RotateError::Busy(format!(
             "audit ledger is locked by active writer pid {pid}; retry when idle"
         )));
     }
 
-    // 2. Refuse if any live broker holds an .inflight lock; hold locks on all
-    //    unlocked markers so a racing process cannot adopt them mid-rotation.
-    let held_markers = collect_and_lock_inflight(vault, expected_uid)?;
+    // 3. Acquire SQLite's exclusive lock on the existing ledger and hold it
+    //    across the entire check, stage, archive, and atomic rename sequence.
+    let old_conn = lock_existing_ledger_exclusive(&db_path, db_identity)?;
 
-    // 3. Record identity of every protected file that exists before touching
-    //    anything.
+    // 4. While holding `BEGIN EXCLUSIVE`, refuse if any live broker holds an
+    //    .inflight lock; hold locks on all unlocked markers.
+    let held_markers = collect_and_lock_inflight(vault, expected_uid)?;
+    let held_marker_names: BTreeSet<String> = held_markers.iter().map(|m| m.name.clone()).collect();
+
+    // 5. Record identity of every protected file before touching anything.
     let mut protected_before = Vec::new();
     for &name in PROTECTED_FILES {
         let path = vault.join(name);
@@ -466,49 +668,28 @@ pub fn rotate(
         }
     }
 
-    // 4. Validate audit ledger and any existing SQLite sidecars before touching
-    //    anything (reject symlinks, non-regular files, and hardlinks).
-    let mut present_audit_files = Vec::new();
-    for &name in AUDIT_FILES {
+    // 6. Validate any existing SQLite sidecars before modifying anything.
+    let mut present_sidecars = Vec::new();
+    for &name in SIDECAR_FILES {
         let path = vault.join(name);
-        let meta = match fs::symlink_metadata(&path) {
-            Ok(meta) => meta,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                if name == audit::DB_NAME {
-                    return Err(RotateError::LedgerMissing(path));
-                }
-                continue;
+        match fs::symlink_metadata(&path) {
+            Ok(_) => {
+                validate_audit_regular_file(&path, expected_uid)?;
+                present_sidecars.push((name, path));
             }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(RotateError::Io(e)),
-        };
-        if meta.is_symlink() || !meta.is_file() {
-            return Err(RotateError::VaultInvalid(format!(
-                "audit file {} must be a regular file",
-                path.display()
-            )));
         }
-        if meta.nlink() != 1 {
-            return Err(RotateError::VaultInvalid(format!(
-                "audit file {} has link count {} (hardlinks are refused)",
-                path.display(),
-                meta.nlink()
-            )));
-        }
-        if let Some(uid) = expected_uid
-            && meta.uid() != uid
-            && meta.uid() != 0
-        {
-            return Err(RotateError::VaultInvalid(format!(
-                "audit file {} has unexpected owner uid {}",
-                path.display(),
-                meta.uid()
-            )));
-        }
-        present_audit_files.push((name, path));
     }
 
-    // 5. Prepare archive directory (only after every precondition passed).
-    let archive_dir = if options.discard {
+    // 7. Create a private same-filesystem staging directory and initialize +
+    //    verify the fresh empty ledger BEFORE altering the live vault.
+    let staging = create_staging_dir(&vault_canonical)?;
+    let staged_verified = audit::init_fresh_ledger(staging.path(), expected_uid)?;
+
+    // 8. If archiving, create the archive directory and copy the locked old
+    //    ledger (plus any sidecars) before swapping the live path.
+    let mut archive_guard = if options.discard {
         None
     } else {
         Some(prepare_archive_dir(
@@ -517,17 +698,54 @@ pub fn rotate(
         )?)
     };
 
-    // 6. Move or discard ONLY the validated audit files and unlocked markers.
-    let mut rotated_files = Vec::with_capacity(present_audit_files.len());
-    for (name, src) in &present_audit_files {
-        if let Some(dest_dir) = &archive_dir {
-            move_regular_file(src, &dest_dir.join(name))?;
-        } else {
-            fs::remove_file(src)?;
+    if let Some(archive) = &archive_guard {
+        let current = validate_audit_regular_file(&db_path, expected_uid)?;
+        if current != db_identity {
+            return Err(RotateError::VaultInvalid(
+                "audit ledger changed while preparing archive".into(),
+            ));
         }
-        rotated_files.push((*name).to_owned());
+        copy_regular_file_exclusive(&db_path, &archive.path().join(audit::DB_NAME))?;
+        for (name, src) in &present_sidecars {
+            copy_regular_file_exclusive(src, &archive.path().join(name))?;
+        }
     }
 
+    // 9. Final pre-swap gate while still holding `BEGIN EXCLUSIVE`: refuse if
+    //    any new .inflight marker appeared (meaning a broker started mid-staging).
+    verify_no_new_inflight_markers(vault, &held_marker_names)?;
+    let mut rotated_files = vec![audit::DB_NAME.to_owned()];
+    for &name in SIDECAR_FILES {
+        let path = vault.join(name);
+        match fs::symlink_metadata(&path) {
+            Ok(_) => {
+                validate_audit_regular_file(&path, expected_uid)?;
+                if let Some(archive) = &archive_guard
+                    && !archive.path().join(name).exists()
+                {
+                    copy_regular_file_exclusive(&path, &archive.path().join(name))?;
+                }
+                fs::remove_file(&path)?;
+                rotated_files.push(name.to_owned());
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(RotateError::Io(e)),
+        }
+    }
+
+    // 10. Atomically replace `<vault>/broker-audit.sqlite3` with the staged,
+    //     pre-verified fresh ledger while still holding `BEGIN EXCLUSIVE` on
+    //     the old inode.
+    fs::rename(staging.path().join(audit::DB_NAME), &db_path)?;
+
+    // The live ledger is now replaced; keep any archive directory on disk.
+    let archive_dir = archive_guard.as_mut().map(|g| {
+        let p = g.path().to_path_buf();
+        g.disarm();
+        p
+    });
+
+    // 11. Move or discard the held unlocked .inflight markers.
     let rotated_inflight_markers = held_markers.len();
     if let Some(dest_dir) = &archive_dir {
         if !held_markers.is_empty() {
@@ -545,19 +763,27 @@ pub fn rotate(
     }
     drop(held_markers);
 
-    // 7. Initialize and verify a fresh empty broker-audit.sqlite3.
-    let verified = audit::init_fresh_ledger(vault, expected_uid).map_err(|e| {
+    // Release the exclusive lock on the old unlinked/archived inode cleanly.
+    let _ = old_conn.execute_batch("ROLLBACK;");
+    drop(old_conn);
+    drop(staging);
+
+    // 12. Verify the live ledger post-swap; report archive/discard state clearly
+    //     if anything unexpected occurred.
+    let _live_verified = audit::verify_read_only(vault, expected_uid).map_err(|e| {
         if let Some(dest_dir) = &archive_dir {
             RotateError::VaultInvalid(format!(
-                "rotated old ledger to {}, but failed to initialize fresh ledger: {e}",
+                "old ledger was archived to {}, but post-rotation verification of the new ledger failed: {e}",
                 dest_dir.display()
             ))
         } else {
-            RotateError::Audit(e)
+            RotateError::VaultInvalid(format!(
+                "old ledger was discarded (--discard), and post-rotation verification of the new ledger failed: {e}"
+            ))
         }
     })?;
 
-    // 8. Verify every protected file stayed inode- and size-identical.
+    // 13. Verify every protected file stayed inode- and size-identical.
     let mut protected_files_verified = Vec::with_capacity(protected_before.len());
     for (name, expected_id) in protected_before {
         let actual_id = stat_regular_identity(&vault.join(name))?;
@@ -574,7 +800,7 @@ pub fn rotate(
         archive_dir,
         rotated_files,
         rotated_inflight_markers,
-        new_tip: verified.hash,
+        new_tip: staged_verified.hash,
         protected_files_verified,
     })
 }
@@ -582,6 +808,7 @@ pub fn rotate(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::audit::test_support::{Hold, ProcessLock, ThreadLock};
     use crate::audit::{AppendEventRequest, ClientFamily, Outcome};
 
     fn protected_fixture_dir() -> tempfile::TempDir {
@@ -621,18 +848,35 @@ mod tests {
         vault
     }
 
+    fn fixture_config(vault: &Path, vault_realpath: PathBuf) -> Config {
+        Config {
+            engine: PathBuf::from("/usr/local/bin/secretspec"),
+            audit_helper: PathBuf::from("/usr/local/libexec/sudo-secretspec"),
+            vault: vault.to_path_buf(),
+            vault_realpath,
+            declarations: None,
+            service_user: "_sudo_secretspec".into(),
+            service_group: "_sudo_secretspec".into(),
+            profile: "default".into(),
+            version: None,
+            adopted_vault: false,
+            pools: Default::default(),
+        }
+    }
+
     #[test]
     fn archives_audit_ledger_and_inflight_while_preserving_protected_files() {
         let tmp = protected_fixture_dir();
         let vault = setup_vault(tmp.path());
 
-        // Add a stale unlocked .inflight marker and a sidecar file.
+        // Add a stale unlocked .inflight marker and sidecar files.
         let inflight_dir = vault.join(inflight::DIR_NAME);
         fs::create_dir(&inflight_dir).unwrap();
         fs::set_permissions(&inflight_dir, fs::Permissions::from_mode(0o700)).unwrap();
         let stale_tx = uuid::Uuid::new_v4().to_string();
         fs::write(inflight_dir.join(&stale_tx), b"stale").unwrap();
         fs::write(vault.join("broker-audit.sqlite3-wal"), b"wal").unwrap();
+        fs::write(vault.join("broker-audit.sqlite3-journal"), b"journal").unwrap();
 
         let before_secrets = stat_regular_identity(&vault.join("secrets.db")).unwrap();
         let before_toml = stat_regular_identity(&vault.join("secretspec.toml")).unwrap();
@@ -649,6 +893,7 @@ mod tests {
         assert!(archive.join("broker-audit.sqlite3-wal").is_file());
         assert!(archive.join("inflight").join(&stale_tx).is_file());
         assert!(!vault.join("broker-audit.sqlite3-wal").exists());
+        assert!(!vault.join("broker-audit.sqlite3-journal").exists());
         assert!(!inflight_dir.join(&stale_tx).exists());
         assert_eq!(report.rotated_inflight_markers, 1);
         assert_eq!(report.new_tip, audit::ZERO_HASH);
@@ -656,6 +901,18 @@ mod tests {
             report.protected_files_verified,
             vec!["secrets.db", "secretspec.toml", "broker-history.sqlite3"]
         );
+
+        // No leftover staging directory next to the vault.
+        let staging_leftovers: Vec<_> = fs::read_dir(tmp.path())
+            .unwrap()
+            .flatten()
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with(".sudo-secretspec-audit-rotate-")
+            })
+            .collect();
+        assert!(staging_leftovers.is_empty(), "{staging_leftovers:?}");
 
         // Protected files must be byte- and inode-identical.
         assert_eq!(
@@ -794,6 +1051,36 @@ mod tests {
     }
 
     #[test]
+    fn refuses_while_sqlite_writer_or_reader_holds_lock() {
+        let tmp = protected_fixture_dir();
+        let vault = setup_vault(tmp.path());
+        let db = vault.join(audit::DB_NAME);
+
+        // In-process connection holding BEGIN IMMEDIATE (exercises BEGIN EXCLUSIVE).
+        let thread_lock = ThreadLock::hold(&db);
+        let err = rotate(&vault, None, &RotateOptions::default()).unwrap_err();
+        assert!(matches!(err, RotateError::Busy(_)), "{err}");
+        thread_lock.release();
+
+        // Separate process holding SQLite write lock (exercises write_lock_holder + BEGIN EXCLUSIVE).
+        let proc_write = ProcessLock::hold(&db, Hold::Write);
+        let err = rotate(&vault, None, &RotateOptions::default()).unwrap_err();
+        assert!(matches!(err, RotateError::Busy(_)), "{err}");
+        drop(proc_write);
+
+        // Separate process holding SQLite read lock (exercises BEGIN EXCLUSIVE).
+        let proc_read = ProcessLock::hold(&db, Hold::Read);
+        let err = rotate(&vault, None, &RotateOptions::default()).unwrap_err();
+        assert!(matches!(err, RotateError::Busy(_)), "{err}");
+        drop(proc_read);
+
+        // Original ledger stays intact across all three refusals; rotation succeeds once idle.
+        assert_eq!(audit::verify_read_only(&vault, None).unwrap().count, 1);
+        let report = rotate(&vault, None, &RotateOptions::default()).unwrap();
+        assert_eq!(report.new_tip, audit::ZERO_HASH);
+    }
+
+    #[test]
     fn refuses_hardlinked_or_symlinked_ledger() {
         let tmp = protected_fixture_dir();
         let vault = setup_vault(tmp.path());
@@ -833,5 +1120,88 @@ mod tests {
         assert!(validate_archive_dir_syntax(Path::new("/var/db/./arch")).is_err());
         assert!(validate_archive_dir_syntax(Path::new("/")).is_err());
         assert!(validate_archive_dir_syntax(Path::new("/var/db/audit-archive")).is_ok());
+    }
+
+    #[test]
+    fn run_installed_requires_root_when_unprivileged() {
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let err = run_installed(None, &RotateOptions::default()).unwrap_err();
+        assert!(matches!(err, RotateError::NotRoot), "{err}");
+    }
+
+    #[test]
+    fn run_with_config_enforces_realpath_ancestors_and_backup_anchor() {
+        let tmp = protected_fixture_dir();
+        let uid = unsafe { libc::geteuid() };
+        let vault = setup_vault(tmp.path());
+        let vault_real = fs::canonicalize(&vault).unwrap();
+        let backup_cfg = tmp.path().join("backup.json");
+
+        // 1. Mismatched vault_realpath is refused.
+        let wrong_real = fixture_config(&vault, tmp.path().join("other-vault"));
+        let err = run_with_config(
+            &wrong_real,
+            Some(uid),
+            &backup_cfg,
+            uid,
+            &RotateOptions::default(),
+        )
+        .unwrap_err();
+        assert!(matches!(err, RotateError::VaultInvalid(_)), "{err}");
+
+        // 2. Writable parent ancestor is refused.
+        let bad_parent = tmp.path().join("writable-parent");
+        fs::create_dir(&bad_parent).unwrap();
+        let nested_vault = setup_vault(&bad_parent);
+        let nested_real = fs::canonicalize(&nested_vault).unwrap();
+        fs::set_permissions(&bad_parent, fs::Permissions::from_mode(0o775)).unwrap();
+        let nested_cfg = fixture_config(&nested_vault, nested_real);
+        let err = run_with_config(
+            &nested_cfg,
+            Some(uid),
+            &backup_cfg,
+            uid,
+            &RotateOptions::default(),
+        )
+        .unwrap_err();
+        assert!(matches!(err, RotateError::ArchiveInvalid(_)), "{err}");
+        fs::set_permissions(&bad_parent, fs::Permissions::from_mode(0o700)).unwrap();
+
+        // 3. Configured backup audit_anchor for matching vault is refused.
+        fs::write(
+            &backup_cfg,
+            serde_json::json!({"vault": vault_real, "audit_anchor": "/var/db/anchor.json"})
+                .to_string(),
+        )
+        .unwrap();
+        fs::set_permissions(&backup_cfg, fs::Permissions::from_mode(0o600)).unwrap();
+        let good_cfg = fixture_config(&vault, vault_real);
+        let err = run_with_config(
+            &good_cfg,
+            Some(uid),
+            &backup_cfg,
+            uid,
+            &RotateOptions::default(),
+        )
+        .unwrap_err();
+        assert!(matches!(err, RotateError::BackupAnchor(_)), "{err}");
+
+        // 4. Clearing audit_anchor allows run_with_config to succeed.
+        fs::write(
+            &backup_cfg,
+            serde_json::json!({"vault": good_cfg.vault_realpath, "audit_anchor": null}).to_string(),
+        )
+        .unwrap();
+        let report = run_with_config(
+            &good_cfg,
+            Some(uid),
+            &backup_cfg,
+            uid,
+            &RotateOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(report.new_tip, audit::ZERO_HASH);
     }
 }

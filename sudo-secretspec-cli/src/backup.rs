@@ -152,7 +152,7 @@ pub fn check_no_audit_anchor_for_vault(vault_realpath: &Path) -> Result<(), Stri
     check_no_audit_anchor_at(Path::new(CONFIG_PATH), vault_realpath, 0, store)
 }
 
-fn check_no_audit_anchor_at(
+pub(crate) fn check_no_audit_anchor_at(
     config_path: &Path,
     vault_realpath: &Path,
     expected_uid: u32,
