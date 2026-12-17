@@ -67,11 +67,14 @@ authenticated host operator can instead start a fresh ledger chain with
 authenticated `sudo` (never granted via NOPASSWD sudoers), refuses while any
 broker write or `.inflight` lock is active or while `audit_anchor` is set for
 that vault, moves `broker-audit.sqlite3` (its SQLite sidecars, and unlocked
-`.inflight` markers) into a root-only archive directory — or removes them with
-`--discard` — and initializes a fresh empty ledger while leaving `secrets.db`,
-`secretspec.toml`, and `broker-history.sqlite3` untouched. After rotation,
-confirm with `sudo-secretspec audit-verify`, `sudo-secretspec doctor`, and
-`sudo-secretspec backup run`.
+`.inflight` markers) into a root-only archive directory beside the vault
+(`<vault-parent>/sudo-secretspec-audit-archive-<UTC-timestamp>` by default, or
+`--archive-dir`) — or removes them with `--discard` — and initializes a fresh
+empty ledger while leaving `secrets.db`, `secretspec.toml`, and
+`broker-history.sqlite3` untouched. On NixOS, where the broker skips the
+imperative vault directory lock, run `audit-rotate` while no new broker calls
+are being launched. After rotation, confirm with `sudo-secretspec audit-verify`,
+`sudo-secretspec doctor`, and `sudo-secretspec backup run`.
 
 Capture remembers its last audit verification (0.21.1-sudo.12+) in
 `audit-verified.json` in the state directory, readable by root only. A captured

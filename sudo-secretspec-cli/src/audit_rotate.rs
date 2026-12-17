@@ -929,6 +929,15 @@ mod tests {
         dir
     }
 
+    fn unlock_and_drop(file: File) {
+        // Explicit LOCK_UN clears the kernel flock on the shared open file
+        // description immediately even if a sibling test thread is between
+        // fork() and exec() (before O_CLOEXEC closes inherited fds; issue #68).
+        // SAFETY: `file` owns a valid open descriptor.
+        let _ = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) };
+        drop(file);
+    }
+
     fn setup_vault(root: &Path) -> PathBuf {
         let vault = root.join("vault");
         fs::create_dir(&vault).unwrap();
@@ -1318,7 +1327,7 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(err, RotateError::Busy(_)), "{err}");
-        drop(held_inst);
+        unlock_and_drop(held_inst);
 
         // 5. Configured backup audit_anchor for matching vault is refused.
         fs::write(
@@ -1362,23 +1371,30 @@ mod tests {
     #[test]
     fn refuses_while_vault_boundary_lock_is_held() {
         let tmp = protected_fixture_dir();
-        let vault = setup_vault(tmp.path());
+        let shared_root = tmp.path().join("shared-case");
+        let excl_root = tmp.path().join("excl-case");
+        fs::create_dir(&shared_root).unwrap();
+        fs::create_dir(&excl_root).unwrap();
+        fs::set_permissions(&shared_root, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(&excl_root, fs::Permissions::from_mode(0o700)).unwrap();
 
         // Shared lock simulates a running broker holding declarations::boundary_guard.
-        let shared = declarations::lock_directory(&vault, false).unwrap();
-        let err = rotate(&vault, None, &RotateOptions::default()).unwrap_err();
+        let shared_vault = setup_vault(&shared_root);
+        let shared = declarations::lock_directory(&shared_vault, false).unwrap();
+        let err = rotate(&shared_vault, None, &RotateOptions::default()).unwrap_err();
         assert!(matches!(err, RotateError::Busy(_)), "{err}");
-        drop(shared);
+        unlock_and_drop(shared);
 
         // Exclusive lock simulates amend-declarations / install / uninstall / rollback.
-        let exclusive = declarations::lock_directory(&vault, true).unwrap();
-        let err = rotate(&vault, None, &RotateOptions::default()).unwrap_err();
+        let excl_vault = setup_vault(&excl_root);
+        let exclusive = declarations::lock_directory(&excl_vault, true).unwrap();
+        let err = rotate(&excl_vault, None, &RotateOptions::default()).unwrap_err();
         assert!(matches!(err, RotateError::Busy(_)), "{err}");
-        drop(exclusive);
+        unlock_and_drop(exclusive);
 
         // Original ledger stayed untouched; rotation succeeds once lock is released.
-        assert_eq!(audit::verify_read_only(&vault, None).unwrap().count, 1);
-        let report = rotate(&vault, None, &RotateOptions::default()).unwrap();
+        assert_eq!(audit::verify_read_only(&excl_vault, None).unwrap().count, 1);
+        let report = rotate(&excl_vault, None, &RotateOptions::default()).unwrap();
         assert_eq!(report.new_tip, audit::ZERO_HASH);
     }
 
