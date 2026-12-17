@@ -5,14 +5,24 @@
 //! directory — or discards them with `--discard` — and atomically swaps in a
 //! freshly initialized empty ledger owned by the vault service identity.
 //!
-//! Concurrency safety: holds SQLite's `BEGIN EXCLUSIVE` lock on the existing
-//! `broker-audit.sqlite3` inode across `.inflight` inspection, staging of the
-//! fresh ledger, archival copying, a final pre-swap `.inflight` re-check, and
-//! atomic `rename()` of the fresh ledger over the live path. Because the fresh
-//! ledger is initialized and verified in a private staging directory on the
-//! same filesystem *before* `rename()`, there is never a gap where
-//! `broker-audit.sqlite3` is absent and no concurrently starting broker can
-//! split an attempt and its terminal event across the two chains.
+//! Concurrency safety: acquires the lifecycle installation lock (on imperative
+//! hosts), refuses while any declaration-amendment recovery journal is pending,
+//! takes an exclusive non-blocking `flock` on the vault directory itself (the
+//! same lock inode used by `declarations::boundary_guard` for the broker,
+//! `amend-declarations`, `install`, `uninstall`, and `rollback`), and holds
+//! SQLite's `BEGIN EXCLUSIVE` lock on the existing `broker-audit.sqlite3` inode
+//! across `.inflight` inspection, staging of the fresh ledger, archival copying
+//! (keeping the copy's source fd open until after lock release so POSIX
+//! `close()` cannot drop the `fcntl` lock), a final pre-swap `.inflight`
+//! re-check, atomic `rename()` of the fresh ledger over the live path, and
+//! `fsync()` of the vault directory.
+//!
+//! On imperative hosts (macOS and Debian/Ubuntu), the exclusive vault directory
+//! lock excludes every broker call and lifecycle command across the entire
+//! rotation. On NixOS, where the broker skips `boundary_guard`, the exclusive
+//! vault lock serializes concurrent rotations while SQLite `BEGIN EXCLUSIVE`
+//! and `.inflight` checks guard idle vaults; run `audit-rotate` on NixOS when
+//! no broker calls are being launched.
 //!
 //! Never reads or modifies `secrets.db`, `secretspec.toml`, or
 //! `broker-history.sqlite3`, and verifies their `(dev, ino, size)` identity
@@ -35,6 +45,7 @@ use time::OffsetDateTime;
 use crate::audit::{self, AuditError};
 use crate::backup;
 use crate::config::{self, Config};
+use crate::declarations;
 use crate::drift;
 use crate::inflight;
 use crate::platform;
@@ -556,11 +567,21 @@ fn lock_existing_ledger_exclusive(
     Ok(conn)
 }
 
+fn map_boundary_lock_err(err: io::Error) -> RotateError {
+    if err.kind() == io::ErrorKind::WouldBlock {
+        RotateError::Busy(err.to_string())
+    } else {
+        RotateError::VaultInvalid(err.to_string())
+    }
+}
+
 /// Rotate the audit ledger for the installed boundary (or named pool).
 ///
-/// Must run as root. Validates the installed configuration, service identity,
-/// protected vault ancestors, and absence of a conflicting backup
-/// `audit_anchor` before rotating.
+/// Must run as root. Acquires the lifecycle installation lock on imperative
+/// hosts, refuses if a declaration-amendment journal is pending, validates the
+/// installed configuration, service identity, protected vault ancestors, and
+/// absence of a conflicting backup `audit_anchor`, then rotates the vault
+/// ledger under an exclusive vault directory lock.
 pub fn run_installed(
     selector: Option<&str>,
     options: &RotateOptions,
@@ -578,6 +599,18 @@ pub fn run_installed(
         validate_archive_dir_syntax(dir)?;
     }
 
+    let _installation_guard = if platform::lifecycle_refusal_for(
+        platform::host(),
+        platform::BROKER_PATH,
+        "amend-declarations",
+    )
+    .is_none()
+    {
+        Some(declarations::installation_lock().map_err(map_boundary_lock_err)?)
+    } else {
+        None
+    };
+
     let (cfg, _) =
         config::installed_pool(selector).map_err(|e| RotateError::Config(e.to_string()))?;
     let service_uid = drift::uid_for_user(&cfg.service_user).ok_or_else(|| {
@@ -587,11 +620,14 @@ pub fn run_installed(
         ))
     })?;
 
+    let share = declarations::share_root();
     run_with_config(
         &cfg,
         Some(service_uid),
         Path::new(backup::CONFIG_PATH),
         0,
+        None,
+        &share,
         options,
     )
 }
@@ -601,8 +637,20 @@ fn run_with_config(
     expected_uid: Option<u32>,
     backup_config_path: &Path,
     backup_config_uid: u32,
+    installation_lock_path: Option<&Path>,
+    share_root: &Path,
     options: &RotateOptions,
 ) -> Result<RotateReport, RotateError> {
+    let _installation_guard = match installation_lock_path {
+        Some(lock_path) => Some(
+            declarations::lock_installation_file(lock_path, backup_config_uid)
+                .map_err(map_boundary_lock_err)?,
+        ),
+        None => None,
+    };
+
+    declarations::refuse_pending_in(share_root).map_err(map_boundary_lock_err)?;
+
     let resolved = fs::canonicalize(&cfg.vault).map_err(|e| {
         RotateError::VaultInvalid(format!("cannot resolve vault {}: {e}", cfg.vault.display()))
     })?;
@@ -627,19 +675,30 @@ fn run_with_config(
     )
     .map_err(RotateError::BackupAnchor)?;
 
-    rotate(&cfg.vault, expected_uid, options)
+    rotate_checked(&cfg.vault, expected_uid, Some(share_root), options)
 }
 
 /// Core vault audit-ledger rotation.
 ///
-/// Holds SQLite's `BEGIN EXCLUSIVE` lock on the existing `broker-audit.sqlite3`
-/// across `.inflight` checks, staging of a freshly verified ledger, archival
-/// copy, and atomic `rename()` replacement. Verifies protected vault files
-/// (`secrets.db`, `secretspec.toml`, `broker-history.sqlite3`) remain inode-
-/// and size-identical before and after rotation.
+/// Acquires an exclusive non-blocking `flock` on the vault directory (the same
+/// inode `declarations::boundary_guard` locks) and SQLite's `BEGIN EXCLUSIVE`
+/// lock on the existing `broker-audit.sqlite3` across `.inflight` checks,
+/// staging of a freshly verified ledger, archival copy, and atomic `rename()`
+/// replacement. Verifies protected vault files (`secrets.db`,
+/// `secretspec.toml`, `broker-history.sqlite3`) remain inode- and
+/// size-identical before and after rotation.
 pub fn rotate(
     vault: &Path,
     expected_uid: Option<u32>,
+    options: &RotateOptions,
+) -> Result<RotateReport, RotateError> {
+    rotate_checked(vault, expected_uid, None, options)
+}
+
+fn rotate_checked(
+    vault: &Path,
+    expected_uid: Option<u32>,
+    share_root: Option<&Path>,
     options: &RotateOptions,
 ) -> Result<RotateReport, RotateError> {
     if options.discard && options.archive_dir.is_some() {
@@ -650,6 +709,16 @@ pub fn rotate(
 
     audit::check_protected_dir(vault, expected_uid)?;
     let vault_canonical = fs::canonicalize(vault)?;
+
+    // 0. Take the exclusive vault directory lock (`declarations::lock_directory`)
+    //    so no broker call or lifecycle command (`amend-declarations`,
+    //    `install`, `uninstall`, `rollback`) can overlap rotation, and re-check
+    //    for a pending declaration-amendment journal while holding the lock.
+    let _vault_guard =
+        declarations::lock_directory(&vault_canonical, true).map_err(map_boundary_lock_err)?;
+    if let Some(share) = share_root {
+        declarations::refuse_pending_in(share).map_err(map_boundary_lock_err)?;
+    }
 
     // 1. Validate broker-audit.sqlite3 exists and is a regular, un-hardlinked file.
     let db_path = vault.join(audit::DB_NAME);
@@ -1176,6 +1245,8 @@ mod tests {
         let vault = setup_vault(tmp.path());
         let vault_real = fs::canonicalize(&vault).unwrap();
         let backup_cfg = tmp.path().join("backup.json");
+        let share_dir = tmp.path().join("share");
+        let inst_lock = tmp.path().join(".sudo-secretspec.lifecycle.lock");
 
         // 1. Mismatched vault_realpath is refused.
         let wrong_real = fixture_config(&vault, tmp.path().join("other-vault"));
@@ -1184,6 +1255,8 @@ mod tests {
             Some(uid),
             &backup_cfg,
             uid,
+            Some(&inst_lock),
+            &share_dir,
             &RotateOptions::default(),
         )
         .unwrap_err();
@@ -1201,13 +1274,53 @@ mod tests {
             Some(uid),
             &backup_cfg,
             uid,
+            Some(&inst_lock),
+            &share_dir,
             &RotateOptions::default(),
         )
         .unwrap_err();
         assert!(matches!(err, RotateError::ArchiveInvalid(_)), "{err}");
         fs::set_permissions(&bad_parent, fs::Permissions::from_mode(0o700)).unwrap();
 
-        // 3. Configured backup audit_anchor for matching vault is refused.
+        // 3. Pending declaration-amendment journal is refused.
+        let journal_dir = share_dir.join("sudo-secretspec");
+        fs::create_dir_all(&journal_dir).unwrap();
+        let journal_path = journal_dir.join(".declaration-amendment.json");
+        fs::write(&journal_path, b"{}").unwrap();
+        let good_cfg = fixture_config(&vault, vault_real.clone());
+        let err = run_with_config(
+            &good_cfg,
+            Some(uid),
+            &backup_cfg,
+            uid,
+            Some(&inst_lock),
+            &share_dir,
+            &RotateOptions::default(),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, RotateError::VaultInvalid(_))
+                && err.to_string().contains("declaration amendment pending"),
+            "{err}"
+        );
+        fs::remove_file(&journal_path).unwrap();
+
+        // 4. Held installation lifecycle lock is refused as busy.
+        let held_inst = declarations::lock_installation_file(&inst_lock, uid).unwrap();
+        let err = run_with_config(
+            &good_cfg,
+            Some(uid),
+            &backup_cfg,
+            uid,
+            Some(&inst_lock),
+            &share_dir,
+            &RotateOptions::default(),
+        )
+        .unwrap_err();
+        assert!(matches!(err, RotateError::Busy(_)), "{err}");
+        drop(held_inst);
+
+        // 5. Configured backup audit_anchor for matching vault is refused.
         fs::write(
             &backup_cfg,
             serde_json::json!({"vault": vault_real, "audit_anchor": "/var/db/anchor.json"})
@@ -1215,18 +1328,19 @@ mod tests {
         )
         .unwrap();
         fs::set_permissions(&backup_cfg, fs::Permissions::from_mode(0o600)).unwrap();
-        let good_cfg = fixture_config(&vault, vault_real);
         let err = run_with_config(
             &good_cfg,
             Some(uid),
             &backup_cfg,
             uid,
+            Some(&inst_lock),
+            &share_dir,
             &RotateOptions::default(),
         )
         .unwrap_err();
         assert!(matches!(err, RotateError::BackupAnchor(_)), "{err}");
 
-        // 4. Clearing audit_anchor allows run_with_config to succeed.
+        // 6. Clearing audit_anchor allows run_with_config to succeed.
         fs::write(
             &backup_cfg,
             serde_json::json!({"vault": good_cfg.vault_realpath, "audit_anchor": null}).to_string(),
@@ -1237,9 +1351,34 @@ mod tests {
             Some(uid),
             &backup_cfg,
             uid,
+            Some(&inst_lock),
+            &share_dir,
             &RotateOptions::default(),
         )
         .unwrap();
+        assert_eq!(report.new_tip, audit::ZERO_HASH);
+    }
+
+    #[test]
+    fn refuses_while_vault_boundary_lock_is_held() {
+        let tmp = protected_fixture_dir();
+        let vault = setup_vault(tmp.path());
+
+        // Shared lock simulates a running broker holding declarations::boundary_guard.
+        let shared = declarations::lock_directory(&vault, false).unwrap();
+        let err = rotate(&vault, None, &RotateOptions::default()).unwrap_err();
+        assert!(matches!(err, RotateError::Busy(_)), "{err}");
+        drop(shared);
+
+        // Exclusive lock simulates amend-declarations / install / uninstall / rollback.
+        let exclusive = declarations::lock_directory(&vault, true).unwrap();
+        let err = rotate(&vault, None, &RotateOptions::default()).unwrap_err();
+        assert!(matches!(err, RotateError::Busy(_)), "{err}");
+        drop(exclusive);
+
+        // Original ledger stayed untouched; rotation succeeds once lock is released.
+        assert_eq!(audit::verify_read_only(&vault, None).unwrap().count, 1);
+        let report = rotate(&vault, None, &RotateOptions::default()).unwrap();
         assert_eq!(report.new_tip, audit::ZERO_HASH);
     }
 

@@ -28,7 +28,7 @@ fn digest(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
-fn share_root() -> PathBuf {
+pub(crate) fn share_root() -> PathBuf {
     Path::new(platform::PREFIX).join("share")
 }
 
@@ -51,7 +51,11 @@ pub(crate) fn boundary_guard(
 }
 
 fn refuse_pending() -> io::Result<()> {
-    match fs::symlink_metadata(share_root().join("sudo-secretspec").join(JOURNAL)) {
+    refuse_pending_in(&share_root())
+}
+
+pub(crate) fn refuse_pending_in(share: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(share.join("sudo-secretspec").join(JOURNAL)) {
         Ok(_) => Err(denied(
             "declaration amendment pending; run authenticated amend-declarations --recover",
         )),
@@ -77,7 +81,7 @@ pub(crate) fn installation_lock() -> io::Result<File> {
     lock_installation_file(&parent.join(lock_name), 0)
 }
 
-fn lock_installation_file(path: &Path, root_uid: u32) -> io::Result<File> {
+pub(crate) fn lock_installation_file(path: &Path, root_uid: u32) -> io::Result<File> {
     let file = OpenOptions::new()
         .read(true)
         .write(true)
@@ -147,7 +151,7 @@ fn second_lock(vault: &Path, outgoing: Option<&File>) -> io::Result<Option<File>
     lock_directory(vault, true).map(Some)
 }
 
-fn lock_directory(dir: &Path, exclusive: bool) -> io::Result<File> {
+pub(crate) fn lock_directory(dir: &Path, exclusive: bool) -> io::Result<File> {
     let file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
