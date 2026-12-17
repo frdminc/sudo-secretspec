@@ -1313,6 +1313,10 @@ fn run_audit_rotate(
         },
     ) {
         Ok(report) => report,
+        Err(audit_rotate::RotateError::PostSwapFailure(msg)) => {
+            eprintln!("audit-rotate: live ledger was replaced, but post-rotation failed: {msg}");
+            std::process::exit(1);
+        }
         Err(e) => {
             eprintln!("audit-rotate denied: {e}");
             std::process::exit(2);

@@ -82,6 +82,8 @@ pub enum RotateError {
     ArchiveInvalid(String),
     #[error("audit ledger does not exist in vault: {}", .0.display())]
     LedgerMissing(PathBuf),
+    #[error("live ledger was replaced, but a post-rotation step failed: {0}")]
+    PostSwapFailure(String),
     #[error("audit ledger error: {0}")]
     Audit(#[from] AuditError),
     #[error("I/O error: {0}")]
@@ -465,7 +467,20 @@ fn validate_audit_regular_file(
     Ok((meta.dev(), meta.ino()))
 }
 
-fn copy_regular_file_exclusive(src: &Path, dst: &Path) -> Result<(), RotateError> {
+fn sync_dir(dir: &Path) -> io::Result<()> {
+    let handle = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(dir)?;
+    handle.sync_all()
+}
+
+/// Copy `src` to a brand-new `0600` file `dst`, returning the still-open source
+/// descriptor. Callers holding POSIX `fcntl` locks on `src`'s inode MUST keep
+/// the returned `File` alive until the lock is no longer needed: POSIX `close()`
+/// on any descriptor for the same inode releases all `fcntl` locks held by the
+/// process on that inode.
+fn copy_regular_file_exclusive_keep_src(src: &Path, dst: &Path) -> Result<File, RotateError> {
     let mut input = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
@@ -487,6 +502,11 @@ fn copy_regular_file_exclusive(src: &Path, dst: &Path) -> Result<(), RotateError
     })?;
     io::copy(&mut input, &mut output)?;
     output.sync_all()?;
+    Ok(input)
+}
+
+fn copy_regular_file_exclusive(src: &Path, dst: &Path) -> Result<(), RotateError> {
+    let _src = copy_regular_file_exclusive_keep_src(src, dst)?;
     Ok(())
 }
 
@@ -700,6 +720,10 @@ pub fn rotate(
         )?)
     };
 
+    // Keep any descriptor opened on `db_path` alive until after atomic rename
+    // and lock release: closing a second fd on the same inode would drop
+    // SQLite's POSIX `fcntl` EXCLUSIVE lock prematurely.
+    let mut locked_db_keepalive: Option<File> = None;
     if let Some(archive) = &archive_guard {
         let current = validate_audit_regular_file(&db_path, expected_uid)?;
         if current != db_identity {
@@ -707,10 +731,14 @@ pub fn rotate(
                 "audit ledger changed while preparing archive".into(),
             ));
         }
-        copy_regular_file_exclusive(&db_path, &archive.path().join(audit::DB_NAME))?;
+        locked_db_keepalive = Some(copy_regular_file_exclusive_keep_src(
+            &db_path,
+            &archive.path().join(audit::DB_NAME),
+        )?);
         for (name, src, _) in &present_sidecars {
             copy_regular_file_exclusive(src, &archive.path().join(name))?;
         }
+        sync_dir(archive.path())?;
     }
 
     // 9. Final pre-swap gate while still holding `BEGIN EXCLUSIVE`: refuse if
@@ -719,8 +747,9 @@ pub fn rotate(
 
     // 10. Atomically replace `<vault>/broker-audit.sqlite3` with the staged,
     //     pre-verified fresh ledger while still holding `BEGIN EXCLUSIVE` on
-    //     the old inode. Sidecars are only removed after rename succeeds so a
-    //     failed rename leaves the old ledger and any sidecars completely intact.
+    //     the old inode, then fsync the vault directory so the rename is
+    //     durable. Sidecars are only removed after rename succeeds so a failed
+    //     rename leaves the old ledger and any sidecars completely intact.
     fs::rename(staging.path().join(audit::DB_NAME), &db_path)?;
 
     // The live ledger is now replaced; keep any archive directory on disk.
@@ -729,17 +758,27 @@ pub fn rotate(
         g.disarm();
         p
     });
+    let outcome_note = match &archive_dir {
+        Some(dir) => format!("old ledger archived at {}", dir.display()),
+        None => "old ledger discarded (--discard)".to_owned(),
+    };
+    let post_swap_err = |step: &str, err: &dyn std::fmt::Display| {
+        RotateError::PostSwapFailure(format!("{step} ({outcome_note}): {err}"))
+    };
+
+    sync_dir(vault).map_err(|e| post_swap_err("fsync vault directory failed", &e))?;
 
     let mut rotated_files = vec![audit::DB_NAME.to_owned()];
     for (name, path, expected_id) in &present_sidecars {
         match fs::symlink_metadata(path) {
             Ok(meta) if (meta.dev(), meta.ino()) == *expected_id => {
-                fs::remove_file(path)?;
+                fs::remove_file(path)
+                    .map_err(|e| post_swap_err(&format!("removing old sidecar {name}"), &e))?;
                 rotated_files.push((*name).to_owned());
             }
             Ok(_) => {}
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(RotateError::Io(e)),
+            Err(e) => return Err(post_swap_err(&format!("inspecting sidecar {name}"), &e)),
         }
     }
 
@@ -748,46 +787,47 @@ pub fn rotate(
     if let Some(dest_dir) = &archive_dir {
         if !held_markers.is_empty() {
             let inflight_dest = dest_dir.join("inflight");
-            with_private_umask(|| DirBuilder::new().mode(0o700).create(&inflight_dest))?;
-            fs::set_permissions(&inflight_dest, fs::Permissions::from_mode(0o700))?;
+            with_private_umask(|| DirBuilder::new().mode(0o700).create(&inflight_dest))
+                .map_err(|e| post_swap_err("creating archive inflight directory", &e))?;
+            fs::set_permissions(&inflight_dest, fs::Permissions::from_mode(0o700))
+                .map_err(|e| post_swap_err("setting permissions on archive inflight dir", &e))?;
             for marker in &held_markers {
-                move_regular_file(&marker.path, &inflight_dest.join(&marker.name))?;
+                move_regular_file(&marker.path, &inflight_dest.join(&marker.name)).map_err(
+                    |e| post_swap_err(&format!("archiving inflight marker {}", marker.name), &e),
+                )?;
             }
+            let _ = sync_dir(&inflight_dest);
         }
+        let _ = sync_dir(dest_dir);
     } else {
         for marker in &held_markers {
-            fs::remove_file(&marker.path)?;
+            fs::remove_file(&marker.path).map_err(|e| {
+                post_swap_err(&format!("removing inflight marker {}", marker.name), &e)
+            })?;
         }
     }
     drop(held_markers);
 
-    // Release the exclusive lock on the old unlinked/archived inode cleanly.
+    // Release the exclusive lock on the old unlinked/archived inode cleanly
+    // before closing our copy keepalive descriptor.
     let _ = old_conn.execute_batch("ROLLBACK;");
     drop(old_conn);
+    drop(locked_db_keepalive);
     drop(staging);
 
     // 12. Verify the live ledger post-swap; report archive/discard state clearly
     //     if anything unexpected occurred.
-    let _live_verified = audit::verify_read_only(vault, expected_uid).map_err(|e| {
-        if let Some(dest_dir) = &archive_dir {
-            RotateError::VaultInvalid(format!(
-                "old ledger was archived to {}, but post-rotation verification of the new ledger failed: {e}",
-                dest_dir.display()
-            ))
-        } else {
-            RotateError::VaultInvalid(format!(
-                "old ledger was discarded (--discard), and post-rotation verification of the new ledger failed: {e}"
-            ))
-        }
-    })?;
+    let _live_verified = audit::verify_read_only(vault, expected_uid)
+        .map_err(|e| post_swap_err("post-rotation verification of new ledger failed", &e))?;
 
     // 13. Verify every protected file stayed inode- and size-identical.
     let mut protected_files_verified = Vec::with_capacity(protected_before.len());
     for (name, expected_id) in protected_before {
-        let actual_id = stat_regular_identity(&vault.join(name))?;
+        let actual_id = stat_regular_identity(&vault.join(name))
+            .map_err(|e| post_swap_err(&format!("re-statting protected file {name}"), &e))?;
         if actual_id != expected_id {
-            return Err(RotateError::VaultInvalid(format!(
-                "protected file {name} changed unexpectedly during rotation"
+            return Err(RotateError::PostSwapFailure(format!(
+                "protected file {name} changed unexpectedly during rotation ({outcome_note})"
             )));
         }
         protected_files_verified.push(name.to_owned());
@@ -1201,5 +1241,63 @@ mod tests {
         )
         .unwrap();
         assert_eq!(report.new_tip, audit::ZERO_HASH);
+    }
+
+    const PROBE_LOCK_DB: &str = "SUDO_SECRETSPEC_TEST_PROBE_ROTATE_LOCK_DB";
+
+    #[test]
+    fn probe_lock_child() {
+        let Ok(db) = std::env::var(PROBE_LOCK_DB) else {
+            return;
+        };
+        let holder = audit::write_lock_holder(Path::new(&db)).unwrap();
+        assert!(
+            holder.is_some(),
+            "expected parent process to still hold POSIX SQLite write lock"
+        );
+    }
+
+    #[test]
+    fn archive_copy_keepalive_preserves_sqlite_exclusive_lock_until_drop() {
+        let tmp = protected_fixture_dir();
+        let vault = setup_vault(tmp.path());
+        let db = vault.join(audit::DB_NAME);
+        let id = validate_audit_regular_file(&db, None).unwrap();
+
+        let conn = lock_existing_ledger_exclusive(&db, id).unwrap();
+        let copy_dst = tmp.path().join("archive-copy.sqlite3");
+        let keepalive = copy_regular_file_exclusive_keep_src(&db, &copy_dst).unwrap();
+
+        // Cross-process fcntl(F_GETLK) proof: POSIX close() has NOT been called
+        // on the copy's source descriptor, so the kernel still reports the
+        // parent's SQLite EXCLUSIVE/RESERVED lock as held.
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "audit_rotate::tests::probe_lock_child",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(PROBE_LOCK_DB, &db)
+            .status()
+            .unwrap();
+        assert!(
+            status.success(),
+            "child process must observe held POSIX lock after archive copy"
+        );
+
+        let _ = conn.execute_batch("ROLLBACK;");
+        drop(conn);
+        drop(keepalive);
+
+        // Once the lock and keepalive drop, another connection can write again.
+        let competing = Connection::open_with_flags(
+            &db,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .unwrap();
+        competing.busy_timeout(Duration::ZERO).unwrap();
+        competing.execute_batch("BEGIN IMMEDIATE;").unwrap();
+        competing.execute_batch("ROLLBACK;").unwrap();
     }
 }
