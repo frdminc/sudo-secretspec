@@ -239,6 +239,8 @@ pub mod passbolt;
 pub mod protonpass;
 #[cfg(feature = "scaleway")]
 pub mod scaleway;
+#[cfg(feature = "sqlite")]
+mod schema_plan;
 #[cfg(feature = "setec")]
 pub mod setec;
 #[cfg(feature = "sops")]

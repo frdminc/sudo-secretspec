@@ -1419,26 +1419,21 @@ fn execute(
                 );
                 return (2, vec![]);
             }
-            let conn = match rusqlite::Connection::open(&db_path) {
+            // Opened through the provider's shared write path rather than a
+            // bare `Connection::open`: the shared path applies registered
+            // schema hops and refuses an unsupported or newer-than-self store
+            // before any statement, so a skip-version upgrade never exposes an
+            // unmigrated `secrets.db` to a restoring verb. It also enables the
+            // per-connection `foreign_keys`/`secure_delete` pragmas this
+            // connection needs (its tombstone writes are what the REFERENCES
+            // clause and secure delete exist for).
+            let conn = match secretspec::open_history_store(&db_path) {
                 Ok(c) => c,
                 Err(e) => {
                     eprintln!("broker: cannot open secrets.db: {e}");
                     return (2, vec![]);
                 }
             };
-            // Foreign keys are per-connection and default off. The provider
-            // enables them on its own connections; this one writes the
-            // `destroyed_by` tombstones that the REFERENCES clause exists to
-            // constrain, so it has to enable them too or the constraint does not
-            // apply to the write that matters most.
-            // `secure_delete` is per-connection too, and off by default in the
-            // linked library. This connection is the one that runs `destroy`,
-            // so without it the verb whose entire purpose is to make a value
-            // unrecoverable left the plaintext sitting on a freed page.
-            if let Err(e) = conn.execute_batch("PRAGMA foreign_keys=ON;PRAGMA secure_delete=ON;") {
-                eprintln!("broker: cannot configure secret store connection: {e}");
-                return (2, vec![]);
-            }
 
             if op == "source-destroy" {
                 let name = match broker.name.as_deref() {
@@ -2527,6 +2522,7 @@ secrets = ["BETA"]
             service_group: "_sudosecretspec".into(),
             profile: "default".into(),
             version: None,
+            upgrade_contract: 0,
             adopted_vault: false,
             pools: Default::default(),
         };

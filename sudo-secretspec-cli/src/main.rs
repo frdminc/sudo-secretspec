@@ -171,6 +171,16 @@ enum Cmd {
         #[arg(long)]
         reason: String,
     },
+    /// Activate the boundary from the package already installed on this machine.
+    ///
+    /// Run the staged release's authenticated installer for the existing
+    /// boundary. On NixOS, change the module and rebuild instead.
+    ///
+    /// Activate the first release with this command from staged media:
+    ///   "$(brew --prefix sudo-secretspec)/libexec/sudo-secretspec" upgrade
+    ///   /usr/lib/sudo-secretspec/installer/libexec/sudo-secretspec upgrade
+    /// On subsequent releases, run `sudo-secretspec upgrade`.
+    Upgrade,
     /// Install or adopt the privileged boundary.
     ///
     /// Typical short form:
@@ -381,6 +391,7 @@ fn main() {
                 | Cmd::Doctor { .. }
                 | Cmd::AmendDeclarations { .. }
                 | Cmd::Install { .. }
+                | Cmd::Upgrade
                 | Cmd::Rollback { .. }
                 | Cmd::Uninstall { .. }
         )
@@ -492,6 +503,7 @@ fn main() {
             };
             println!("{message} Run template-check to verify exact bytes.");
         }
+        Cmd::Upgrade => run_upgrade(),
         Cmd::Install {
             declarations,
             dry_run,
@@ -824,6 +836,35 @@ fn detect_existing_vault() -> Option<sudo_secretspec_cli::install::ExistingVault
     })
 }
 
+fn run_upgrade() {
+    require_imperative_installer("upgrade");
+    if let Err(error) = sudo_secretspec_cli::upgrade::reexec_or_activate() {
+        eprintln!("sudo-secretspec: {error}");
+        std::process::exit(2);
+    }
+    if let Err(error) = sudo_secretspec_cli::install::preflight_media(None) {
+        eprintln!("upgrade denied: {error}");
+        std::process::exit(2);
+    }
+    if unsafe { libc::geteuid() } != 0 {
+        let status = authenticated_sudo().arg(self_exe()).arg("upgrade").status();
+        match status {
+            Ok(status) if status.success() => return,
+            Ok(status) => std::process::exit(status.code().unwrap_or(1)),
+            Err(error) => {
+                eprintln!("cannot elevate upgrade: {error}");
+                std::process::exit(2);
+            }
+        }
+    }
+    let mut req = sudo_secretspec_cli::install::InstallRequest::from_cli(None, false, true);
+    req.upgrade_guard = true;
+    if let Err(error) = sudo_secretspec_cli::install::run(req) {
+        eprintln!("upgrade denied: {error}");
+        std::process::exit(2);
+    }
+}
+
 fn run_install(
     mut req: sudo_secretspec_cli::install::InstallRequest,
     vault: Option<PathBuf>,
@@ -850,6 +891,20 @@ fn run_install(
         std::process::exit(2);
     }
 
+    // Before anything prompts: what the installed boundary recorded is what
+    // an upgrade keeps. The root-owned config carries the declarations file
+    // the boundary compares against, and resolve_declarations would otherwise
+    // look at the caller's working directory instead — detaching the tracked
+    // template on every upgrade that runs from anywhere else. An explicit
+    // --declarations still wins.
+    let detected = detect_existing_vault();
+    if let Some(existing) = detected.as_ref()
+        && req.declarations.is_none()
+        && existing.origin == sudo_secretspec_cli::install::VaultOrigin::InstalledConfig
+    {
+        req.declarations = existing.declarations.clone();
+    }
+
     req.declarations = match resolve_declarations(req.declarations.take(), non_interactive) {
         Ok(p) => p,
         Err(e) => {
@@ -858,7 +913,7 @@ fn run_install(
         }
     };
 
-    if let Some(existing) = detect_existing_vault()
+    if let Some(existing) = detected
         && vault.is_none()
     {
         // Adopting is the default only when the installed root-owned config
@@ -899,6 +954,14 @@ fn run_install(
             req.vault = existing.vault;
             req.service_user = existing.service_user;
             req.service_group = existing.service_group;
+            // An upgrade keeps the manifest profile the boundary serves from;
+            // silently resetting it to `default` would change which secrets
+            // resolve for every consumer. Explicit --profile still wins.
+            if profile.is_none() {
+                if let Some(recorded) = &existing.profile {
+                    req.profile = recorded.clone();
+                }
+            }
         }
     }
 
@@ -1115,7 +1178,7 @@ fn broker_hint(code: i32, broker_stderr: &str) -> Option<&'static str> {
     {
         return Some(
             "sudo-secretspec: the installed boundary predates this client (it rejects \
-             '--reason-sha256'); re-run `sudo-secretspec install`",
+             '--reason-sha256'); run `sudo-secretspec upgrade`",
         );
     }
     // SQLite's own words, which the broker passes through. The audit ledger
@@ -2097,10 +2160,13 @@ mod tests {
          <OPERATION>\n\nFor more information, try '--help'.\n";
 
     #[test]
-    fn an_older_broker_rejecting_the_digest_flag_gets_the_install_hint() {
+    fn an_older_broker_rejecting_the_digest_flag_gets_the_upgrade_hint() {
         let hint = broker_hint(2, OLD_BROKER_STDERR).expect("this is the case the hint is for");
-        assert!(hint.contains("sudo-secretspec install"), "{hint}");
+        assert!(hint.contains("sudo-secretspec upgrade"), "{hint}");
         assert!(hint.contains("predates"), "{hint}");
+        // The hint must not send the operator back to a plain install, which
+        // does not run from the package media and would self-source.
+        assert!(!hint.contains("sudo-secretspec install"), "{hint}");
     }
 
     #[test]

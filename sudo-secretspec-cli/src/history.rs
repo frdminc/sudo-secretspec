@@ -112,24 +112,60 @@ pub struct VerifyResult {
 // Schema
 // ---------------------------------------------------------------------------
 
+/// On-disk schema version of this ledger. Same contract as the audit ledger:
+/// the stamp happens in the store gate, transactionally and before any
+/// persistent PRAGMA; a mismatched legacy file and a newer-than-self stamp
+/// are refused.
+const SCHEMA_VERSION: i64 = 1;
+
+/// The manifest-history ledger's DDL, shared by the gate and `ensure_schema`.
+const SCHEMA_DDL: &str = "CREATE TABLE IF NOT EXISTS entries (\
+   sequence        INTEGER PRIMARY KEY AUTOINCREMENT,\
+   timestamp_ns    INTEGER NOT NULL,\
+   transaction_id  TEXT    NOT NULL,\
+   operation       TEXT    NOT NULL,\
+   manifest_blob   BLOB    NOT NULL,\
+   manifest_sha256 TEXT    NOT NULL,\
+   previous_hash   TEXT    NOT NULL,\
+   entry_hash      TEXT    NOT NULL UNIQUE\
+ ) STRICT;\
+ CREATE TABLE IF NOT EXISTS head (\
+   singleton  INTEGER PRIMARY KEY CHECK (singleton = 1),\
+   sequence   INTEGER NOT NULL,\
+   entry_hash TEXT    NOT NULL\
+ ) STRICT;";
+
+/// The manifest-history ledger's schema contract for
+/// [`crate::store_version::open_gate`].
+pub(crate) fn history_gate() -> crate::store_version::StoreGate {
+    crate::store_version::StoreGate {
+        store: "the manifest history ledger",
+        current: SCHEMA_VERSION,
+        ddl: SCHEMA_DDL,
+        probe_table: "entries",
+        required: &[
+            (
+                "entries",
+                &[
+                    "sequence",
+                    "timestamp_ns",
+                    "transaction_id",
+                    "operation",
+                    "manifest_blob",
+                    "manifest_sha256",
+                    "previous_hash",
+                    "entry_hash",
+                ],
+            ),
+            ("head", &["singleton", "sequence", "entry_hash"]),
+        ],
+    }
+}
+
 fn ensure_schema(conn: &Connection) -> Result<(), HistoryError> {
-    conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS entries (\
-           sequence        INTEGER PRIMARY KEY AUTOINCREMENT,\
-           timestamp_ns    INTEGER NOT NULL,\
-           transaction_id  TEXT    NOT NULL,\
-           operation       TEXT    NOT NULL,\
-           manifest_blob   BLOB    NOT NULL,\
-           manifest_sha256 TEXT    NOT NULL,\
-           previous_hash   TEXT    NOT NULL,\
-           entry_hash      TEXT    NOT NULL UNIQUE\
-         ) STRICT;\
-         CREATE TABLE IF NOT EXISTS head (\
-           singleton  INTEGER PRIMARY KEY CHECK (singleton = 1),\
-           sequence   INTEGER NOT NULL,\
-           entry_hash TEXT    NOT NULL\
-         ) STRICT;",
-    )?;
+    // Idempotent repair on top of the gate: the gate created or validated the
+    // schema before any of this ran.
+    conn.execute_batch(SCHEMA_DDL)?;
     Ok(())
 }
 

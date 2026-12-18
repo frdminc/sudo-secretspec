@@ -78,6 +78,16 @@ mod x509_identity;
 
 pub(crate) mod provider;
 
+/// The single write-capable opener for a vault's `secrets.db` outside the
+/// provider: the sudo-secretspec broker's history verbs (`source-restore`,
+/// `source-destroy`).
+///
+/// Re-exported because the broker must apply this crate's schema-hop
+/// migration and version refusals — never a bare `rusqlite::Connection::open`
+/// that bypasses the version contract on a store it is about to write.
+#[cfg(feature = "sqlite")]
+pub use provider::sqlite::open_history_store;
+
 // CLI module (feature-gated)
 #[cfg(feature = "cli")]
 pub mod cli;
