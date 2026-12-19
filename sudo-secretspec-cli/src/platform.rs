@@ -513,6 +513,45 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(feature = "test-boundary"))]
+    fn client_path_pins_production_paths() {
+        assert_eq!(client_path(Host::MacOs), "/usr/local/bin/sudo-secretspec");
+        assert_eq!(client_path(Host::Linux), "/usr/bin/sudo-secretspec");
+        assert_eq!(
+            client_path(Host::NixOs),
+            "/run/current-system/sw/bin/sudo-secretspec"
+        );
+        for host in [Host::MacOs, Host::Linux, Host::NixOs] {
+            assert!(
+                !client_path(host).contains("sudo-secretspec-test"),
+                "{host:?}: {}",
+                client_path(host)
+            );
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "test-boundary")]
+    fn client_path_relocates_imperative_hosts_to_test_prefix() {
+        let expected = "/opt/sudo-secretspec-test/bin/sudo-secretspec";
+        assert_eq!(client_path(Host::MacOs), expected);
+        assert_eq!(client_path(Host::Linux), expected);
+        assert_eq!(
+            std::path::Path::new(expected),
+            std::path::Path::new(PREFIX).join("bin/sudo-secretspec")
+        );
+        assert_ne!(client_path(Host::MacOs), MACOS_CLIENT_PATH);
+        assert_ne!(client_path(Host::Linux), LINUX_CLIENT_PATH);
+        assert_ne!(client_path(Host::MacOs), BROKER_PATH);
+        assert_ne!(client_path(Host::Linux), BROKER_PATH);
+        // NixOS is always declarative (no imperative test-boundary installer).
+        assert_eq!(
+            client_path(Host::NixOs),
+            "/run/current-system/sw/bin/sudo-secretspec"
+        );
+    }
+
+    #[test]
     fn each_layout_writes_only_into_its_own_directories() {
         use std::path::Path;
 
