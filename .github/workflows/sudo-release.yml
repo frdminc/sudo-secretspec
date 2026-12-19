@@ -268,6 +268,15 @@ jobs:
         run: |
           set -euo pipefail
           brew install --build-bottle --verbose "$TAP/sudo-secretspec"
+          # The test-boundary feature relocates the whole layout; a release
+          # bottle must not contain it. Feature unification could smuggle it in
+          # without the formula naming it, so check the built keg binaries
+          # before bottling.
+          keg="$(brew --prefix)/opt/sudo-secretspec"
+          for binary in "$keg/libexec/sudo-secretspec" "$keg/bin/secretspec"; do
+            test -f "$binary"
+            bash "$GITHUB_WORKSPACE/packaging/check-production-broker.sh" "$binary"
+          done
           brew test "$TAP/sudo-secretspec"
           mkdir "$RUNNER_TEMP/bottle"
           cd "$RUNNER_TEMP/bottle"

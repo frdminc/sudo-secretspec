@@ -2535,7 +2535,7 @@ service_group = "{group}"
         assert!(!has_extended_acl(Host::Linux, tmp.path()));
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", not(feature = "test-boundary")))]
     #[test]
     fn a_linux_config_yields_the_debian_layout_with_a_client_apart_from_the_broker() {
         // `Config::parse` checks the vault and service identity against the
@@ -2566,6 +2566,44 @@ service_group = "sudo-secretspec"
         assert_eq!(
             layout.sudoers,
             PathBuf::from("/etc/sudoers.d/sudo-secretspec")
+        );
+    }
+
+    #[cfg(all(target_os = "linux", feature = "test-boundary"))]
+    #[test]
+    fn a_linux_config_yields_the_test_boundary_layout_with_a_client_apart_from_the_broker() {
+        let tmp = tempdir().unwrap();
+        let path = tmp.path().join("sudo-secretspec.toml");
+        fs::write(
+            &path,
+            r#"
+engine = "/opt/sudo-secretspec-test/libexec/sudo-secretspec"
+audit_helper = "/opt/sudo-secretspec-test/libexec/sudo-secretspec"
+vault = "/opt/sudo-secretspec-test/sudo-secretspec"
+vault_realpath = "/opt/sudo-secretspec-test/sudo-secretspec"
+declarations = "/opt/sudo-secretspec-test/share/sudo-secretspec/secretspec.toml"
+service_user = "_sudo_secretspec_test"
+service_group = "_sudo_secretspec_test"
+"#,
+        )
+        .unwrap();
+        let layout = load_config_for_host(&path, Host::Linux).unwrap();
+        assert_eq!(
+            layout.client,
+            PathBuf::from("/opt/sudo-secretspec-test/bin/sudo-secretspec")
+        );
+        assert_eq!(
+            layout.broker,
+            PathBuf::from("/opt/sudo-secretspec-test/libexec/sudo-secretspec")
+        );
+        assert_ne!(layout.client, layout.broker);
+        assert_eq!(
+            layout.guidance,
+            PathBuf::from("/opt/sudo-secretspec-test/share/sudo-secretspec/AI-GUIDANCE.md")
+        );
+        assert_eq!(
+            layout.sudoers,
+            PathBuf::from("/etc/sudoers.d/sudo-secretspec-test")
         );
     }
 
