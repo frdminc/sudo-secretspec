@@ -114,6 +114,23 @@ jobs:
         if: runner.os == 'Windows'
         run: rustup toolchain install nightly --profile minimal
 
+      # The extension links the secretspec crate, whose default features include
+      # sqlite (rusqlite is not `bundled`). This runner has no pkg-config, so
+      # libsqlite3-sys needs the MSVC library from vcpkg.
+      - name: Install static SQLite (Windows)
+        if: matrix.target == 'x86_64-pc-windows-msvc'
+        shell: pwsh
+        run: |
+          # Link SQLite statically so the published extension DLL does not need
+          # a sqlite3.dll next to it. The static-md triplet keeps the dynamic C
+          # runtime that Rust's MSVC target uses.
+          vcpkg install sqlite3:x64-windows-static-md
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $prefix = Join-Path $env:VCPKG_INSTALLATION_ROOT "installed\x64-windows-static-md"
+          "SQLITE3_LIB_DIR=$prefix\lib" >> $env:GITHUB_ENV
+          "SQLITE3_INCLUDE_DIR=$prefix\include" >> $env:GITHUB_ENV
+          "SQLITE3_STATIC=1" >> $env:GITHUB_ENV
+
       # Keyed per target and PHP minor: ext-php-rs's build script generates
       # per-PHP-version bindings into the build dir. (The Windows rows build
       # on nightly, whose daily version bump naturally expires their cache.)
