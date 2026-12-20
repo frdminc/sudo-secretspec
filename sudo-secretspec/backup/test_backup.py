@@ -627,5 +627,50 @@ class EncryptionHistoryTests(CaptureTests):
             backup.restore(self.cfg, 'a' * 40, alias / 'vault')
 
 
+class SourceIdTests(unittest.TestCase):
+    VALID = ('a', '0', 'source-a', 'host_1.prod', 'a' * 64)
+    INVALID = ('', '.', '..', 'a..b', '.hidden', '-dash', '_under', 'trailing.',
+               'Upper', 'a/b', 'a\\b', 'a b', 'a\nb', 'a:b', 'a@b', 'a' * 65,
+               None, 123, True, ['source-a'])
+
+    def test_validate_source_id_accepts_strict_slugs_and_refuses_invalid_values(self):
+        for value in self.VALID:
+            with self.subTest(valid=value):
+                self.assertEqual(backup.validate_source_id(value), value)
+        for value in self.INVALID:
+            with (self.subTest(invalid=value),
+                  self.assertRaisesRegex(backup.BackupError, 'INVALID_SOURCE_ID')):
+                backup.validate_source_id(value)
+
+    def test_backup_validates_optional_source_id_and_keeps_health_private(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state = root / 'state'
+            vault = root / 'vault'
+            health = root / 'health.json'
+            base = {'vault': str(vault), 'state': str(state), 'health_file': str(health)}
+            instance = backup.Backup(base)
+            self.assertIsNone(instance.source_id)
+            named = backup.Backup({**base, 'source_id': 'host-a.prod_1'})
+            self.assertEqual(named.source_id, 'host-a.prod_1')
+            named.save_status(commit='a' * 40)
+            public = json.loads(health.read_text())
+            self.assertNotIn('source_id', public)
+            for value in self.INVALID:
+                with (self.subTest(invalid=value),
+                      self.assertRaisesRegex(backup.BackupError, 'INVALID_SOURCE_ID')):
+                    backup.Backup({**base, 'source_id': value})
+
+    def test_cli_refuses_invalid_source_id(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Path(tmp) / 'backup.json'
+            cfg.write_text(json.dumps({'vault': tmp, 'state': tmp, 'source_id': '../escape'}))
+            script = Path(backup.__file__)
+            result = subprocess.run([sys.executable, '-I', str(script), '--config', str(cfg), 'status'],
+                                    capture_output=True, text=True, check=False)
+            self.assertEqual(result.returncode, 1)
+            self.assertIn('INVALID_SOURCE_ID', result.stderr)
+
+
 if __name__ == '__main__':
     unittest.main()

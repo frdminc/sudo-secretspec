@@ -131,16 +131,28 @@ For a new setup with `--remote-user`, the installer records the alias's
 resolved hostname, port and host key alias for the root backup service.
 Use a directly reachable mirror.
 
+Use `--source-id SOURCE_ID` when two or more independent backup sources share
+one remote Unix mirror account (see
+[Multiple independent sources under one mirror account](#multiple-independent-sources-under-one-mirror-account)).
+`SOURCE_ID` must be a strict slug matching `[a-z0-9][a-z0-9._-]{0,63}` with no
+`..`, no leading dot/dash/underscore, and no trailing dot. Each source keeps its
+own recovery identity, bare repository, `git-only` forced-command wrapper, and
+`authorized_keys` binding under `~/.config/sudo-secretspec-backup/sources/<source-id>/`
+on the mirror account. Omitting `--source-id` preserves the existing
+single-source layout.
+
 ### Running the installer again (0.21.1-sudo.12+)
 
-Run it again with the same `--operator`, `--remote-host`, `--remote-repo` and
-`--remote-user` (if supplied) to
-upgrade the helpers. A rerun keeps the format, archive, mirror, recipient, SSH
-command and other settings in the protected configuration. It creates no keys,
-copies none to the mirror, changes nothing on the mirror or in the pinned host
-keys, and starts the service only with `--activate`. Before changing anything it
-reads the configured mirror with the installed key, and it refuses a different
-mirror, a different or newly added `--compact-archive`, other vault or state
+Run it again with the same `--operator`, `--remote-host`, `--remote-repo`,
+`--remote-user` (if supplied), and `--source-id` (if configured) to
+upgrade the helpers. A rerun keeps the format, archive, mirror, source ID,
+recipient, SSH command and other settings in the protected configuration. It
+creates no keys, copies none to the mirror, changes nothing on the mirror or in
+the pinned host keys, and starts the service only with `--activate`. Before
+changing anything it reads the configured mirror with the installed key, and it
+refuses a different mirror, a missing or changed `--source-id` (including
+adding `--source-id` to an existing legacy single-source configuration), a
+different or newly added `--compact-archive`, other vault or state
 directories, and a damaged configuration. After a migration, pass the compact
 mirror (`compact_remote`) as `--remote-repo`. Repair a changed host key or
 mirror access yourself before rerunning.
@@ -168,6 +180,135 @@ Installed macOS paths (0.21.1-sudo.6+):
 | Local encrypted history and private state | `/var/db/sudo-secretspec-backup/` |
 | Local recovery identity | `/var/root/.config/sudo-secretspec-backup/recovery.agekey` |
 | Public non-secret health summary | `/usr/local/var/run/sudo-secretspec-backup/status.json` |
+
+### Multiple independent sources under one mirror account
+
+By default (no `--source-id`), the mirror account reserves one recovery
+identity (`~/.config/sudo-secretspec-backup/recovery.agekey`) and one
+forced-command wrapper (`~/.config/sudo-secretspec-backup/git-only`). That
+works when each source has its own remote Unix account via `--remote-user`.
+
+When multiple independent hosts or vaults share a single mirror Unix account,
+give each source a unique `--source-id` and its own bare repository path:
+
+```bash
+# Source A
+sudo /usr/bin/python3 /usr/lib/sudo-secretspec/installer/share/sudo-secretspec/backup/install.py \
+  --operator YOUR_LOCAL_USER \
+  --remote-host YOUR_BACKUP_HOST \
+  --remote-user shared-backup \
+  --source-id host-a \
+  --remote-repo /srv/backups/host-a-compact.git \
+  --compact-archive /var/lib/sudo-secretspec-backup/compact \
+  --activate
+
+# Source B (same --remote-user, distinct --source-id and --remote-repo)
+sudo /usr/bin/python3 /usr/lib/sudo-secretspec/installer/share/sudo-secretspec/backup/install.py \
+  --operator YOUR_LOCAL_USER \
+  --remote-host YOUR_BACKUP_HOST \
+  --remote-user shared-backup \
+  --source-id host-b \
+  --remote-repo /srv/backups/host-b-compact.git \
+  --compact-archive /var/lib/sudo-secretspec-backup/compact \
+  --activate
+```
+
+Remote layout under the mirror account's `$HOME`:
+
+| Layout | Recovery identity | Forced-command wrapper | Repository metadata |
+|---|---|---|---|
+| Legacy single-source (no `--source-id`) | `~/.config/sudo-secretspec-backup/recovery.agekey` | `~/.config/sudo-secretspec-backup/git-only` | None (append-only Git config only) |
+| Namespaced (`--source-id <id>`) | `~/.config/sudo-secretspec-backup/sources/<id>/recovery.agekey` | `~/.config/sudo-secretspec-backup/sources/<id>/git-only` | `~/.config/sudo-secretspec-backup/sources/<id>/repository.json` and `sudo-secretspec.sourceid` in the bare repo |
+
+Isolation and compatibility guarantees:
+
+- **Per-key repository binding.** Each source's `authorized_keys` line uses
+  `restrict,command="<home>/.config/sudo-secretspec-backup/sources/<id>/git-only"`
+  and accepts only `git-receive-pack` and `git-upload-pack` for that source's
+  exact repository path. Requests naming another source's repository exit 126
+  with no output.
+- **No key or repository reuse.** Provisioning refuses to bind an SSH public
+  key that is already authorized with a different binding (including an
+  unrestricted key), refuses to bind a repository owned by another source (via
+  `sudo-secretspec.sourceid`, another source's `repository.json`, or the legacy
+  `git-only` wrapper), and refuses to repoint an existing `--source-id` to a
+  different repository.
+- **Append-only and per-source recovery verification.** Every source repository
+  sets `receive.denyDeletes=true`, `receive.denyNonFastForwards=true`,
+  `gc.auto=0`, `receive.autogc=false`, and `maintenance.auto=false`, and
+  initial provisioning runs the `age` decryption challenge against that
+  source's own remote `recovery.agekey`.
+- **Coexistence without touching legacy sources.** An existing single-source
+  host can remain on the legacy layout indefinitely while new sources join the
+  same Unix account with distinct `--source-id` values and separate
+  repositories. Adding a new namespaced source never modifies legacy
+  `recovery.agekey`, legacy `git-only`, or existing `authorized_keys` entries.
+- **Local configuration stays private.** When `--source-id` is configured, the
+  source host records `"source_id"` in its protected backup JSON config (and
+  `backup.py` validates it fails closed). The public `status.json` health file
+  does not expose `source_id`.
+
+#### Migrating a single-source host to `--source-id`
+
+You do not need to migrate an existing single-source host just to add another
+source with `--source-id`. If you want every source under the shared account to
+use the namespaced layout, migrate one source at a time while keeping a rollback
+copy:
+
+1. **Stop the source backup service and snapshot rollback state.**
+   On Linux stop `sudo-secretspec-backup.service` (on macOS boot out
+   `system/com.djbclark.sudo-secretspec-backup`). Save a root-only copy of the
+   local protected configuration (`/etc/sudo-secretspec-backup.json` or
+   `/usr/local/etc/sudo-secretspec-backup.json`) and, on the mirror account,
+   save a `0600` backup copy of `~/.ssh/authorized_keys`. Note the remote bare
+   repository path (`<repo>`) and its current `refs/heads/main` commit ID.
+2. **Stage the namespaced remote directory (keep legacy files for rollback).**
+   As the mirror account, with `umask 077`:
+   - Create `~/.config/sudo-secretspec-backup/sources/<id>` (`0700`).
+   - Copy `~/.config/sudo-secretspec-backup/recovery.agekey` to
+     `~/.config/sudo-secretspec-backup/sources/<id>/recovery.agekey` (`0600`)
+     and verify the two files match byte-for-byte.
+   - Write `~/.config/sudo-secretspec-backup/sources/<id>/repository.json`
+     (`0600`) containing:
+     `{"repo": "<repo>", "resolved_repo": "<realpath-of-repo>", "source_id": "<id>"}`.
+   - Copy `~/.config/sudo-secretspec-backup/git-only` to
+     `~/.config/sudo-secretspec-backup/sources/<id>/git-only` (`0700`) and
+     confirm it accepts only `git-receive-pack` and `git-upload-pack` for
+     `<repo>`.
+3. **Bind the repository and SSH key.**
+   As the mirror account:
+   - Run `git --git-dir "<repo>" config --local sudo-secretspec.sourceid "<id>"`
+     and confirm `receive.denyDeletes=true`, `receive.denyNonFastForwards=true`,
+     `gc.auto=0`, `receive.autogc=false`, and `maintenance.auto=false` remain set.
+   - Replace only this source's line in `~/.ssh/authorized_keys` so its forced
+     command points to
+     `restrict,command="<home>/.config/sudo-secretspec-backup/sources/<id>/git-only"`.
+     Leave all other `authorized_keys` lines untouched.
+4. **Update the source host configuration.**
+   Add `"source_id": "<id>"` to the local protected backup JSON config, leaving
+   `remote` / `compact_remote`, `compact_archive`, `identity`, `recipient`, and
+   `ssh_command` unchanged.
+5. **Verify before retiring legacy files.**
+   - Rerun `install.py` with the same flags plus `--source-id <id>` (and
+     `--activate` once ready); confirm it succeeds without changing remote keys
+     or mirror settings.
+   - Run `sudo-secretspec backup run` and `sudo-secretspec backup status`.
+   - Confirm cross-repository refusal: probe a different repository path over
+     SSH with this source's replication key and confirm exit status `126` with
+     no output.
+   - Verify an isolated restore from `<repo>` using
+     `sources/<id>/recovery.agekey`.
+6. **Retire legacy files (only after verification passes).**
+   Remove `~/.config/sudo-secretspec-backup/git-only` and
+   `~/.config/sudo-secretspec-backup/recovery.agekey` only if no other source
+   still relies on the legacy single-source layout.
+
+**Rollback.** If any check fails before step 6, stop the backup service,
+restore the saved `~/.ssh/authorized_keys` line pointing back to
+`~/.config/sudo-secretspec-backup/git-only`, run
+`git --git-dir "<repo>" config --local --unset sudo-secretspec.sourceid`,
+restore the saved local JSON config (without `source_id`), remove
+`~/.config/sudo-secretspec-backup/sources/<id>`, and restart the service.
 
 ## Linux setup
 

@@ -18,6 +18,7 @@ import marshal
 import mmap
 import os
 from pathlib import Path, PurePosixPath
+import re
 import resource
 import select
 import shutil
@@ -104,6 +105,16 @@ DEFAULT_AGE = ('/usr/libexec/sudo-secretspec-backup/age' if LINUX
 
 class BackupError(Exception):
     pass
+
+
+SOURCE_ID_RE = re.compile(r'[a-z0-9][a-z0-9._-]{0,63}')
+
+
+def validate_source_id(value):
+    if (not isinstance(value, str) or '..' in value or value.endswith('.')
+            or not SOURCE_ID_RE.fullmatch(value)):
+        raise BackupError('INVALID_SOURCE_ID')
+    return value
 
 
 def utc():
@@ -716,6 +727,7 @@ class Backup:
 
     def __init__(self, cfg):
         self.cfg = cfg
+        self.source_id = validate_source_id(cfg['source_id']) if 'source_id' in cfg else None
         self.state = Path(cfg['state'])
         secure_dir(self.state)
         self.compact = None
@@ -2577,6 +2589,8 @@ def main():
         signal.signal(sig, request_stop)
     try:
         cfg = json.loads(Path(args.config).read_text())
+        if 'source_id' in cfg:
+            validate_source_id(cfg['source_id'])
         if args.command == 'restore':
             print(json.dumps(restore_revision(cfg, args.revision, args.destination, repo=args.repo,
                                               archive=args.archive, tip=args.tip)))

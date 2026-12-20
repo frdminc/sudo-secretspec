@@ -207,6 +207,18 @@ def compact_destination(path, layout):
     return resolved
 
 
+SOURCE_ID_RE = re.compile(r'[a-z0-9][a-z0-9._-]{0,63}')
+
+
+def validate_source_id(value):
+    """Return a validated strict backup source slug, or raise RuntimeError."""
+    if (not isinstance(value, str) or '..' in value or value.endswith('.')
+            or not SOURCE_ID_RE.fullmatch(value)):
+        raise RuntimeError('source id must match [a-z0-9][a-z0-9._-]{0,63} without "..", '
+                           'leading dot/dash/underscore, or trailing dot')
+    return value
+
+
 def read_configuration(config):
     """The previous configuration, and whether it describes an installation.
 
@@ -222,11 +234,11 @@ def read_configuration(config):
     if not isinstance(prior, dict):
         raise RuntimeError('existing backup configuration is not a JSON object; repair it first')
     return prior, bool(prior.keys() & {'vault', 'state', 'identity', 'recipient', 'remote', 'ssh_command',
-                                       'compact_archive', 'compact_remote'})
+                                       'compact_archive', 'compact_remote', 'source_id'})
 
 
-def check_rerun(prior, layout, target, compact_archive):
-    """Accept only a rerun which keeps the installed method, paths and mirror.
+def check_rerun(prior, layout, target, compact_archive, source_id=None):
+    """Accept only a rerun which keeps the installed method, paths, source and mirror.
 
     Returns the active mirror. Nothing is changed here.
     """
@@ -234,6 +246,21 @@ def check_rerun(prior, layout, target, compact_archive):
         if prior.get(key, str(getattr(layout, key))) != str(getattr(layout, key)):
             raise RuntimeError('existing configuration uses a different %s directory; '
                                'the installer will not replace it' % key)
+    if 'source_id' in prior:
+        try:
+            configured_source = validate_source_id(prior['source_id'])
+        except RuntimeError:
+            raise RuntimeError('invalid source_id in existing configuration') from None
+        if source_id is None:
+            raise RuntimeError(
+                f'the configured source_id is {configured_source!r}; pass --source-id '
+                f'{configured_source} on rerun (a rerun never changes or drops source_id)')
+        if source_id != configured_source:
+            raise RuntimeError('the requested source_id differs from the configured source_id; '
+                               'a rerun never changes the source_id')
+    elif source_id is not None:
+        raise RuntimeError('existing configuration uses the legacy single-source layout; '
+                           'a rerun never changes source_id (follow the migration steps in BACKUPS.md)')
     audit_window = prior.get('audit_batch_seconds', 0)
     if type(audit_window) is not int or not 0 <= audit_window <= 300:
         raise RuntimeError('invalid audit_batch_seconds in existing configuration')
@@ -507,69 +534,254 @@ def verify_backup_health(path, since, attempts=180):
 
 
 REMOTE_SETUP = r'''
-import json,sys,os,pathlib,subprocess,shlex,stat
+import ast,errno,fcntl,json,sys,os,pathlib,re,subprocess,shlex,stat,tempfile
+SOURCE_ID_RE=re.compile(r'[a-z0-9][a-z0-9._-]{0,63}')
+def valid_source_id(value):
+    return (isinstance(value,str) and '..' not in value and not value.endswith('.')
+            and SOURCE_ID_RE.fullmatch(value) is not None)
+def git_quote(value):
+    return "'"+value.replace("'","'\\''").replace('!',"'\\!'")+"'"
+def auth_key_parts(entry):
+    s=entry.strip()
+    if not s or s.startswith('#'):
+        return None,None
+    def is_key_type(token):
+        return token.startswith(('ssh-','ecdsa-sha2-','sk-ssh-','sk-ecdsa-sha2-'))
+    first=s.split(None,1)[0]
+    if is_key_type(first):
+        parts=s.split()
+        return (None,(parts[0],parts[1])) if len(parts)>=2 else (None,None)
+    in_quote=False;escaped=False;j=0
+    while j<len(s):
+        ch=s[j]
+        if escaped: escaped=False
+        elif in_quote and ch=='\\': escaped=True
+        elif ch=='"': in_quote=not in_quote
+        elif not in_quote and ch.isspace(): break
+        j+=1
+    if in_quote: return None,None
+    rest=s[j:].split()
+    if len(rest)>=2 and is_key_type(rest[0]):
+        return s[:j],(rest[0],rest[1])
+    return None,None
+def legacy_wrapper_repo(wrapper):
+    if not wrapper.is_file() or wrapper.is_symlink():
+        return None
+    m=re.search(r'os\.execv\("/usr/bin/git", \["git",cmd\[4:\],(.+)\]\)\s*$',wrapper.read_text())
+    if not m: return None
+    try:
+        value=ast.literal_eval(m.group(1))
+    except (SyntaxError,ValueError):
+        return None
+    return value if isinstance(value,str) else None
+def write_atomic(path,text,mode):
+    if path.is_symlink(): raise SystemExit('refusing symlink destination')
+    fd,name=tempfile.mkstemp(prefix='.'+path.name+'.',dir=str(path.parent))
+    try:
+        with os.fdopen(fd,'w') as f:
+            f.write(text);f.flush();os.fsync(f.fileno())
+        os.chmod(name,mode)
+        os.replace(name,str(path))
+    finally:
+        if os.path.exists(name): os.unlink(name)
 d=json.load(sys.stdin)
 os.umask(0o077)
 home=pathlib.Path.home()
-if d.get('dedicated'):
-    # A compact mirror never shares or adopts a repository which holds history.
-    repo=pathlib.Path(d['repo'])
-    unused=not os.path.lexists(repo)
-    if not unused and repo.is_dir() and not repo.is_symlink():
-        r=subprocess.run(['/usr/bin/git','--git-dir',str(repo),'for-each-ref','--count=1'],
-                         stdout=subprocess.PIPE,stderr=subprocess.DEVNULL)
-        unused=r.returncode==0 and not r.stdout
-    if d.get('check_only'):
-        present=os.path.lexists(home/'.config/sudo-secretspec-backup/recovery.agekey')
-        print(json.dumps({'unused':unused,'recovery_key':present}));sys.exit(0)
-    if not unused: raise SystemExit('compact mirror must be a new or empty bare repository')
+source_id=d.get('source_id')
+if source_id is not None and not valid_source_id(source_id):
+    raise SystemExit('invalid source id')
+raw_repo=d.get('repo')
+if (not isinstance(raw_repo,str) or not raw_repo.startswith('/')
+        or any(c in raw_repo for c in '\0\r\n')
+        or '..' in pathlib.PurePosixPath(raw_repo).parts):
+    raise SystemExit('invalid repository path')
+repo=pathlib.Path(raw_repo)
 keys=home/'.config/sudo-secretspec-backup'
-for p in (home/'.config',keys):
-    if p.is_symlink(): raise SystemExit('key directory symlink refused')
+sources_dir=keys/'sources'
+source_dir=sources_dir/source_id if source_id is not None else keys
+ssh=home/'.ssh'
+auth=ssh/'authorized_keys'
+checked_dirs=(home/'.config',keys,sources_dir,source_dir) if source_id is not None else (home/'.config',keys)
+identity=source_dir/'recovery.agekey'
+meta_path=source_dir/'repository.json' if source_id is not None else None
+wrapper=source_dir/'git-only'
+lock_path=keys/'.provision.lock'
+def check_protected(path):
+    resolved=os.path.realpath(str(path))
+    for protected in (keys,ssh):
+        base=os.path.realpath(str(protected))
+        if resolved==base or resolved.startswith(base+os.sep):
+            raise SystemExit('repository must be separate from backup keys and SSH configuration')
+    return resolved
+def inspect_state():
+    if repo.is_symlink(): raise SystemExit('repository symlink refused')
+    for p in checked_dirs:
+        if p.is_symlink(): raise SystemExit('key directory symlink refused')
+    if ssh.is_symlink() or auth.is_symlink(): raise SystemExit('SSH symlink refused')
+    if lock_path.is_symlink(): raise SystemExit('refusing symlink provision lock')
+    resolved=check_protected(repo)
+    if identity.is_symlink() or wrapper.is_symlink() or (meta_path and meta_path.is_symlink()):
+        raise SystemExit('refusing symlink destination')
+    conflict=False
+    mismatch=False
+    if meta_path is not None and meta_path.exists():
+        try:
+            meta=json.loads(meta_path.read_text())
+        except ValueError:
+            raise SystemExit('invalid existing source metadata')
+        if not isinstance(meta,dict) or not isinstance(meta.get('resolved_repo'),str):
+            raise SystemExit('invalid existing source metadata')
+        if meta['resolved_repo']!=resolved:
+            mismatch=True
+    if sources_dir.is_dir():
+        for child in sources_dir.iterdir():
+            if child.is_symlink(): raise SystemExit('source directory symlink refused')
+            if not child.is_dir() or (source_id is not None and child.name==source_id):
+                continue
+            other_meta=child/'repository.json'
+            if other_meta.is_symlink(): raise SystemExit('source metadata symlink refused')
+            if other_meta.exists():
+                try:
+                    other=json.loads(other_meta.read_text())
+                except ValueError:
+                    raise SystemExit('invalid existing source metadata')
+                if not isinstance(other,dict) or not isinstance(other.get('resolved_repo'),str):
+                    raise SystemExit('invalid existing source metadata')
+                if other['resolved_repo']==resolved:
+                    conflict=True
+    legacy_repo=legacy_wrapper_repo(keys/'git-only')
+    if legacy_repo is not None:
+        legacy_resolved=os.path.realpath(legacy_repo)
+        if source_id is not None and legacy_resolved==resolved:
+            conflict=True
+        elif source_id is None and legacy_resolved!=resolved:
+            mismatch=True
+    if repo.is_dir() and (repo/'HEAD').is_file():
+        owner=subprocess.run(['/usr/bin/git','--git-dir',str(repo),'config','--local','--get',
+                              'sudo-secretspec.sourceid'],stdout=subprocess.PIPE,stderr=subprocess.DEVNULL)
+        if owner.returncode==0:
+            recorded=owner.stdout.decode().strip()
+            if source_id is None or recorded!=source_id:
+                conflict=True
+    is_unused=True
+    if d.get('dedicated'):
+        # A compact mirror never shares or adopts a repository which holds history.
+        is_unused=not os.path.lexists(repo)
+        if not is_unused and repo.is_dir() and not repo.is_symlink():
+            r=subprocess.run(['/usr/bin/git','--git-dir',str(repo),'for-each-ref','--count=1'],
+                             stdout=subprocess.PIPE,stderr=subprocess.DEVNULL)
+            is_unused=r.returncode==0 and not r.stdout
+        if conflict:
+            is_unused=False
+    return resolved,conflict,mismatch,is_unused
+repo_resolved,repo_conflict,source_repo_mismatch,unused=inspect_state()
+if d.get('check_only'):
+    result={'unused':unused,'recovery_key':os.path.lexists(identity)}
+    if repo_conflict: result['source_conflict']=True
+    if source_repo_mismatch: result['source_repo_mismatch']=True
+    print(json.dumps(result));sys.exit(0)
+if source_repo_mismatch:
+    raise SystemExit('existing source repository differs')
+if repo_conflict:
+    raise SystemExit('repository belongs to another backup source')
+if d.get('dedicated') and not unused:
+    raise SystemExit('compact mirror must be a new or empty bare repository')
+wrapper_str=str(wrapper)
+if any(c in wrapper_str for c in '"\r\n\\'):
+    raise SystemExit('unsafe wrapper path')
+ssh_public=d.get('ssh_public','')
+if not isinstance(ssh_public,str) or '\n' in ssh_public.strip() or '\r' in ssh_public.strip():
+    raise SystemExit('invalid SSH public key')
+ssh_public=ssh_public.strip()
+opts,new_key=auth_key_parts(ssh_public)
+if opts is not None or new_key is None or len(ssh_public.split())<2:
+    raise SystemExit('invalid SSH public key')
+options='restrict,command="'+wrapper_str+'"'
+line=options+' '+ssh_public+'\n'
 keys.mkdir(parents=True,exist_ok=True,mode=0o700)
 os.chmod(keys,0o700)
-identity=keys/'recovery.agekey'
-if identity.exists():
-    s=identity.lstat()
-    if not stat.S_ISREG(s.st_mode) or s.st_uid != os.getuid() or s.st_mode & 0o077:
-        raise SystemExit('unsafe existing recovery key')
-    if identity.read_text()!=d['recovery_key']: raise SystemExit('existing recovery key differs')
-else:
-    fd=os.open(identity,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600)
-    with os.fdopen(fd,'w') as f: f.write(d['recovery_key'])
-repo=pathlib.Path(d['repo'])
-if not repo.exists():
-    subprocess.run(['/usr/bin/git','init','--bare',str(repo)],check=True,stdout=subprocess.DEVNULL)
-if repo.is_symlink(): raise SystemExit('repository symlink refused')
-subprocess.run(['/usr/bin/git','--git-dir',str(repo),'symbolic-ref','HEAD','refs/heads/main'],check=True)
-os.chmod(repo,0o700)
-# receive-pack can detach maintenance outside the sender's process group.
-for k,v in [('receive.denyDeletes','true'),('receive.denyNonFastForwards','true'),
-            ('gc.auto','0'),('receive.autogc','false'),('maintenance.auto','false')]:
-    subprocess.run(['/usr/bin/git','--git-dir',str(repo),'config',k,v],check=True)
-wrapper=keys/'git-only'
-if wrapper.is_symlink(): raise SystemExit('wrapper symlink refused')
-# Accept exactly two encodings of each fixed command: Git always single-quotes
-# the path it sends, while shlex.join leaves a simple path bare. The path is
-# matched as configured in the remote URL. The received string is only a lookup key.
-def git_quote(value):
-    return "'"+value.replace("'","'\\''").replace('!',"'\\!'")+"'"
-allowed={}
-for verb in ('git-receive-pack','git-upload-pack'):
-    for encoded in (shlex.join([verb,d['repo']]),verb+' '+git_quote(d['repo'])):
-        allowed[encoded]=verb
-script='#!/usr/bin/python3\nimport os,sys\ncommands='+repr(allowed)+'\ncmd=commands.get(os.environ.get("SSH_ORIGINAL_COMMAND", ""))\nif not cmd: sys.exit(126)\nos.execv("/usr/bin/git", ["git",cmd[4:],'+repr(str(repo))+'])\n'
-wrapper.write_text(script);os.chmod(wrapper,0o700)
-ssh=home/'.ssh';ssh.mkdir(exist_ok=True,mode=0o700)
-auth=ssh/'authorized_keys'
-if ssh.is_symlink() or auth.is_symlink(): raise SystemExit('SSH symlink refused')
-line='restrict,command="'+str(wrapper)+'" '+d['ssh_public'].strip()+'\n'
-old=auth.read_text() if auth.exists() else ''
-if line.strip() not in old.splitlines():
-    with open(auth,'a') as f:
-        if old and not old.endswith('\n'):f.write('\n')
-        f.write(line)
-os.chmod(auth,0o600)
+if lock_path.is_symlink(): raise SystemExit('refusing symlink provision lock')
+try:
+    lock_fd=os.open(lock_path,os.O_RDWR|os.O_CREAT|os.O_NOFOLLOW,0o600)
+except OSError as exc:
+    if exc.errno==errno.ELOOP: raise SystemExit('refusing symlink provision lock')
+    raise
+locked=False
+try:
+    lock_stat=os.fstat(lock_fd)
+    if not stat.S_ISREG(lock_stat.st_mode) or lock_stat.st_uid!=os.getuid():
+        raise SystemExit('unsafe provision lock')
+    os.fchmod(lock_fd,0o600)
+    fcntl.flock(lock_fd,fcntl.LOCK_EX)
+    locked=True
+    repo_resolved,repo_conflict,source_repo_mismatch,unused=inspect_state()
+    if source_repo_mismatch:
+        raise SystemExit('existing source repository differs')
+    if repo_conflict:
+        raise SystemExit('repository belongs to another backup source')
+    if d.get('dedicated') and not unused:
+        raise SystemExit('compact mirror must be a new or empty bare repository')
+    old=auth.read_text() if auth.exists() else ''
+    key_already_bound=False
+    for existing_line in old.splitlines():
+        existing_options,existing_key=auth_key_parts(existing_line)
+        if existing_key==new_key:
+            if existing_options!=options:
+                raise SystemExit('SSH public key is already authorized with a different binding')
+            key_already_bound=True
+    if identity.exists():
+        s=identity.lstat()
+        if not stat.S_ISREG(s.st_mode) or s.st_uid != os.getuid() or s.st_mode & 0o077:
+            raise SystemExit('unsafe existing recovery key')
+        if identity.read_text()!=d['recovery_key']: raise SystemExit('existing recovery key differs')
+    if source_id is not None:
+        sources_dir.mkdir(parents=True,exist_ok=True,mode=0o700)
+        os.chmod(sources_dir,0o700)
+        source_dir.mkdir(parents=True,exist_ok=True,mode=0o700)
+        os.chmod(source_dir,0o700)
+    if not identity.exists():
+        fd=os.open(identity,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600)
+        with os.fdopen(fd,'w') as f: f.write(d['recovery_key'])
+    if not repo.exists():
+        subprocess.run(['/usr/bin/git','init','--bare',str(repo)],check=True,stdout=subprocess.DEVNULL)
+    if repo.is_symlink(): raise SystemExit('repository symlink refused')
+    repo_resolved=check_protected(repo)
+    if meta_path is not None and not meta_path.exists():
+        write_atomic(meta_path,json.dumps({'source_id':source_id,'repo':str(repo),
+                                           'resolved_repo':repo_resolved},sort_keys=True)+'\n',0o600)
+    subprocess.run(['/usr/bin/git','--git-dir',repo_resolved,'symbolic-ref','HEAD','refs/heads/main'],check=True)
+    os.chmod(repo_resolved,0o700)
+    # receive-pack can detach maintenance outside the sender's process group.
+    settings=[('receive.denyDeletes','true'),('receive.denyNonFastForwards','true'),
+              ('gc.auto','0'),('receive.autogc','false'),('maintenance.auto','false')]
+    if source_id is not None:
+        settings.append(('sudo-secretspec.sourceid',source_id))
+    for k,v in settings:
+        subprocess.run(['/usr/bin/git','--git-dir',repo_resolved,'config',k,v],check=True)
+    # Accept exactly two encodings of each fixed command: Git always single-quotes
+    # the path it sends, while shlex.join leaves a simple path bare. The path is
+    # matched as configured in the remote URL. The received string is only a lookup key.
+    allowed={}
+    for verb in ('git-receive-pack','git-upload-pack'):
+        for encoded in (shlex.join([verb,raw_repo]),verb+' '+git_quote(raw_repo)):
+            allowed[encoded]=verb
+    script='#!/usr/bin/python3\nimport os,sys\ncommands='+repr(allowed)+'\ncmd=commands.get(os.environ.get("SSH_ORIGINAL_COMMAND", ""))\nif not cmd: sys.exit(126)\nos.execv("/usr/bin/git", ["git",cmd[4:],'+repr(repo_resolved)+'])\n'
+    write_atomic(wrapper,script,0o700)
+    ssh.mkdir(exist_ok=True,mode=0o700)
+    os.chmod(ssh,0o700)
+    if not key_already_bound and line.strip() not in old.splitlines():
+        new_text=old
+        if old and not old.endswith('\n'):
+            new_text+='\n'
+        new_text+=line
+        write_atomic(auth,new_text,0o600)
+    elif auth.exists():
+        os.chmod(auth,0o600)
+finally:
+    try:
+        if locked: fcntl.flock(lock_fd,fcntl.LOCK_UN)
+    finally:
+        os.close(lock_fd)
 print(json.dumps({'identity':str(identity)}))
 '''
 
@@ -605,7 +817,8 @@ def resolved_mirror_options(ssh):
     return options, bootstrap_options
 
 
-def provision(user, prefix, state, keys, identity, repo, compact, ssh, remote_cmd, mirror_options):
+def provision(user, prefix, state, keys, identity, repo, compact, ssh, remote_cmd, mirror_options,
+              source_id=None):
     """First install only: create keys and the append-only mirror, and verify recovery.
 
     Returns the public recipient and the restricted SSH command used for replication.
@@ -615,9 +828,10 @@ def provision(user, prefix, state, keys, identity, repo, compact, ssh, remote_cm
     validate_key(identity)
     recipient = command([str(prefix / 'age-keygen'), '-y', str(identity)]).decode().strip()
     sshkey = keys / 'mirror_ed25519'
+    comment = 'sudo-secretspec-backup:' + source_id if source_id is not None else 'sudo-secretspec-backup'
     if not sshkey.exists():
         command(['/usr/bin/ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-f', str(sshkey),
-                 '-C', 'sudo-secretspec-backup'])
+                 '-C', comment])
     validate_key(sshkey)
     derived = command(['/usr/bin/ssh-keygen', '-y', '-f', str(sshkey)]).decode().split()
     if derived[:2] != Path(str(sshkey) + '.pub').read_text().split()[:2]:
@@ -626,6 +840,8 @@ def provision(user, prefix, state, keys, identity, repo, compact, ssh, remote_cm
                    ssh_public=Path(str(sshkey) + '.pub').read_text())
     if compact:
         payload['dedicated'] = True
+    if source_id is not None:
+        payload['source_id'] = source_id
     print('Configuring remote append-only repository and protected recovery key', flush=True)
     remote_info = json.loads(command(ssh + [remote_cmd], json.dumps(payload).encode()))
     # Verify the independently stored key by actually decrypting a challenge
@@ -664,6 +880,11 @@ def main(argv=None):
     p.add_argument('--remote-user',
                    help='SSH login for the mirror (default: --operator); setup stores the recovery key '
                         'and adds the restricted replication key under this account')
+    p.add_argument('--source-id',
+                   help='namespace this source under ~/.config/sudo-secretspec-backup/sources/<id>/ on '
+                        'the mirror account so multiple independent sources can share one --remote-user; '
+                        'strict [a-z0-9][a-z0-9._-]{0,63} slug without "..", leading dot/dash/underscore, '
+                        'or trailing dot')
     p.add_argument('--remote-repo', required=True)
     p.add_argument('--compact-archive', metavar='DIRECTORY',
                    help='(0.21.1-sudo.12+) recommended for a first install: keep compact backups in this '
@@ -687,8 +908,15 @@ def main(argv=None):
     remote_user = args.operator if args.remote_user is None else args.remote_user
     if not re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_.-]*', remote_user):
         p.error('remote user must be a login name')
-    if not args.remote_repo.startswith('/') or '\n' in args.remote_repo or '\r' in args.remote_repo:
-        p.error('remote repo must be an absolute single-line path')
+    if args.source_id is not None:
+        try:
+            validate_source_id(args.source_id)
+        except RuntimeError as exc:
+            p.error(str(exc))
+    if (not args.remote_repo.startswith('/') or '\0' in args.remote_repo
+            or '\n' in args.remote_repo or '\r' in args.remote_repo
+            or '..' in Path(args.remote_repo).parts):
+        p.error('remote repo must be an absolute single-line path without ".."')
     if os.geteuid() != 0:
         p.error('run this installer with sudo-ask')
     os.umask(0o077)
@@ -720,7 +948,7 @@ def main(argv=None):
         mirror_options, bootstrap_options = resolved_mirror_options(ssh)
         ssh = ssh[:-1] + bootstrap_options + [remote]
     if existing:
-        mirror = check_rerun(prior, layout, target, args.compact_archive)
+        mirror = check_rerun(prior, layout, target, args.compact_archive, args.source_id)
         verify_existing_mirror(prior.get('ssh_command'), mirror)
     elif args.compact_archive:
         if os.path.lexists(state / 'history') or os.path.lexists(state / 'status.json'):
@@ -730,19 +958,53 @@ def main(argv=None):
         if os.path.lexists(archive) and (not archive.is_dir() or archive.lstat().st_mode & 0o077
                                          or any(archive.iterdir())):
             raise RuntimeError('compact archive must not exist yet, or be an empty owner-only directory')
-        found = json.loads(command(ssh + [remote_cmd], json.dumps(
-            dict(repo=args.remote_repo, dedicated=True, check_only=True)).encode()))
+        check_payload = {'repo': args.remote_repo, 'dedicated': True, 'check_only': True}
+        if args.source_id is not None:
+            check_payload['source_id'] = args.source_id
+        found = json.loads(command(ssh + [remote_cmd], json.dumps(check_payload).encode()))
+        if found.get('source_repo_mismatch'):
+            if args.source_id is not None:
+                raise RuntimeError(
+                    f'source {args.source_id!r} is already bound to a different remote repository')
+            raise RuntimeError('the mirror account is already bound to a different remote repository')
+        if found.get('source_conflict'):
+            raise RuntimeError('the requested remote repository already belongs to another backup source')
         if not found.get('unused'):
             raise RuntimeError('compact mirror must be a new or empty bare repository')
         if found.get('recovery_key') and not identity.exists():
+            if args.source_id is not None:
+                raise RuntimeError(
+                    f'the mirror account already holds a recovery key for source {args.source_id!r} '
+                    'and this host has none; choose a unique --source-id or restore the matching '
+                    'local recovery identity')
             raise RuntimeError('the mirror account already holds a recovery key and this host has none; '
-                               'use --remote-user to select a dedicated account or restore the matching '
-                               'local recovery identity')
+                               'use --remote-user to select a dedicated account or --source-id to '
+                               'isolate this source, or restore the matching local recovery identity')
     else:
         status = state / 'status.json'
         if status.exists() and json.loads(status.read_text()).get('archive_format') == 'compact':
             raise RuntimeError('this host last wrote a compact archive; restore its configuration '
                                'instead of installing the full format over it')
+        check_payload = {'repo': args.remote_repo, 'check_only': True}
+        if args.source_id is not None:
+            check_payload['source_id'] = args.source_id
+        found = json.loads(command(ssh + [remote_cmd], json.dumps(check_payload).encode()))
+        if found.get('source_repo_mismatch'):
+            if args.source_id is not None:
+                raise RuntimeError(
+                    f'source {args.source_id!r} is already bound to a different remote repository')
+            raise RuntimeError('the mirror account is already bound to a different remote repository')
+        if found.get('source_conflict'):
+            raise RuntimeError('the requested remote repository already belongs to another backup source')
+        if found.get('recovery_key') and not identity.exists():
+            if args.source_id is not None:
+                raise RuntimeError(
+                    f'the mirror account already holds a recovery key for source {args.source_id!r} '
+                    'and this host has none; choose a unique --source-id or restore the matching '
+                    'local recovery identity')
+            raise RuntimeError('the mirror account already holds a recovery key and this host has none; '
+                               'use --remote-user to select a dedicated account or --source-id to '
+                               'isolate this source, or restore the matching local recovery identity')
     compact = 'compact_archive' in prior if existing else bool(args.compact_archive)
     for path in (prefix, state, keys):
         directory(path)
@@ -756,7 +1018,7 @@ def main(argv=None):
     write(prefix / 'age-keygen', Path(age_keygen).resolve().read_bytes(), 0o700)
     if not existing:
         recipient, ssh_command = provision(user, prefix, state, keys, identity, args.remote_repo,
-                                           compact, ssh, remote_cmd, mirror_options)
+                                           compact, ssh, remote_cmd, mirror_options, args.source_id)
     health_dir = layout.health.parent
     if not linux:
         directory(Path('/usr/local/var'), 0o755)
@@ -772,6 +1034,8 @@ def main(argv=None):
             '/usr/bin/osascript','-e','on run argv\ndisplay notification (item 1 of argv) with title "Vault backup"\nend run']
     if not existing:
         defaults.update(recipient=recipient, ssh_command=ssh_command)
+        if args.source_id is not None:
+            defaults['source_id'] = args.source_id
         if compact:
             defaults.update(compact_archive=os.path.normpath(args.compact_archive), compact_remote=target)
         else:
@@ -786,6 +1050,8 @@ def main(argv=None):
     write(config, (json.dumps(cfg, indent=2) + '\n').encode())
     summary = {'installed': True, 'activated': args.activate, 'remote_key_decryption_verified': not existing,
                'existing_installation': existing, 'format': 'compact' if compact else 'full'}
+    if args.source_id is not None or 'source_id' in prior:
+        summary['source_id'] = prior.get('source_id', args.source_id)
     if linux:
         install_systemd(args.activate)
         if args.enable_observer:
