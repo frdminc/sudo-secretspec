@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- Add a mediated metadata-only `sudo-secretspec history [NAME] [--json] [--limit N]`
+  command (0.21.1-sudo.18+) to list declaration history snapshots or per-secret
+  revisions without exposing secret values, manifest bytes, or digests.
 - Add an authenticated root-only `sudo-secretspec audit-rotate` command
   (0.21.1-sudo.18+) to start a fresh audit ledger chain without touching
   stored secrets, declarations, or declaration history. It refuses while any

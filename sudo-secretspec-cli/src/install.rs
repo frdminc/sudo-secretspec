@@ -1251,6 +1251,7 @@ pub const BROKER_VERBS: &[&str] = &[
     "source-schema",
     "source-export-declarations",
     "source-restore",
+    "history",
 ];
 
 /// The operator's NOPASSWD grant lines for the mediated broker operations, for
@@ -2348,6 +2349,7 @@ mod tests {
              dann ALL=(sudo-secretspec) NOPASSWD: {broker} __broker source-schema *\n\
              dann ALL=(sudo-secretspec) NOPASSWD: {broker} __broker source-export-declarations *\n\
              dann ALL=(sudo-secretspec) NOPASSWD: {broker} __broker source-restore *\n\
+             dann ALL=(sudo-secretspec) NOPASSWD: {broker} __broker history *\n\
              dann ALL=(sudo-secretspec) NOPASSWD: {broker} __broker audit-verify --client-version {VERSION}\n\
              dann ALL=(sudo-secretspec) NOPASSWD: {broker} __broker audit-verify\n",
             broker = platform::BROKER_PATH,
@@ -2356,6 +2358,37 @@ mod tests {
             nixos_sudoers_text("dann", "sudo-secretspec").unwrap(),
             expected
         );
+    }
+
+    #[test]
+    fn policy_grants_history_nopasswd_without_exposing_lifecycle() {
+        let macos = sudoers_text("dann", "_svc");
+        let linux = linux_sudoers_text("dann", "sudo-secretspec").unwrap();
+        let nixos = nixos_sudoers_text("dann", "sudo-secretspec").unwrap();
+        let pooled = named_pool_grants("dann", "_blue", "blue").unwrap();
+
+        assert!(macos.contains(&format!(
+            "dann ALL=(_svc) NOPASSWD: {PREFIX}/libexec/sudo-secretspec __broker history *\n"
+        )));
+        assert!(linux.contains(&format!(
+            "dann ALL=(sudo-secretspec) NOPASSWD: {} __broker history *\n",
+            platform::DEFAULT_BROKER_PATH
+        )));
+        assert!(nixos.contains(&format!(
+            "dann ALL=(sudo-secretspec) NOPASSWD: {} __broker history *\n",
+            platform::BROKER_PATH
+        )));
+        assert!(pooled.contains(&format!(
+            "dann ALL=(_blue) NOPASSWD: {} __broker history --pool blue *\n",
+            platform::BROKER_PATH
+        )));
+
+        for policy in [&macos, &linux, &nixos, &pooled] {
+            assert!(!policy.contains("NOPASSWD: ALL"), "{policy}");
+            for absent in ["audit-rotate", "source-restore-force", "source-destroy"] {
+                assert!(!policy.contains(absent), "{absent} leaked into:\n{policy}");
+            }
+        }
     }
 
     #[test]

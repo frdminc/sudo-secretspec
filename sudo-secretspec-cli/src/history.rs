@@ -12,6 +12,8 @@ use std::path::Path;
 use std::time::Duration;
 
 use rusqlite::{Connection, OptionalExtension};
+use serde::Serialize;
+use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 use crate::audit::{self, AuditError, VerifyMode, ZERO_HASH, sha256_hex};
 
@@ -20,6 +22,9 @@ use crate::audit::{self, AuditError, VerifyMode, ZERO_HASH, sha256_hex};
 // ---------------------------------------------------------------------------
 
 pub const DB_NAME: &str = "broker-history.sqlite3";
+
+const SECRET_DB_NAME: &str = "secrets.db";
+const SECRET_HISTORY_SCHEMA_VERSION: i64 = 2;
 
 const MAX_CAPTURE_BYTES: usize = 16 * 1024 * 1024;
 
@@ -100,6 +105,31 @@ pub struct EntrySummary {
     pub timestamp_ns: i64,
     pub transaction: uuid::Uuid,
     pub operation: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RevisionStatus {
+    Restorable,
+    Destroyed,
+}
+
+/// Metadata summary for one captured revision of a secret in `secrets.db`.
+///
+/// Carries no secret bytes, no `blob_id`, and no `value_sha256` by
+/// construction: hashes of low-entropy secrets act as equality/guessing
+/// oracles, so only non-secret revision metadata crosses this type.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SecretRevisionSummary {
+    pub sequence: i64,
+    pub timestamp_ns: i64,
+    pub timestamp: String,
+    pub name: String,
+    pub item: String,
+    pub operation: String,
+    pub status: RevisionStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub destroyed_by: Option<i64>,
 }
 
 #[derive(Debug, Clone)]
@@ -325,13 +355,38 @@ pub fn verify_read_only(
     verify_with(directory, expected_uid, VerifyMode::ReadOnly)
 }
 
+fn store_present(
+    directory: &Path,
+    db_name: &str,
+    expected_uid: Option<u32>,
+) -> Result<bool, HistoryError> {
+    audit::require_protected_dir(directory, expected_uid)?;
+    let db_path = directory.join(db_name);
+    match std::fs::symlink_metadata(&db_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(HistoryError::Denied("ledger is a symlink".into()));
+            }
+            if !meta.file_type().is_file() {
+                return Err(HistoryError::Denied(
+                    "ledger path must be a regular file".into(),
+                ));
+            }
+            Ok(true)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(HistoryError::Denied(format!(
+            "cannot inspect {db_name}: {error}"
+        ))),
+    }
+}
+
 fn verify_with(
     directory: &Path,
     expected_uid: Option<u32>,
     mode: VerifyMode,
 ) -> Result<VerifyResult, HistoryError> {
-    if !directory.join(DB_NAME).exists() {
-        audit::require_protected_dir(directory, expected_uid)?;
+    if !store_present(directory, DB_NAME, expected_uid)? {
         return Ok(VerifyResult {
             entries: 0,
             hash: ZERO_HASH.into(),
@@ -389,8 +444,7 @@ pub fn list(
     directory: &Path,
     expected_uid: Option<u32>,
 ) -> Result<Vec<EntrySummary>, HistoryError> {
-    if !directory.join(DB_NAME).exists() {
-        audit::require_protected_dir(directory, expected_uid)?;
+    if !store_present(directory, DB_NAME, expected_uid)? {
         return Ok(Vec::new());
     }
 
@@ -433,6 +487,352 @@ pub fn list(
             Err(e)
         }
     }
+}
+
+/// True for a secret name accepted by the broker (`^[A-Z][A-Z0-9_]*$`).
+#[must_use]
+pub fn is_valid_secret_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    if bytes.is_empty() || !bytes[0].is_ascii_uppercase() {
+        return false;
+    }
+    bytes
+        .iter()
+        .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || *b == b'_')
+}
+
+/// Keep at most the `limit` most recent entries, preserving ascending order.
+#[must_use]
+pub fn apply_limit<T>(mut entries: Vec<T>, limit: Option<usize>) -> Vec<T> {
+    if let Some(limit) = limit {
+        let drop_count = entries.len().saturating_sub(limit);
+        entries.drain(..drop_count);
+    }
+    entries
+}
+
+fn bare_secret_name(item: &str) -> &str {
+    item.rsplit('/').next().unwrap_or(item)
+}
+
+fn format_timestamp_ns(timestamp_ns: i64) -> String {
+    OffsetDateTime::from_unix_timestamp_nanos(i128::from(timestamp_ns))
+        .ok()
+        .and_then(|dt| dt.format(&Rfc3339).ok())
+        .unwrap_or_else(|| timestamp_ns.to_string())
+}
+
+fn table_exists(conn: &Connection, table: &str) -> Result<bool, HistoryError> {
+    let found: Option<i64> = conn
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1",
+            rusqlite::params![table],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(found.is_some())
+}
+
+fn secret_entry_hash(
+    previous_hash: &str,
+    sequence: i64,
+    timestamp_ns: i64,
+    operation: &str,
+    values: &[(String, String)],
+) -> String {
+    let mut map = BTreeMap::new();
+    map.insert(
+        "operation",
+        serde_json::Value::String(operation.to_string()),
+    );
+    map.insert(
+        "previous_hash",
+        serde_json::Value::String(previous_hash.to_string()),
+    );
+    map.insert("sequence", serde_json::Value::Number(sequence.into()));
+    map.insert(
+        "timestamp_ns",
+        serde_json::Value::Number(timestamp_ns.into()),
+    );
+    let values_json = values
+        .iter()
+        .map(|(item, value_sha256)| {
+            let mut pair = serde_json::Map::new();
+            pair.insert("item".into(), serde_json::Value::String(item.clone()));
+            pair.insert(
+                "value_sha256".into(),
+                serde_json::Value::String(value_sha256.clone()),
+            );
+            serde_json::Value::Object(pair)
+        })
+        .collect();
+    map.insert("values", serde_json::Value::Array(values_json));
+    let canonical = serde_json::to_string(&map).unwrap();
+    sha256_hex(format!("{previous_hash}\n{canonical}").as_bytes())
+}
+
+fn verify_secret_history_chain(conn: &Connection) -> Result<(), HistoryError> {
+    let schema_version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+
+    let mut entries_stmt = conn.prepare(
+        "SELECT sequence, timestamp_ns, operation, previous_hash, entry_hash \
+         FROM entries ORDER BY sequence",
+    )?;
+    let stored: Vec<(i64, i64, String, String, String)> = entries_stmt
+        .query_map([], |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+            ))
+        })?
+        .collect::<Result<_, _>>()?;
+
+    let mut values_stmt = conn.prepare(
+        "SELECT item, value_sha256 FROM captured_values \
+         WHERE sequence = ?1 ORDER BY item",
+    )?;
+
+    let mut previous_hash = ZERO_HASH.to_string();
+    for (expected_sequence, (sequence, timestamp_ns, operation, entry_previous_hash, entry_hash)) in
+        (1i64..).zip(stored.iter())
+    {
+        if *sequence != expected_sequence || entry_previous_hash != &previous_hash {
+            return Err(HistoryError::Denied(
+                "secret history chain is invalid".into(),
+            ));
+        }
+        // `value_sha256` is read solely in memory to verify the entry hash and
+        // is never returned, logged, or included in error text.
+        let values: Vec<(String, String)> = values_stmt
+            .query_map(rusqlite::params![sequence], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })?
+            .collect::<Result<_, _>>()?;
+        if secret_entry_hash(&previous_hash, *sequence, *timestamp_ns, operation, &values)
+            != *entry_hash
+        {
+            return Err(HistoryError::Denied(
+                "secret history chain is invalid".into(),
+            ));
+        }
+        previous_hash = entry_hash.clone();
+    }
+
+    let head: Option<(i64, String)> = conn
+        .query_row(
+            "SELECT sequence, entry_hash FROM head WHERE singleton = 1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    let expected_head = stored.last().map(|entry| (entry.0, previous_hash));
+    if head != expected_head {
+        return Err(HistoryError::Denied(
+            "secret history head is invalid".into(),
+        ));
+    }
+    if schema_version != SECRET_HISTORY_SCHEMA_VERSION {
+        return Err(HistoryError::Denied(
+            "secret history schema version is unsupported".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// List verified revision metadata for one secret name from `secrets.db`.
+///
+/// Opens `secrets.db` read-only with the same vault protections as [`list`],
+/// verifies the provider history chain before returning rows, and never reads
+/// `value_blobs` or emits secret values or value digests. Sequence numbers
+/// match `sudo-secretspec restore <NAME> --to <SEQUENCE>`.
+pub fn list_secret_revisions(
+    directory: &Path,
+    name: &str,
+    expected_uid: Option<u32>,
+) -> Result<Vec<SecretRevisionSummary>, HistoryError> {
+    if !is_valid_secret_name(name) {
+        return Err(HistoryError::Denied("invalid secret name".into()));
+    }
+
+    if !store_present(directory, SECRET_DB_NAME, expected_uid)? {
+        return Ok(Vec::new());
+    }
+
+    let conn = audit::open_protected_db(
+        directory,
+        SECRET_DB_NAME,
+        expected_uid,
+        VerifyMode::ReadOnly,
+    )?;
+    let result = (|| -> Result<Vec<SecretRevisionSummary>, HistoryError> {
+        conn.execute("BEGIN", [])?;
+
+        let has_entries = table_exists(&conn, "entries")?;
+        let has_captured = table_exists(&conn, "captured_values")?;
+        let has_head = table_exists(&conn, "head")?;
+        if !has_entries && !has_captured && !has_head {
+            conn.execute("COMMIT", [])?;
+            return Ok(Vec::new());
+        }
+        if !(has_entries && has_captured && has_head) {
+            return Err(HistoryError::Denied(
+                "secret history schema is incomplete".into(),
+            ));
+        }
+
+        verify_secret_history_chain(&conn)?;
+
+        let mut stmt = conn.prepare(
+            "SELECT e.sequence, e.timestamp_ns, e.operation, cv.item, cv.destroyed_by \
+             FROM captured_values cv \
+             JOIN entries e ON e.sequence = cv.sequence \
+             ORDER BY e.sequence, cv.item",
+        )?;
+        let rows: Vec<(i64, i64, String, String, Option<i64>)> = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            })?
+            .collect::<Result<_, _>>()?;
+
+        let mut out = Vec::new();
+        for (sequence, timestamp_ns, operation, item, destroyed_by) in rows {
+            if bare_secret_name(&item) != name {
+                continue;
+            }
+            let status = if destroyed_by.is_some() {
+                RevisionStatus::Destroyed
+            } else {
+                RevisionStatus::Restorable
+            };
+            out.push(SecretRevisionSummary {
+                sequence,
+                timestamp_ns,
+                timestamp: format_timestamp_ns(timestamp_ns),
+                name: name.to_string(),
+                item,
+                operation,
+                status,
+                destroyed_by,
+            });
+        }
+
+        conn.execute("COMMIT", [])?;
+        Ok(out)
+    })();
+
+    match result {
+        Ok(entries) => Ok(entries),
+        Err(e) => {
+            let _ = conn.execute("ROLLBACK", []);
+            Err(e)
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct ManifestEntryView<'a> {
+    sequence: i64,
+    timestamp_ns: i64,
+    timestamp: String,
+    transaction: String,
+    operation: &'a str,
+}
+
+#[derive(Serialize)]
+struct ManifestHistoryOutput<'a> {
+    store: &'static str,
+    entries: Vec<ManifestEntryView<'a>>,
+}
+
+#[derive(Serialize)]
+struct SecretHistoryOutput<'a> {
+    store: &'static str,
+    name: &'a str,
+    entries: &'a [SecretRevisionSummary],
+}
+
+/// Format manifest history summaries from [`list`] as metadata-only text or JSON.
+#[must_use]
+pub fn format_manifest_history(entries: &[EntrySummary], json: bool) -> String {
+    if json {
+        let payload = ManifestHistoryOutput {
+            store: "broker-history",
+            entries: entries
+                .iter()
+                .map(|entry| ManifestEntryView {
+                    sequence: entry.sequence,
+                    timestamp_ns: entry.timestamp_ns,
+                    timestamp: format_timestamp_ns(entry.timestamp_ns),
+                    transaction: entry.transaction.to_string(),
+                    operation: &entry.operation,
+                })
+                .collect(),
+        };
+        return format!("{}\n", serde_json::to_string_pretty(&payload).unwrap());
+    }
+    if entries.is_empty() {
+        return "no history entries recorded\n".to_string();
+    }
+    let mut out = String::from(
+        "# broker-history (manifest snapshots; pass NAME for restorable secret revisions)\n",
+    );
+    out.push_str(&format!(
+        "{:<6}  {:<30}  {:<24}  TRANSACTION\n",
+        "SEQ", "TIMESTAMP", "OPERATION"
+    ));
+    for entry in entries {
+        out.push_str(&format!(
+            "{:<6}  {:<30}  {:<24}  {}\n",
+            entry.sequence,
+            format_timestamp_ns(entry.timestamp_ns),
+            entry.operation,
+            entry.transaction
+        ));
+    }
+    out
+}
+
+/// Format per-secret revision summaries from [`list_secret_revisions`] as
+/// metadata-only text or JSON.
+#[must_use]
+pub fn format_secret_history(name: &str, entries: &[SecretRevisionSummary], json: bool) -> String {
+    if json {
+        let payload = SecretHistoryOutput {
+            store: "secret-history",
+            name,
+            entries,
+        };
+        return format!("{}\n", serde_json::to_string_pretty(&payload).unwrap());
+    }
+    if entries.is_empty() {
+        return format!("no history revisions found for {name}\n");
+    }
+    let mut out = format!("# secret-history for {name} (sequences match restore --to)\n");
+    out.push_str(&format!(
+        "{:<6}  {:<30}  {:<18}  {:<16}  ITEM\n",
+        "SEQ", "TIMESTAMP", "STATUS", "OPERATION"
+    ));
+    for entry in entries {
+        let status = match (entry.status, entry.destroyed_by) {
+            (RevisionStatus::Restorable, _) => "restorable".to_string(),
+            (RevisionStatus::Destroyed, Some(by)) => format!("destroyed(by={by})"),
+            (RevisionStatus::Destroyed, None) => "destroyed".to_string(),
+        };
+        out.push_str(&format!(
+            "{:<6}  {:<30}  {:<18}  {:<16}  {}\n",
+            entry.sequence, entry.timestamp, status, entry.operation, entry.item
+        ));
+    }
+    out
 }
 
 /// Archive one manifest. The write lock is held only around the insert: the
@@ -904,5 +1304,377 @@ mod tests {
             .query_row("SELECT count(*) FROM entries", [], |row| row.get(0))
             .unwrap();
         assert_eq!(rows, 2, "a refused capture must add nothing");
+    }
+
+    // -----------------------------------------------------------------------
+    // User-facing history listing, filtering, limiting, formatting, leakage
+    // -----------------------------------------------------------------------
+
+    fn secret_vault_with_revisions(
+        manifest_sentinel: &str,
+        secret_v1: &str,
+        secret_v2: &str,
+        other_secret: &str,
+    ) -> tempfile::TempDir {
+        let dir = vault();
+        let manifest_text = format!(
+            "[project]\nname = \"fixture\"\nrevision = \"1.0\"\n\n\
+             [profiles.default]\n\
+             API_KEY = {{ description = \"api key {manifest_sentinel}\", required = false }}\n\
+             API_KEY_ALT = {{ description = \"alt key\", required = false }}\n\
+             OTHER_TOKEN = {{ description = \"other token\", required = false }}\n"
+        );
+        let manifest_path = dir.path().join("secretspec.toml");
+        fs::write(&manifest_path, &manifest_text).unwrap();
+        fs::set_permissions(&manifest_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let db_path = dir.path().join(SECRET_DB_NAME);
+        let spec = secretspec::Spec::try_from(manifest_path.as_path()).unwrap();
+        let mut secrets = secretspec::Secrets::from_spec(spec).unwrap();
+        secrets.set_provider(format!("sqlite://{}?history=true", db_path.display()));
+        secrets.set_profile("default".to_string());
+        secrets.set_ignore_ambient_scope(true);
+
+        secrets.set_text("API_KEY", secret_v1).unwrap(); // seq 1
+        secrets.set_text("API_KEY_ALT", other_secret).unwrap(); // seq 2
+        secrets.set_text("API_KEY", secret_v2).unwrap(); // seq 3
+        secrets.set_text("OTHER_TOKEN", other_secret).unwrap(); // seq 4
+        secrets.delete("API_KEY").unwrap(); // seq 5 (no API_KEY row)
+
+        fs::set_permissions(&db_path, fs::Permissions::from_mode(0o600)).unwrap();
+        dir
+    }
+
+    #[test]
+    fn manifest_history_formats_empty_limit_json_and_never_leaks_manifest_bytes() {
+        let dir = vault();
+        let empty = list(dir.path(), None).unwrap();
+        assert!(empty.is_empty());
+        assert_eq!(
+            format_manifest_history(&empty, false),
+            "no history entries recorded\n"
+        );
+        let empty_json: serde_json::Value =
+            serde_json::from_str(&format_manifest_history(&empty, true)).unwrap();
+        assert_eq!(empty_json["store"], "broker-history");
+        assert_eq!(empty_json["entries"].as_array().unwrap().len(), 0);
+
+        let sentinel = "MANIFEST_SENTINEL_DO_NOT_LEAK_9f8e";
+        let sentinel_digest = sha256_hex(sentinel.as_bytes());
+        let manifest = format!("[project]\nname = \"fixture\"\nrevision = \"1.0\"\n# {sentinel}\n")
+            .into_bytes();
+        let manifest_digest = sha256_hex(&manifest);
+
+        let mut req1 = request(uuid::Uuid::new_v4());
+        req1.operation = "source-add".into();
+        req1.manifest = manifest.clone();
+        let e1 = capture(dir.path(), req1).unwrap();
+
+        let mut req2 = request(uuid::Uuid::new_v4());
+        req2.operation = "source-set".into();
+        req2.manifest = manifest.clone();
+        let e2 = capture(dir.path(), req2).unwrap();
+
+        let mut req3 = request(uuid::Uuid::new_v4());
+        req3.operation = "source-delete".into();
+        req3.manifest = manifest;
+        let e3 = capture(dir.path(), req3).unwrap();
+
+        let all = list(dir.path(), None).unwrap();
+        assert_eq!(all.len(), 3);
+
+        let limited = apply_limit(all.clone(), Some(2));
+        assert_eq!(
+            limited.iter().map(|e| e.sequence).collect::<Vec<_>>(),
+            vec![e2.sequence, e3.sequence]
+        );
+        assert!(apply_limit(all.clone(), Some(0)).is_empty());
+        assert_eq!(apply_limit(all.clone(), Some(10)).len(), 3);
+
+        let text = format_manifest_history(&limited, false);
+        let json_str = format_manifest_history(&limited, true);
+        let json: serde_json::Value = serde_json::from_str(&json_str).unwrap();
+        assert_eq!(json["store"], "broker-history");
+        let rows = json["entries"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["sequence"], e2.sequence);
+        assert_eq!(rows[0]["operation"], "source-set");
+        assert_eq!(rows[0]["transaction"], e2.transaction.to_string());
+        assert_eq!(rows[1]["sequence"], e3.sequence);
+        assert_eq!(rows[1]["operation"], "source-delete");
+        assert_eq!(rows[1]["transaction"], e3.transaction.to_string());
+        assert!(!text.contains(&e1.transaction.to_string()));
+        assert!(text.contains(&e2.transaction.to_string()));
+        assert!(text.contains(&e3.transaction.to_string()));
+
+        for output in [&text, &json_str] {
+            for forbidden in [
+                sentinel,
+                sentinel_digest.as_str(),
+                manifest_digest.as_str(),
+                e1.entry_hash.as_str(),
+                e2.entry_hash.as_str(),
+                e3.entry_hash.as_str(),
+                "manifest_blob",
+                "manifest_sha256",
+                "entry_hash",
+                "previous_hash",
+            ] {
+                assert!(
+                    !output.contains(forbidden),
+                    "manifest history output leaked {forbidden:?}:\n{output}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn secret_revisions_filter_by_name_limit_and_never_leak_values_or_digests() {
+        let manifest_sentinel = "MANIFEST_DESC_SENTINEL_7a6b";
+        let secret_v1 = "SUPER_SECRET_ALPHA_V1_xK9pQ2";
+        let secret_v2 = "SUPER_SECRET_ALPHA_V2_mR4tW8";
+        let other_secret = "SUPER_SECRET_OTHER_zL7nV5";
+        let dir =
+            secret_vault_with_revisions(manifest_sentinel, secret_v1, secret_v2, other_secret);
+
+        let all_api = list_secret_revisions(dir.path(), "API_KEY", None).unwrap();
+        // API_KEY was present in sequences 1 (v1), 2 (before v2), 3 (v2), 4 (while OTHER_TOKEN set),
+        // and absent from sequence 5 (after delete). API_KEY_ALT and OTHER_TOKEN must not match.
+        assert_eq!(
+            all_api.iter().map(|r| r.sequence).collect::<Vec<_>>(),
+            vec![1, 2, 3, 4]
+        );
+        assert!(all_api.iter().all(|r| r.name == "API_KEY"));
+        assert!(all_api.iter().all(|r| r.item == "fixture/default/API_KEY"));
+        assert!(
+            all_api
+                .iter()
+                .all(|r| r.status == RevisionStatus::Restorable && r.destroyed_by.is_none())
+        );
+
+        let alt = list_secret_revisions(dir.path(), "API_KEY_ALT", None).unwrap();
+        assert_eq!(
+            alt.iter().map(|r| r.sequence).collect::<Vec<_>>(),
+            vec![2, 3, 4, 5]
+        );
+        assert!(alt.iter().all(|r| r.item == "fixture/default/API_KEY_ALT"));
+
+        let missing = list_secret_revisions(dir.path(), "NO_SUCH_SECRET", None).unwrap();
+        assert!(missing.is_empty());
+        assert_eq!(
+            format_secret_history("NO_SUCH_SECRET", &missing, false),
+            "no history revisions found for NO_SUCH_SECRET\n"
+        );
+
+        let limited = apply_limit(all_api.clone(), Some(2));
+        assert_eq!(
+            limited.iter().map(|r| r.sequence).collect::<Vec<_>>(),
+            vec![3, 4]
+        );
+        assert!(apply_limit(all_api.clone(), Some(0)).is_empty());
+
+        // Tombstone sequence 1 so status=destroyed and destroyed_by serialization are exercised.
+        let conn = Connection::open(dir.path().join(SECRET_DB_NAME)).unwrap();
+        conn.execute_batch("PRAGMA foreign_keys=ON;").unwrap();
+        conn.execute(
+            "UPDATE captured_values SET destroyed_by = 5 \
+             WHERE sequence = 1 AND item = 'fixture/default/API_KEY'",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+
+        let after_tombstone = list_secret_revisions(dir.path(), "API_KEY", None).unwrap();
+        assert_eq!(after_tombstone[0].status, RevisionStatus::Destroyed);
+        assert_eq!(after_tombstone[0].destroyed_by, Some(5));
+        assert_eq!(after_tombstone[1].status, RevisionStatus::Restorable);
+        assert_eq!(after_tombstone[1].destroyed_by, None);
+
+        let text = format_secret_history("API_KEY", &after_tombstone, false);
+        let json_str = format_secret_history("API_KEY", &after_tombstone, true);
+        let json: serde_json::Value = serde_json::from_str(&json_str).unwrap();
+        assert_eq!(json["store"], "secret-history");
+        assert_eq!(json["name"], "API_KEY");
+        let rows = json["entries"].as_array().unwrap();
+        assert_eq!(rows.len(), 4);
+        assert_eq!(rows[0]["status"], "destroyed");
+        assert_eq!(rows[0]["destroyed_by"], 5);
+        assert_eq!(rows[1]["status"], "restorable");
+        assert!(rows[1].get("destroyed_by").is_none());
+        assert!(text.contains("destroyed(by=5)"));
+        assert!(text.contains("restorable"));
+        assert!(!text.contains("API_KEY_ALT"));
+        assert!(!text.contains("OTHER_TOKEN"));
+
+        let v1_sha = sha256_hex(secret_v1.as_bytes());
+        let v2_sha = sha256_hex(secret_v2.as_bytes());
+        let other_sha = sha256_hex(other_secret.as_bytes());
+        for output in [&text, &json_str] {
+            for forbidden in [
+                secret_v1,
+                secret_v2,
+                other_secret,
+                manifest_sentinel,
+                v1_sha.as_str(),
+                v2_sha.as_str(),
+                other_sha.as_str(),
+                "value_blob",
+                "value_sha256",
+                "blob_id",
+                "entry_hash",
+                "previous_hash",
+            ] {
+                assert!(
+                    !output.contains(forbidden),
+                    "secret history output leaked {forbidden:?}:\n{output}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn secret_revisions_handle_absent_plain_invalid_and_tampered_stores() {
+        let absent = vault();
+        assert!(
+            list_secret_revisions(absent.path(), "API_KEY", None)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(!absent.path().join(SECRET_DB_NAME).exists());
+
+        for bad in [
+            "",
+            "api_key",
+            "API-KEY",
+            "A/B",
+            "../API_KEY",
+            "API KEY",
+            "1KEY",
+        ] {
+            assert!(
+                matches!(
+                    list_secret_revisions(absent.path(), bad, None),
+                    Err(HistoryError::Denied(_))
+                ),
+                "invalid name {bad:?} must be refused"
+            );
+        }
+
+        // Plain sqlite DB with no history tables reports empty rather than failing.
+        let plain = vault();
+        let plain_path = plain.path().join(SECRET_DB_NAME);
+        let conn = Connection::open(&plain_path).unwrap();
+        conn.execute(
+            "CREATE TABLE secrets (item TEXT PRIMARY KEY, value BLOB)",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+        fs::set_permissions(&plain_path, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(
+            list_secret_revisions(plain.path(), "API_KEY", None)
+                .unwrap()
+                .is_empty()
+        );
+
+        // Incomplete history schema fails closed.
+        let partial = vault();
+        let partial_path = partial.path().join(SECRET_DB_NAME);
+        let conn = Connection::open(&partial_path).unwrap();
+        conn.execute("CREATE TABLE entries (sequence INTEGER PRIMARY KEY)", [])
+            .unwrap();
+        drop(conn);
+        fs::set_permissions(&partial_path, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(matches!(
+            list_secret_revisions(partial.path(), "API_KEY", None),
+            Err(HistoryError::Denied(_))
+        ));
+
+        // Tampered hash chain in secrets.db fails closed.
+        let tampered = secret_vault_with_revisions("m", "v1", "v2", "v3");
+        let conn = Connection::open(tampered.path().join(SECRET_DB_NAME)).unwrap();
+        conn.execute(
+            "UPDATE entries SET operation = 'forged' WHERE sequence = 1",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+        assert!(matches!(
+            list_secret_revisions(tampered.path(), "API_KEY", None),
+            Err(HistoryError::Denied(_))
+        ));
+    }
+
+    #[test]
+    fn dangling_and_live_symlinks_fail_closed_with_denied() {
+        // 1. Dangling symlink at broker-history.sqlite3 must NOT fail open as empty.
+        let dangling_hist = vault();
+        let hist_link = dangling_hist.path().join(DB_NAME);
+        std::os::unix::fs::symlink(
+            dangling_hist.path().join("nonexistent-target.sqlite3"),
+            &hist_link,
+        )
+        .unwrap();
+        assert!(!hist_link.exists(), "fixture must be a dangling symlink");
+        assert!(matches!(
+            verify_read_only(dangling_hist.path(), None),
+            Err(HistoryError::Denied(_))
+        ));
+        assert!(matches!(
+            list(dangling_hist.path(), None),
+            Err(HistoryError::Denied(_))
+        ));
+
+        // 2. Live symlink at broker-history.sqlite3 also fails closed with Denied.
+        let live_hist = vault();
+        let target = live_hist.path().join("real.sqlite3");
+        fs::write(&target, b"").unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).unwrap();
+        std::os::unix::fs::symlink(&target, live_hist.path().join(DB_NAME)).unwrap();
+        assert!(matches!(
+            verify_read_only(live_hist.path(), None),
+            Err(HistoryError::Denied(_))
+        ));
+        assert!(matches!(
+            list(live_hist.path(), None),
+            Err(HistoryError::Denied(_))
+        ));
+
+        // 3. Dangling and live symlinks at secrets.db fail closed with Denied.
+        let dangling_sec = vault();
+        let sec_link = dangling_sec.path().join(SECRET_DB_NAME);
+        std::os::unix::fs::symlink(
+            dangling_sec.path().join("nonexistent-secrets.db"),
+            &sec_link,
+        )
+        .unwrap();
+        assert!(!sec_link.exists(), "fixture must be a dangling symlink");
+        assert!(matches!(
+            list_secret_revisions(dangling_sec.path(), "API_KEY", None),
+            Err(HistoryError::Denied(_))
+        ));
+
+        let live_sec = vault();
+        let sec_target = live_sec.path().join("real-secrets.db");
+        fs::write(&sec_target, b"").unwrap();
+        fs::set_permissions(&sec_target, fs::Permissions::from_mode(0o600)).unwrap();
+        std::os::unix::fs::symlink(&sec_target, live_sec.path().join(SECRET_DB_NAME)).unwrap();
+        assert!(matches!(
+            list_secret_revisions(live_sec.path(), "API_KEY", None),
+            Err(HistoryError::Denied(_))
+        ));
+
+        // 4. Non-regular file (directory) at DB_NAME / SECRET_DB_NAME fails closed with Denied.
+        let dir_store = vault();
+        fs::create_dir(dir_store.path().join(DB_NAME)).unwrap();
+        fs::create_dir(dir_store.path().join(SECRET_DB_NAME)).unwrap();
+        assert!(matches!(
+            list(dir_store.path(), None),
+            Err(HistoryError::Denied(_))
+        ));
+        assert!(matches!(
+            list_secret_revisions(dir_store.path(), "API_KEY", None),
+            Err(HistoryError::Denied(_))
+        ));
     }
 }

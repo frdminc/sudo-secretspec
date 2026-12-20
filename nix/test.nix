@@ -5,8 +5,8 @@
 # the module's sudoers policy is the only thing granting anything to that user),
 # then asserts the boundary on each:
 #
-#   * exactly the eleven mediated broker verbs and `audit-verify` are NOPASSWD —
-#     13 grant lines including the legacy audit-verify diagnostic entry;
+#   * exactly the twelve mediated broker verbs and `audit-verify` are NOPASSWD —
+#     14 grant lines including the legacy audit-verify diagnostic entry;
 #   * no blanket `NOPASSWD: ALL` grant sneaks in;
 #   * the broker's `Defaults!` line is exactly as emitted (env_reset, HOME
 #     pinned, /run/current-system secure_path, umask 0077, always_set_home);
@@ -119,7 +119,7 @@
           sudoers = node.succeed("cat /etc/sudoers")
 
           broker_lines = [l for l in sudoers.splitlines() if "__broker" in l]
-          assert len(broker_lines) == 13, f"expected 13 broker grant lines, got {len(broker_lines)}\n{sudoers}"
+          assert len(broker_lines) == 14, f"expected 14 broker grant lines, got {len(broker_lines)}\n{sudoers}"
           assert all("NOPASSWD:" in l for l in broker_lines), f"broker grants must all be NOPASSWD:\n{sudoers}"
           assert not any("NOPASSWD: ALL" in l for l in broker_lines), f"no blanket grant may exist:\n{sudoers}"
 
@@ -139,6 +139,7 @@
               "source-add", "source-set", "source-delete", "source-undeclare",
               "source-get", "source-check", "source-export", "source-template-check",
               "source-schema", "source-export-declarations", "source-restore",
+              "history",
           ]:
               out = node.execute(
                   f"sudo -u dann sudo -n -u sudo-secretspec {broker} __broker {verb} {frame} --client vmtest 2>&1"

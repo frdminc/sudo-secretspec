@@ -136,6 +136,23 @@ enum Cmd {
         #[arg(last = true, required = true)]
         command: Vec<OsString>,
     },
+    /// List recorded history metadata without printing secret values (0.21.1-sudo.18+).
+    ///
+    /// Without NAME, lists hash-chained manifest snapshot metadata from
+    /// `broker-history.sqlite3`. With NAME, lists metadata for revisions of
+    /// that secret recorded in `secrets.db` (matching the sequence numbers
+    /// accepted by `restore --to`). Never emits secret values, manifests, or
+    /// value digests.
+    History {
+        /// Secret name to filter revision history for.
+        name: Option<String>,
+        /// Emit JSON metadata instead of plain text.
+        #[arg(long)]
+        json: bool,
+        /// Show at most the N most recent entries (in ascending sequence order).
+        #[arg(long)]
+        limit: Option<usize>,
+    },
     Restore {
         name: Option<String>,
         #[arg(long)]
@@ -422,6 +439,9 @@ fn main() {
         Cmd::Schema { reason } => lifecycle(selector, "schema", "", &reason),
         Cmd::ExportDeclarations { reason } => {
             lifecycle(selector, "export-declarations", "", &reason)
+        }
+        Cmd::History { name, json, limit } => {
+            history_command(selector, name.as_deref(), json, limit)
         }
         Cmd::Restore {
             name,
@@ -1240,6 +1260,32 @@ fn lifecycle_add(
 
 fn audit_verify(selector: Option<&str>) {
     let mut command = pool_command(selector, "audit-verify", true);
+    let (status, broker_stderr) = run_broker(&mut command).unwrap_or_else(|e| {
+        eprintln!("cannot invoke broker: {e}");
+        std::process::exit(2);
+    });
+    if !status.success() {
+        exit_from_broker(status.code().unwrap_or(UNKNOWN_OUTCOME), &broker_stderr);
+    }
+}
+
+fn history_command(selector: Option<&str>, name: Option<&str>, json: bool, limit: Option<usize>) {
+    if let Some(name) = name
+        && !sudo_secretspec_cli::history::is_valid_secret_name(name)
+    {
+        eprintln!("sudo-secretspec: invalid secret name");
+        std::process::exit(2);
+    }
+    let mut command = pool_command(selector, "history", true);
+    if let Some(name) = name {
+        command.arg("--name").arg(name);
+    }
+    if json {
+        command.arg("--json");
+    }
+    if let Some(limit) = limit {
+        command.arg("--limit").arg(limit.to_string());
+    }
     let (status, broker_stderr) = run_broker(&mut command).unwrap_or_else(|e| {
         eprintln!("cannot invoke broker: {e}");
         std::process::exit(2);
@@ -2227,5 +2273,61 @@ mod tests {
             ])
             .is_err()
         );
+    }
+
+    #[test]
+    fn history_parses_optional_name_json_limit_and_pool() {
+        let bare = Cli::try_parse_from(["sudo-secretspec", "history"]).unwrap();
+        assert_eq!(bare.pool, None);
+        assert!(matches!(
+            bare.cmd,
+            Cmd::History {
+                name: None,
+                json: false,
+                limit: None,
+            }
+        ));
+
+        let full = Cli::try_parse_from([
+            "sudo-secretspec",
+            "--pool",
+            "blue",
+            "history",
+            "API_KEY",
+            "--json",
+            "--limit",
+            "5",
+        ])
+        .unwrap();
+        assert_eq!(full.pool.as_deref(), Some("blue"));
+        assert!(matches!(
+            full.cmd,
+            Cmd::History {
+                name: Some(ref n),
+                json: true,
+                limit: Some(5),
+            } if n == "API_KEY"
+        ));
+
+        let reordered = Cli::try_parse_from([
+            "sudo-secretspec",
+            "history",
+            "--limit",
+            "0",
+            "--json",
+            "BETA",
+        ])
+        .unwrap();
+        assert!(matches!(
+            reordered.cmd,
+            Cmd::History {
+                name: Some(ref n),
+                json: true,
+                limit: Some(0),
+            } if n == "BETA"
+        ));
+
+        assert!(Cli::try_parse_from(["sudo-secretspec", "history", "--limit", "-1"]).is_err());
+        assert!(Cli::try_parse_from(["sudo-secretspec", "history", "--reason", "nope"]).is_err());
     }
 }
