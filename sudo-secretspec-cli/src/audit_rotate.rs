@@ -929,15 +929,6 @@ mod tests {
         dir
     }
 
-    fn unlock_and_drop(file: File) {
-        // Explicit LOCK_UN clears the kernel flock on the shared open file
-        // description immediately even if a sibling test thread is between
-        // fork() and exec() (before O_CLOEXEC closes inherited fds; issue #68).
-        // SAFETY: `file` owns a valid open descriptor.
-        let _ = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) };
-        drop(file);
-    }
-
     fn setup_vault(root: &Path) -> PathBuf {
         let vault = root.join("vault");
         fs::create_dir(&vault).unwrap();
@@ -1327,7 +1318,7 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(err, RotateError::Busy(_)), "{err}");
-        unlock_and_drop(held_inst);
+        drop(held_inst);
 
         // 5. Configured backup audit_anchor for matching vault is refused.
         fs::write(
@@ -1383,14 +1374,14 @@ mod tests {
         let shared = declarations::lock_directory(&shared_vault, false).unwrap();
         let err = rotate(&shared_vault, None, &RotateOptions::default()).unwrap_err();
         assert!(matches!(err, RotateError::Busy(_)), "{err}");
-        unlock_and_drop(shared);
+        drop(shared);
 
         // Exclusive lock simulates amend-declarations / install / uninstall / rollback.
         let excl_vault = setup_vault(&excl_root);
         let exclusive = declarations::lock_directory(&excl_vault, true).unwrap();
         let err = rotate(&excl_vault, None, &RotateOptions::default()).unwrap_err();
         assert!(matches!(err, RotateError::Busy(_)), "{err}");
-        unlock_and_drop(exclusive);
+        drop(exclusive);
 
         // Original ledger stayed untouched; rotation succeeds once lock is released.
         assert_eq!(audit::verify_read_only(&excl_vault, None).unwrap().count, 1);

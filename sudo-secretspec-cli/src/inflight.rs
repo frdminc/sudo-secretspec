@@ -101,6 +101,34 @@ fn flock(file: &File, operation: c_int) -> io::Result<()> {
     }
 }
 
+fn unlock_file(file: &File) {
+    // Explicit LOCK_UN clears the kernel flock on the shared open file
+    // description immediately even if a sibling thread is between fork() and
+    // exec() (before O_CLOEXEC closes inherited fds; issue #68).
+    let _ = flock(file, libc::LOCK_UN);
+}
+
+/// Releases a probed marker's `flock` with `LOCK_UN` before closing its fd.
+struct ProbeLock(Option<File>);
+
+impl ProbeLock {
+    fn new(file: File) -> Self {
+        Self(Some(file))
+    }
+
+    fn file_mut(&mut self) -> &mut File {
+        self.0.as_mut().expect("probe lock file still held")
+    }
+}
+
+impl Drop for ProbeLock {
+    fn drop(&mut self) {
+        if let Some(file) = self.0.take() {
+            unlock_file(&file);
+        }
+    }
+}
+
 /// Create (if needed) and validate `<vault>/.inflight`: a real directory, owned
 /// by this process's effective user, with no group or world access.
 /// Run `f` with the umask forced to `0o077`, then put the old one back. sudo
@@ -156,7 +184,7 @@ impl Marker {
                 .write(true)
                 .create_new(true)
                 .mode(0o600)
-                .custom_flags(libc::O_NOFOLLOW)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
                 .open(&path)
         })?;
         // Blocking, on purpose: a scanner (`reap`, `doctor`) may hold the lock
@@ -171,11 +199,22 @@ impl Marker {
     /// Remove the marker while still holding its lock, then release it.
     pub fn release(self) {
         let _ = fs::remove_file(&self.path);
-        drop(self.file);
+        drop(self);
     }
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+}
+
+impl Drop for Marker {
+    fn drop(&mut self) {
+        // Explicit LOCK_UN clears the kernel flock on the shared open file
+        // description immediately even if a sibling thread is between fork() and
+        // exec() (before O_CLOEXEC closes inherited fds; issue #68).
+        // `Marker::release` unlinks the file before dropping `self`, preserving
+        // the unlink-before-unlock invariant.
+        unlock_file(&self.file);
     }
 }
 
@@ -243,12 +282,13 @@ fn candidates(dir: &Path, owner: Option<u32>, min_age: Duration) -> io::Result<V
 
 /// Open `path` and try to take its lock without waiting.
 ///
-/// `Ok(Some(file))` when the lock was taken (the holder is gone; the lock is
-/// released when `file` drops), `Ok(None)` when a live process holds it.
-fn probe(path: &Path, owner: Option<u32>) -> io::Result<Option<File>> {
+/// `Ok(Some(lock))` when the lock was taken (the holder is gone; the lock is
+/// released with `LOCK_UN` when `lock` drops), `Ok(None)` when a live process
+/// holds it.
+fn probe(path: &Path, owner: Option<u32>) -> io::Result<Option<ProbeLock>> {
     let file = OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
         .open(path)?;
     let meta = file.metadata()?;
     if !meta.is_file() || meta.nlink() != 1 || owner.is_some_and(|uid| meta.uid() != uid) {
@@ -258,7 +298,7 @@ fn probe(path: &Path, owner: Option<u32>) -> io::Result<Option<File>> {
         ));
     }
     match flock(&file, libc::LOCK_EX | libc::LOCK_NB) {
-        Ok(()) => Ok(Some(file)),
+        Ok(()) => Ok(Some(ProbeLock::new(file))),
         Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(None),
         Err(e) => Err(e),
     }
@@ -323,7 +363,7 @@ enum Settled {
 
 fn settle(vault: &Path, service_uid: u32, candidate: &Candidate) -> io::Result<Settled> {
     let locked = match probe(&candidate.path, Some(service_uid)) {
-        Ok(Some(file)) => file,
+        Ok(Some(lock)) => lock,
         Ok(None) => return Ok(Settled::Live),
         // Vanished between listing and opening: another reaper or the
         // broker's own release got there first.
@@ -343,6 +383,8 @@ fn settle(vault: &Path, service_uid: u32, candidate: &Candidate) -> io::Result<S
     } else {
         Settled::Removed
     };
+    // Unlink while `locked` still holds LOCK_EX; `ProbeLock::drop` then calls
+    // LOCK_UN before closing the descriptor.
     let _ = fs::remove_file(&candidate.path);
     drop(locked);
     Ok(outcome)
@@ -373,7 +415,7 @@ pub fn stale_markers(vault: &Path, owner: Option<u32>, min_age: Duration) -> Vec
         // Read from the descriptor just validated, never by path again, and
         // keep only a short printable line: this text reaches a root terminal.
         let mut head = Vec::new();
-        let _ = (&mut file).take(256).read_to_end(&mut head);
+        let _ = file.file_mut().take(256).read_to_end(&mut head);
         let detail = String::from_utf8_lossy(&head)
             .lines()
             .next()
@@ -1094,5 +1136,192 @@ mod tests {
             libc::close(fds[0]);
             libc::close(fds[1]);
         }
+    }
+
+    struct InheritedFdChild {
+        pid: libc::pid_t,
+        release_write_fd: c_int,
+    }
+
+    impl InheritedFdChild {
+        /// Fork a child that inherits open fds (simulating the window between
+        /// `fork()` and `execve()` before `O_CLOEXEC` closes them) and blocks
+        /// on a pipe until dropped.
+        fn spawn() -> Self {
+            let mut fds = [0 as c_int; 2];
+            assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+            let pid = unsafe { libc::fork() };
+            if pid < 0 {
+                let err = io::Error::last_os_error();
+                unsafe {
+                    libc::close(fds[0]);
+                    libc::close(fds[1]);
+                }
+                panic!("fork failed: {err}");
+            }
+            if pid == 0 {
+                unsafe {
+                    libc::close(fds[1]);
+                    let mut byte = 0u8;
+                    let _ = libc::read(fds[0], (&raw mut byte).cast(), 1);
+                    libc::close(fds[0]);
+                    libc::_exit(0);
+                }
+            }
+            unsafe { libc::close(fds[0]) };
+            Self {
+                pid,
+                release_write_fd: fds[1],
+            }
+        }
+    }
+
+    impl Drop for InheritedFdChild {
+        fn drop(&mut self) {
+            unsafe {
+                libc::close(self.release_write_fd);
+                let mut status: c_int = 0;
+                libc::waitpid(self.pid, &mut status, 0);
+            }
+        }
+    }
+
+    #[test]
+    fn marker_and_probe_unlock_clear_inherited_fd_lock_before_child_exec() {
+        let tmp = tempfile::tempdir().unwrap();
+        let vault = vault(tmp.path());
+
+        // 1. Marker::drop leaves the file and clears LOCK_UN even while a
+        //    forked child still holds the inherited open file description.
+        let dead = uuid::Uuid::new_v4();
+        let dead_marker = Marker::acquire(&vault, dead, "dead").unwrap();
+        let dead_path = dead_marker.path().to_path_buf();
+        let child = InheritedFdChild::spawn();
+        drop(dead_marker);
+        let stale = stale_markers(&vault, None, Duration::ZERO);
+        assert_eq!(stale.len(), 1, "expected dead marker after Marker::drop");
+        assert_eq!(stale[0].transaction, dead);
+        assert!(dead_path.exists());
+        drop(child);
+
+        // 2. ProbeLock::drop clears LOCK_UN while a child inherits the probe fd.
+        let probed = probe(&dead_path, None)
+            .unwrap()
+            .expect("dead marker must be probeable");
+        let child = InheritedFdChild::spawn();
+        drop(probed);
+        let stale = stale_markers(&vault, None, Duration::ZERO);
+        assert_eq!(stale.len(), 1, "expected dead marker after ProbeLock::drop");
+        assert_eq!(stale[0].transaction, dead);
+        drop(child);
+
+        // 3. Marker::release unlinks the path before issuing LOCK_UN and clears
+        //    the lock on the inode even with an inherited descriptor alive.
+        let released = uuid::Uuid::new_v4();
+        let released_marker = Marker::acquire(&vault, released, "released").unwrap();
+        let released_path = released_marker.path().to_path_buf();
+        let other_fd = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+            .open(&released_path)
+            .unwrap();
+        assert_eq!(
+            flock(&other_fd, libc::LOCK_EX | libc::LOCK_NB)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::WouldBlock
+        );
+        let child = InheritedFdChild::spawn();
+        released_marker.release();
+        assert!(!released_path.exists(), "Marker::release must unlink file");
+        flock(&other_fd, libc::LOCK_EX | libc::LOCK_NB)
+            .expect("Marker::release must issue LOCK_UN before closing fd");
+        unlock_file(&other_fd);
+        drop(other_fd);
+        drop(child);
+    }
+
+    #[test]
+    fn stale_marker_detection_and_reap_under_concurrent_subprocess_spawning() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::{Arc, Barrier};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let vault = vault(tmp.path());
+        // Seed ledger with one settled unrelated event so reap exercises settle().
+        let other = uuid::Uuid::new_v4();
+        audit::append_event(&vault, request(other, Outcome::Attempt, None)).unwrap();
+        audit::append_event(&vault, request(other, Outcome::Success, Some(0))).unwrap();
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let spawns = Arc::new(AtomicUsize::new(0));
+        let start = Arc::new(Barrier::new(3));
+        let mut spawners = Vec::new();
+        for _ in 0..2 {
+            let stop = Arc::clone(&stop);
+            let spawns = Arc::clone(&spawns);
+            let start = Arc::clone(&start);
+            spawners.push(std::thread::spawn(move || {
+                start.wait();
+                while !stop.load(Ordering::Relaxed) {
+                    let status = Command::new("/bin/sh")
+                        .args(["-c", ":"])
+                        .env("SUDO_SECRETSPEC_INFLIGHT_STRESS", "1")
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status()
+                        .expect("spawn /bin/sh");
+                    assert!(status.success());
+                    spawns.fetch_add(1, Ordering::Relaxed);
+                }
+            }));
+        }
+
+        start.wait();
+        for iter in 0..100 {
+            let live = uuid::Uuid::new_v4();
+            let dead = uuid::Uuid::new_v4();
+            let live_marker = Marker::acquire(&vault, live, "live").unwrap();
+            let live_path = live_marker.path().to_path_buf();
+            let dead_marker = Marker::acquire(&vault, dead, "dead").unwrap();
+            let dead_path = dead_marker.path().to_path_buf();
+            drop(dead_marker);
+
+            for pass in 0..2 {
+                let stale = stale_markers(&vault, None, Duration::ZERO);
+                assert_eq!(
+                    stale.len(),
+                    1,
+                    "iter {iter} pass {pass}: expected only dead marker, got {stale:?}"
+                );
+                assert_eq!(stale[0].transaction, dead);
+            }
+
+            if iter % 4 == 0 {
+                let reaped = reap(&vault, uid(), Duration::ZERO).unwrap();
+                assert_eq!(
+                    reaped,
+                    Reaped {
+                        marked_unknown: 0,
+                        removed: 1,
+                        live: 1,
+                        failed: 0,
+                        first_error: None,
+                    }
+                );
+                assert!(!dead_path.exists());
+            } else {
+                fs::remove_file(&dead_path).unwrap();
+            }
+
+            live_marker.release();
+            assert!(!live_path.exists());
+        }
+
+        stop.store(true, Ordering::Relaxed);
+        for handle in spawners {
+            handle.join().unwrap();
+        }
+        assert!(spawns.load(Ordering::Relaxed) > 0);
     }
 }
