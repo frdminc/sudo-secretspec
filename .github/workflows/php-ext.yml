@@ -104,6 +104,25 @@ jobs:
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y llvm-dev libclang-dev clang
 
+      - name: Align bindgen clang and libclang (Linux)
+        if: runner.os == 'Linux'
+        # ubuntu-latest (ubuntu-26.04) ships multiple LLVM versions (20, 21, 22).
+        # ext-php-rs 0.15.15 lacks extphprs/ext-php-rs#861 (released in 0.17.0),
+        # so bindgen can load one libclang version while parsing another clang's
+        # builtin headers (frdminc/sudo-secretspec#32). Export all three paths
+        # from the installed default llvm-config so libclang and builtin headers
+        # come from the same LLVM (matching upstream cachix/secretspec 6c6961b2).
+        run: |
+          set -euo pipefail
+          llvm_bindir="$(llvm-config --bindir)"
+          llvm_libdir="$(llvm-config --libdir)"
+          {
+            echo "CLANG_PATH=$llvm_bindir/clang"
+            echo "LIBCLANG_PATH=$llvm_libdir"
+            echo "LLVM_CONFIG_PATH=$llvm_bindir/llvm-config"
+          } >> "$GITHUB_ENV"
+          "$llvm_bindir/clang" --version
+
       - name: Install Rust (pinned by rust-toolchain.toml)
         run: rustup toolchain install
 
