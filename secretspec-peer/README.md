@@ -44,13 +44,58 @@ No `rusqlite` `bundled` feature.
 ## Quick start (`0.21.1-sudo.13+`)
 
 ```bash
+# Local / synced directory relay:
 secretspec-peer init myteam --relay dir:/path/to/relay
 secretspec-peer setup --executable "$(command -v secretspec-peer)"
 # collaborators:
 secretspec-peer join myteam --relay dir:/path/to/relay --as member:alice
 secretspec-peer approve myteam member:alice   # admin
+
+# Git relay (explicit git: prefix, or a safe bare remote normalized to git:<uri>):
+secretspec-peer init myteam --relay git:git@github.com:org/myteam-secrets.git
+secretspec-peer join myteam --relay git@github.com:org/myteam-secrets.git --as member:alice
 # everyday reads/writes stay on secretspec against peer://myteam
 ```
+
+## Relay URIs
+
+`--relay` and `SECRETSPEC_PEER_RELAY` accept:
+
+- `dir:<path>` — directory relay (ops and `store.json` only; never `replica.db`).
+- `git:<url-or-path>` — explicit Git relay via the system `git` binary (supports
+  remote URLs such as `git:git@github.com:org/repo.git` and local paths such as
+  `git:/path/to/local/clone`).
+- Safe bare Git remotes — normalized and stored as `git:<uri>`:
+  - `git@<host>:<path>` (e.g. `git@github.com:org/repo.git` → `git:git@github.com:org/repo.git`)
+  - `ssh://[<user>@]<host>[:<port>]/<path>`
+  - `https://<host>[:<port>]/<path>` (no embedded `userinfo@`)
+  - `http://<host>[:<port>]/<path>` (no embedded `userinfo@`)
+
+Rejected forms:
+
+- Bare inputs with shell metacharacters (only `[A-Za-z0-9._-/+]` in paths;
+  rejects `` ` ``, `$`, `;`, `|`, `&`, `<`, `>`, `(`, `)`, `{`, `}`, `[`, `]`,
+  `!`, `\`, `'`, `"`, `*`, `?`, `#`, `~`, `=`, `%`, etc.).
+- Leading `-` option injection (e.g. `-u...`, `--upload-pack=...`, or leading
+  `-` on host/user/path).
+- Control characters and whitespace in bare remotes (newlines, carriage returns,
+  tabs, spaces, NUL, Unicode whitespace/controls).
+- Unsupported bare schemes (`iroh:`, `file:`, `git://`, `ext::`, `fd::`,
+  `ftp://`, bare local paths without `dir:`/`git:`), empty path segments, or
+  `.` / `..` path traversal segments.
+- Explicit `git:` allows only `https://`, `http://`, `ssh://`, `file:///...`,
+  absolute local paths, or `[user@]host:path` SCP remotes (pinning
+  `GIT_ALLOW_PROTOCOL=file:ssh:https:http`), and rejects empty values,
+  `git://` / `git:git://`, leading `-` (including on `user`, `host`, or `path`),
+  control characters, `<transport>::` remote-helper syntax (e.g. `ext::`,
+  `fd::`, `my_helper::`), disallowed URL schemes (e.g. `hg://`, `ftp://`), and
+  shell command/quote injection characters (`` ` ``, `$`, `;`, `|`, `<`, `>`,
+  `\`, `'`, `"`).
+- Non-`git` SCP usernames (e.g. `alice@host:org/repo.git`) are not normalized as
+  bare remotes; use `ssh://alice@host/org/repo.git` or explicit `git:`.
+
+Note: `dir:` paths are preserved verbatim as long as non-empty and free of
+control characters.
 
 ## Phase 4 (harden / upstream prep)
 
