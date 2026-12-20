@@ -343,9 +343,29 @@ v1 roles:
 | Member | Read/write according to policy. |
 | CI member | Read-only; `check_writable` / `set` / `delete` always deny. |
 
-Policy maps `(project, profile pattern)` → reader groups and writer groups.
-Groups are sets of member ids (people or CI identities). Devices inherit
-their person's membership.
+**Shipped (draft format 0):** `PolicyRule` maps a profile name (or `*`)
+directly to literal enrolled `member_id` lists in `readers` and `writers`.
+There is no signed group-definition op kind (`OpKind`), no `_admin/groups/…`
+namespace, and no group-expansion CLI in format 0. Active admins are always
+included as recipients and writers on item ops. `set_policy` rejects newly
+added or modified rules that reference unknown member ids (never enrolled in
+`members`) so placeholder group names such as `maintainers` cannot silently
+match no one; inactive (revoked) member ids produce warnings and receive no
+keys or write access. Existing/imported historical `policy_set` ops containing
+unknown names remain verifiable and materialized for backwards compatibility
+and are flagged by `secretspec-peer policy` and `secretspec-peer status`.
+Policy updates do not re-seal existing items; operators must re-`set` lagging
+items (reported by `policy` and `status`) so newly added recipients can
+decrypt them.
+
+**Future (not implemented):** Named groups (sets of member ids, with devices
+inheriting their person's membership) require a reviewed wire-format /
+admin-DAG design (for example, signed `_admin/groups/<group_id>` ops or a
+versioned policy schema with fail-closed semantics on older replicas) before
+shipping. Adding an unversioned `groups` field to draft format-0
+`StorePolicy` JSON is unsafe because older replicas ignore unknown JSON
+fields and would silently diverge on writer authorization and ciphertext
+recipients.
 
 Join flow (CLI §9):
 
@@ -353,9 +373,11 @@ Join flow (CLI §9):
 2. Optional: request carries a GitHub username; approver fetches
    `https://github.com/<user>.keys` and checks the request signature against
    those keys (TOFU / pin at approve time).
-3. Admin issues `member_add` (and initial group placement).
+3. Admin issues `member_add` (and updates policy rules with the new member id
+   where grants are required; named groups are future work — see above).
 4. Subsequent item ops sealed after that policy epoch include the new
-   recipient where grants require it.
+   recipient where grants require it. Existing items are not re-sealed
+   automatically; re-`set` them so the new recipient receives a key.
 
 ### 6.4 Cross-DAG causality, revoke races, and quarantine
 

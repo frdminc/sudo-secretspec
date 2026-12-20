@@ -3,6 +3,7 @@
 use crate::error::{Error, Result};
 use crate::identity::KeyId;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StorePolicy {
@@ -16,6 +17,69 @@ pub struct PolicyRule {
     pub profile: String,
     pub readers: Vec<String>,
     pub writers: Vec<String>,
+}
+
+/// Validation findings for member ids referenced by a policy rule.
+///
+/// Draft format 0 does not implement named groups: every entry in `readers` and
+/// `writers` is matched literally against enrolled `member_id` values.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PolicyRuleIssues {
+    /// Entries that do not match any known member id (active or inactive).
+    pub unknown: Vec<String>,
+    /// Entries that match a known member id that is currently inactive (revoked).
+    pub inactive: Vec<String>,
+}
+
+impl PolicyRuleIssues {
+    pub fn is_clean(&self) -> bool {
+        self.unknown.is_empty() && self.inactive.is_empty()
+    }
+
+    pub fn has_unknown(&self) -> bool {
+        !self.unknown.is_empty()
+    }
+}
+
+/// Classify all `readers` and `writers` entries in `rule` against enrolled
+/// active and inactive member ids. Results are deduplicated and sorted.
+pub fn classify_rule_entries(
+    rule: &PolicyRule,
+    active_members: &BTreeSet<&str>,
+    inactive_members: &BTreeSet<&str>,
+) -> PolicyRuleIssues {
+    let mut unknown = BTreeSet::new();
+    let mut inactive = BTreeSet::new();
+    for entry in rule.readers.iter().chain(rule.writers.iter()) {
+        if active_members.contains(entry.as_str()) {
+            continue;
+        }
+        if inactive_members.contains(entry.as_str()) {
+            inactive.insert(entry.clone());
+        } else {
+            unknown.insert(entry.clone());
+        }
+    }
+    PolicyRuleIssues {
+        unknown: unknown.into_iter().collect(),
+        inactive: inactive.into_iter().collect(),
+    }
+}
+
+/// Format a policy entry for operator diagnostics so empty or whitespace-padded
+/// mistakes are obvious.
+pub fn format_policy_entry(entry: &str) -> String {
+    if entry.is_empty() {
+        "(empty)".to_string()
+    } else if entry.trim() != entry
+        || entry
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || c == ',')
+    {
+        format!("{entry:?}")
+    } else {
+        entry.to_string()
+    }
 }
 
 /// Materialized policy view for authorization / recipient selection.
@@ -94,4 +158,46 @@ pub fn parse_recipients_epoch(epoch: &str) -> Option<Vec<KeyId>> {
             .map(str::to_string)
             .collect(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classify_rule_entries_partitions_active_inactive_unknown() {
+        let active: BTreeSet<&str> = ["member:alice", "ci:nightly"].into_iter().collect();
+        let inactive: BTreeSet<&str> = ["member:revoked"].into_iter().collect();
+        let rule = PolicyRule {
+            profile: "dev".into(),
+            readers: vec![
+                "member:alice".into(),
+                "maintainers".into(),
+                "member:revoked".into(),
+                "ci:nightly".into(),
+                "maintainers".into(),
+            ],
+            writers: vec!["maintainers".into(), "contributors".into(), "".into()],
+        };
+        let issues = classify_rule_entries(&rule, &active, &inactive);
+        assert_eq!(issues.unknown, vec!["", "contributors", "maintainers"]);
+        assert_eq!(issues.inactive, vec!["member:revoked"]);
+        assert!(issues.has_unknown());
+        assert!(!issues.is_clean());
+    }
+
+    #[test]
+    fn format_policy_entry_highlights_blank_and_whitespace() {
+        assert_eq!(format_policy_entry(""), "(empty)");
+        assert_eq!(format_policy_entry(" member:alice"), "\" member:alice\"");
+        assert_eq!(format_policy_entry("github:alice"), "github:alice");
+        assert_eq!(
+            format_policy_entry("ghost\nrecipient-lag  none"),
+            "\"ghost\\nrecipient-lag  none\""
+        );
+        assert_eq!(format_policy_entry("ghost\rspoof"), "\"ghost\\rspoof\"");
+        assert_eq!(format_policy_entry("a\tb"), "\"a\\tb\"");
+        assert_eq!(format_policy_entry("a\x1b[31mb"), "\"a\\u{1b}[31mb\"");
+        assert_eq!(format_policy_entry("a,b"), "\"a,b\"");
+    }
 }

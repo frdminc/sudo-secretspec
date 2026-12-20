@@ -7,14 +7,15 @@ use crate::envelope::{
 use crate::error::{Error, Result};
 use crate::identity::{DeviceIdentity, DevicePublic, KeyId};
 use crate::policy::{
-    PolicyView, StorePolicy, encode_recipients_epoch, parse_recipients_epoch, split_item,
+    PolicyRule, PolicyRuleIssues, PolicyView, StorePolicy, classify_rule_entries,
+    encode_recipients_epoch, format_policy_entry, parse_recipients_epoch, split_item,
 };
 use crate::types::{
     AdminBody, ConflictPolicy, HeadView, Hlc, InnerOp, ItemState, MemberRole, OpKind, VerifiedOp,
     admin_member_item, admin_policy_item, revision_for,
 };
 use rusqlite::{Connection, OptionalExtension, params};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -397,9 +398,11 @@ impl Replica {
         self.recipients_for_item_keys(&[])
     }
 
-    /// Recipients for an item put: policy readers∪writers for the profile, plus
-    /// every active admin. CI keys are included only with an explicit profile
-    /// grant. With no matching policy, every active non-CI member (and admins).
+    /// Recipients for an item put: policy readers∪writers (matched literally
+    /// against enrolled member ids — named groups are not implemented in draft
+    /// format 0) for the profile, plus every active admin. CI keys are included
+    /// only with an explicit profile grant. With no matching policy, every
+    /// active non-CI member (and admins).
     fn recipient_key_ids_for_item(&self, item: &str) -> Result<Vec<KeyId>> {
         let view = self.current_policy_view()?;
         if matches!(view, PolicyView::Conflict) {
@@ -684,8 +687,157 @@ impl Replica {
         Ok(sealed)
     }
 
+    /// Classify all `readers` and `writers` entries in `rule` against known
+    /// enrolled member ids (active vs inactive vs unknown).
+    pub fn validate_policy_rule(&self, rule: &PolicyRule) -> Result<PolicyRuleIssues> {
+        let mut active = HashSet::new();
+        let mut inactive = HashSet::new();
+        let mut stmt = self.conn.prepare("SELECT member_id, active FROM members")?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+        })?;
+        for row in rows {
+            let (member_id, is_active) = row?;
+            if is_active == 1 {
+                active.insert(member_id);
+            } else {
+                inactive.insert(member_id);
+            }
+        }
+        let active_refs: BTreeSet<&str> = active.iter().map(String::as_str).collect();
+        let inactive_refs: BTreeSet<&str> = inactive.iter().map(String::as_str).collect();
+        Ok(classify_rule_entries(rule, &active_refs, &inactive_refs))
+    }
+
+    /// Return non-admin active `put` head items whose recorded recipients omit
+    /// one or more currently authorized recipient keys (recipient lag / needs
+    /// re-seal after policy or membership updates).
+    ///
+    /// If `profile_filter` is `Some(profile)`, only items governed by that
+    /// profile rule are returned (`"*"` excludes profiles shadowed by an exact
+    /// rule). Returns an empty list under [`PolicyView::Conflict`].
+    pub fn items_missing_recipients(
+        &self,
+        profile_filter: Option<&str>,
+    ) -> Result<Vec<(String, Vec<KeyId>)>> {
+        let policy = match self.current_policy_view()? {
+            PolicyView::Conflict => return Ok(Vec::new()),
+            PolicyView::Default => None,
+            PolicyView::Rules(p) => Some(p),
+        };
+        let heads: Vec<(String, String)> = {
+            let mut stmt = self.conn.prepare(
+                "SELECT o.item, o.op_id
+                 FROM ops o
+                 WHERE o.quarantined = 0
+                   AND o.rejected = 0
+                   AND o.kind = 'put'
+                   AND o.item NOT LIKE '_admin/%'
+                   AND NOT EXISTS (
+                     SELECT 1 FROM op_parents p
+                     JOIN ops c ON c.op_id = p.op_id
+                     WHERE p.parent_id = o.op_id
+                       AND c.item = o.item
+                       AND c.quarantined = 0 AND c.rejected = 0
+                   )
+                 ORDER BY o.item, o.op_id",
+            )?;
+            let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+            rows.collect::<std::result::Result<_, _>>()?
+        };
+        let mut missing_by_item: BTreeMap<String, BTreeSet<KeyId>> = BTreeMap::new();
+        for (item, op_id) in heads {
+            if let Some(filter) = profile_filter {
+                let Some((_, item_profile, _)) = split_item(&item) else {
+                    continue;
+                };
+                if filter == "*" {
+                    if policy
+                        .as_ref()
+                        .is_some_and(|p| p.exact_rule(item_profile).is_some())
+                    {
+                        continue;
+                    }
+                } else if item_profile != filter {
+                    continue;
+                }
+            }
+            let expected: BTreeSet<KeyId> = self
+                .recipient_key_ids_for_item(&item)?
+                .into_iter()
+                .collect();
+            let actual: BTreeSet<KeyId> = {
+                let mut stmt = self
+                    .conn
+                    .prepare("SELECT key_id FROM op_recipients WHERE op_id = ?1")?;
+                let rows = stmt.query_map(params![op_id], |row| row.get::<_, String>(0))?;
+                let mut ids = BTreeSet::new();
+                for row in rows {
+                    ids.insert(row?);
+                }
+                ids
+            };
+            let missing: Vec<KeyId> = expected.difference(&actual).cloned().collect();
+            if !missing.is_empty() {
+                missing_by_item.entry(item).or_default().extend(missing);
+            }
+        }
+        Ok(missing_by_item
+            .into_iter()
+            .map(|(item, keys)| (item, keys.into_iter().collect()))
+            .collect())
+    }
+
     pub fn set_policy(&mut self, policy: &StorePolicy) -> Result<VerifiedOp> {
         self.ensure_admin()?;
+        let mut seen_profiles = BTreeSet::new();
+        for rule in &policy.rules {
+            if rule.profile.is_empty() || rule.profile.chars().any(char::is_control) {
+                return Err(Error::msg(format!(
+                    "invalid policy rule profile {}: must be non-empty and contain no control characters",
+                    format_policy_entry(&rule.profile)
+                )));
+            }
+            if !seen_profiles.insert(rule.profile.as_str()) {
+                return Err(Error::msg(format!(
+                    "duplicate policy rule for profile {}",
+                    format_policy_entry(&rule.profile)
+                )));
+            }
+        }
+        let previous = match self.current_policy_view()? {
+            PolicyView::Rules(existing) => Some(existing),
+            PolicyView::Default | PolicyView::Conflict => None,
+        };
+        // Reject unknown member ids on newly added or modified rules so
+        // placeholder group names fail closed instead of granting nobody.
+        // Leave unchanged pre-existing legacy rules intact so unrelated profile
+        // edits and `ci-identity` continue to work until operators migrate them.
+        for rule in &policy.rules {
+            let unchanged = previous
+                .as_ref()
+                .and_then(|p| p.exact_rule(&rule.profile))
+                .is_some_and(|old| old == rule);
+            if unchanged {
+                continue;
+            }
+            let issues = self.validate_policy_rule(rule)?;
+            if issues.has_unknown() {
+                let listed = issues
+                    .unknown
+                    .iter()
+                    .map(|e| format_policy_entry(e))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                return Err(Error::msg(format!(
+                    "policy rule for profile '{}' references unknown member id(s): {listed} \
+                     (named groups are not implemented in draft format 0; use enrolled member ids \
+                     from `secretspec-peer members`, and run `secretspec-peer sync` if a member was \
+                     approved on another device)",
+                    format_policy_entry(&rule.profile)
+                )));
+            }
+        }
         let item = admin_policy_item();
         let parents = self.heads_for_item(&item)?;
         let blob = policy.encode()?;

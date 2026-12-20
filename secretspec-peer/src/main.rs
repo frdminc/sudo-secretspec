@@ -63,7 +63,7 @@ enum Commands {
     },
     /// List members, devices, and roles.
     Members { store: String },
-    /// Show or set reader/writer groups for a profile.
+    /// Show or set literal reader/writer member ids for a profile (named groups are not implemented in format 0).
     Policy {
         store: String,
         #[arg(long)]
@@ -590,6 +590,34 @@ fn cmd_members(store: &str) -> Result<(), ExitCode> {
     Ok(())
 }
 
+fn print_policy_rule_warnings(profile: &str, issues: &secretspec_peer::policy::PolicyRuleIssues) {
+    let profile_display = secretspec_peer::policy::format_policy_entry(profile);
+    if issues.has_unknown() {
+        let listed = issues
+            .unknown
+            .iter()
+            .map(|e| secretspec_peer::policy::format_policy_entry(e))
+            .collect::<Vec<_>>()
+            .join(", ");
+        eprintln!(
+            "warning: policy profile '{profile_display}' references unknown member id(s): {listed} \
+             (named groups are not implemented in draft format 0; entries match member ids literally)"
+        );
+    }
+    if !issues.inactive.is_empty() {
+        let listed = issues
+            .inactive
+            .iter()
+            .map(|e| secretspec_peer::policy::format_policy_entry(e))
+            .collect::<Vec<_>>()
+            .join(", ");
+        eprintln!(
+            "warning: policy profile '{profile_display}' references inactive (revoked) member id(s): {listed} \
+             (inactive members receive no keys and cannot write)"
+        );
+    }
+}
+
 fn cmd_policy(
     store: &str,
     profile: Option<&str>,
@@ -597,39 +625,96 @@ fn cmd_policy(
     writers: Option<Vec<String>>,
 ) -> Result<(), ExitCode> {
     let (mut replica, relay) = open_store(store)?;
-    if let (Some(profile), Some(readers), Some(writers)) = (profile, readers, writers) {
-        let mut policy = replica.current_policy().map_err(|e| {
-            eprintln!("error: {e}");
-            ExitCode::from(1)
-        })?;
-        policy.upsert_rule(PolicyRule {
-            profile: profile.to_string(),
-            readers,
-            writers,
-        });
-        replica.set_policy(&policy).map_err(|e| {
-            eprintln!("error: {e}");
-            ExitCode::from(1)
-        })?;
-        if let Some(relay) = &relay {
-            let _ = secretspec_peer::push_from(&replica, relay);
-        }
-        println!("updated policy for profile {profile}");
-    } else {
-        let policy = replica.current_policy().map_err(|e| {
-            eprintln!("error: {e}");
-            ExitCode::from(1)
-        })?;
-        if policy.rules.is_empty() {
-            println!("(no policy; all active members are readers/writers)");
-        }
-        for rule in policy.rules {
+    match (profile, readers, writers) {
+        (Some(profile), Some(readers), Some(writers)) => {
+            let mut policy = replica.current_policy().map_err(|e| {
+                eprintln!("error: {e}");
+                ExitCode::from(1)
+            })?;
+            let rule = PolicyRule {
+                profile: profile.to_string(),
+                readers,
+                writers,
+            };
+            let issues = replica.validate_policy_rule(&rule).map_err(|e| {
+                eprintln!("error: {e}");
+                ExitCode::from(1)
+            })?;
+            policy.upsert_rule(rule);
+            replica.set_policy(&policy).map_err(|e| {
+                eprintln!("error: {e}");
+                ExitCode::from(1)
+            })?;
+            if let Some(relay) = &relay {
+                let _ = secretspec_peer::push_from(&replica, relay);
+            }
             println!(
-                "profile={} readers={} writers={}",
-                rule.profile,
-                rule.readers.join(","),
-                rule.writers.join(",")
+                "updated policy for profile {}",
+                secretspec_peer::policy::format_policy_entry(profile)
             );
+            if !issues.inactive.is_empty() {
+                print_policy_rule_warnings(profile, &issues);
+            }
+            match replica.items_missing_recipients(Some(profile)) {
+                Ok(lagging) if !lagging.is_empty() => {
+                    println!(
+                        "note: policy changes do not re-seal existing items; re-set these item(s) so all current recipients can decrypt:"
+                    );
+                    for (item, missing) in lagging {
+                        println!("  {item} (missing {} recipient key(s))", missing.len());
+                    }
+                }
+                Ok(_) => {
+                    println!(
+                        "note: policy changes do not re-seal existing items; re-set existing items if recipients changed."
+                    );
+                }
+                Err(e) => {
+                    eprintln!("warning: could not check recipient lag: {e}");
+                }
+            }
+        }
+        (None, None, None) => match replica.current_policy_view() {
+            Ok(secretspec_peer::PolicyView::Conflict) => {
+                return fail(
+                    "policy conflict: concurrent policy_set heads; resolve before updating",
+                );
+            }
+            Ok(secretspec_peer::PolicyView::Default) => {
+                println!("(no policy; all active members are readers/writers)");
+            }
+            Ok(secretspec_peer::PolicyView::Rules(policy)) => {
+                if policy.rules.is_empty() {
+                    println!("(no policy; all active members are readers/writers)");
+                }
+                for rule in &policy.rules {
+                    let readers = rule
+                        .readers
+                        .iter()
+                        .map(|e| secretspec_peer::policy::format_policy_entry(e))
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    let writers = rule
+                        .writers
+                        .iter()
+                        .map(|e| secretspec_peer::policy::format_policy_entry(e))
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    println!(
+                        "profile={} readers={} writers={}",
+                        secretspec_peer::policy::format_policy_entry(&rule.profile),
+                        readers,
+                        writers
+                    );
+                    if let Ok(issues) = replica.validate_policy_rule(rule) {
+                        print_policy_rule_warnings(&rule.profile, &issues);
+                    }
+                }
+            }
+            Err(e) => return fail(e),
+        },
+        _ => {
+            return fail("setting policy requires --profile, --readers, and --writers together");
         }
     }
     Ok(())
@@ -691,6 +776,48 @@ fn cmd_status(store: &str) -> Result<(), ExitCode> {
     let quarantine = replica.list_quarantine().unwrap_or_default();
     for (op_id, item) in quarantine {
         println!("quarantine  {item}  op={}", &op_id[..16.min(op_id.len())]);
+    }
+    match replica.current_policy_view() {
+        Ok(secretspec_peer::PolicyView::Conflict) => {
+            println!("policy-conflict  concurrent policy_set heads");
+        }
+        Ok(secretspec_peer::PolicyView::Rules(policy)) => {
+            for rule in &policy.rules {
+                if let Ok(issues) = replica.validate_policy_rule(rule) {
+                    if issues.has_unknown() {
+                        let listed = issues
+                            .unknown
+                            .iter()
+                            .map(|e| secretspec_peer::policy::format_policy_entry(e))
+                            .collect::<Vec<_>>()
+                            .join(",");
+                        println!(
+                            "policy-warning  profile={}  unknown={listed} (named groups are not implemented in format 0)",
+                            secretspec_peer::policy::format_policy_entry(&rule.profile)
+                        );
+                    }
+                    if !issues.inactive.is_empty() {
+                        let listed = issues
+                            .inactive
+                            .iter()
+                            .map(|e| secretspec_peer::policy::format_policy_entry(e))
+                            .collect::<Vec<_>>()
+                            .join(",");
+                        println!(
+                            "policy-warning  profile={}  inactive={listed}",
+                            secretspec_peer::policy::format_policy_entry(&rule.profile)
+                        );
+                    }
+                }
+            }
+        }
+        Ok(secretspec_peer::PolicyView::Default) | Err(_) => {}
+    }
+    for (item, missing) in replica.items_missing_recipients(None).unwrap_or_default() {
+        println!(
+            "recipient-lag  {item}  missing {} recipient key(s)",
+            missing.len()
+        );
     }
     match &relay {
         Some(RelayUri::Dir(root)) => {
