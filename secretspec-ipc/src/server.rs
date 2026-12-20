@@ -1,6 +1,6 @@
 use crate::deadline::instant_from_unix_ms;
 use crate::error::{ErrorKind, RpcError};
-use crate::frame::{AsyncFrameReader, write_frame};
+use crate::frame::AsyncFrameReader;
 use crate::jsonrpc::{Envelope, Notification, Request, RequestId, Response};
 use crate::protocol::{
     CancelParams, EmptyParams, InitializeParams, InitializeResult, Limits, Product, rpc,
@@ -179,6 +179,7 @@ impl Peer {
             payload,
             limit,
             committed: None,
+            release_permit: None,
         };
         let queued = tokio::select! {
             biased;
@@ -312,6 +313,7 @@ struct WriterCommand {
     payload: Zeroizing<Vec<u8>>,
     limit: usize,
     committed: Option<oneshot::Sender<std::result::Result<(), ()>>>,
+    release_permit: Option<OwnedSemaphorePermit>,
 }
 
 /// Serve exactly one application session on a private byte stream.
@@ -340,9 +342,14 @@ where
     let writer_disconnected = disconnected.clone();
     let mut writer_task = tokio::spawn(async move {
         while let Some(command) = writer_rx.recv().await {
-            let outcome = write_frame(&mut writer, &command.payload, command.limit)
-                .await
-                .map_err(|_| ());
+            let outcome = write_frame_releasing_permit(
+                &mut writer,
+                &command.payload,
+                command.limit,
+                command.release_permit,
+            )
+            .await
+            .map_err(|_| ());
             if let Some(committed) = command.committed {
                 let _ = committed.send(outcome);
             }
@@ -366,6 +373,10 @@ where
     // Replaced with the negotiated permit count during initialization; no
     // application call can be dispatched before that happens.
     let mut semaphore = Arc::new(Semaphore::new(1));
+    // Bounds post-write `request_finished` + `inflight.remove` cleanup tasks so
+    // slow cleanup cannot grow `tasks` unboundedly while still allowing an
+    // immediate sequential follow-up request when `max_in_flight == 1`.
+    let mut cleanup_semaphore = Arc::new(Semaphore::new(2));
     let mut shutdown_request: Option<(RequestId, Instant)> = None;
     let mut drained = false;
     // A transport or protocol failure must still cancel in-flight work, join
@@ -509,6 +520,8 @@ where
                         Arc::new(Semaphore::new(limits.max_in_flight));
                     active_limit = limits.max_frame_bytes;
                     semaphore = Arc::new(Semaphore::new(limits.max_in_flight));
+                    cleanup_semaphore =
+                        Arc::new(Semaphore::new(limits.max_in_flight.saturating_add(1)));
                     advertised_capabilities = capabilities.into_iter().collect();
                     initialized = true;
                     continue;
@@ -592,6 +605,16 @@ where
                         continue;
                     }
                 };
+                let cleanup_permit = match cleanup_semaphore.clone().try_acquire_owned() {
+                    Ok(permit) => permit,
+                    Err(_) => {
+                        drop(permit);
+                        let response =
+                            Response::error(Some(request.id), RpcError::unavailable(None));
+                        let _ = commit(&writer_tx, response, active_limit).await;
+                        continue;
+                    }
+                };
 
                 let cancellation = CancellationToken::new();
                 inflight
@@ -609,7 +632,6 @@ where
                 let task_inflight = inflight.clone();
                 let task_disconnected = disconnected.clone();
                 tasks.spawn(async move {
-                    let _permit = permit;
                     run_call(
                         request,
                         context,
@@ -618,6 +640,8 @@ where
                         task_inflight,
                         task_disconnected,
                         active_limit,
+                        permit,
+                        cleanup_permit,
                     )
                     .await;
                 });
@@ -938,6 +962,34 @@ async fn handle_notification(
     }
 }
 
+/// Write a framed payload while holding `release_permit` until all bytes before
+/// the trailing delimiter have been written, so write backpressure blocks before
+/// admitting an `(N + 1)`-th pipelined request while sequential clients still
+/// see the permit released before the final frame byte arrives.
+async fn write_frame_releasing_permit<W>(
+    writer: &mut W,
+    payload: &[u8],
+    limit: usize,
+    release_permit: Option<OwnedSemaphorePermit>,
+) -> Result<()>
+where
+    W: AsyncWrite + Unpin,
+{
+    use tokio::io::AsyncWriteExt;
+    let frame = Zeroizing::new(crate::frame::encode(payload, limit)?);
+    if frame.len() > 1 {
+        writer.write_all(&frame[..frame.len() - 1]).await?;
+        drop(release_permit);
+        writer.write_all(&frame[frame.len() - 1..]).await?;
+    } else {
+        drop(release_permit);
+        writer.write_all(&frame).await?;
+    }
+    writer.flush().await?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn run_call<H: ApplicationHandler>(
     request: Request,
     context: RequestContext,
@@ -946,6 +998,8 @@ async fn run_call<H: ApplicationHandler>(
     inflight: Arc<Mutex<HashMap<RequestId, CancellationToken>>>,
     disconnected: CancellationToken,
     limit: usize,
+    permit: OwnedSemaphorePermit,
+    cleanup_permit: OwnedSemaphorePermit,
 ) {
     let mut operation = Box::pin(handler.call(context.clone(), &request.method, request.params));
     let response = tokio::select! {
@@ -957,6 +1011,8 @@ async fn run_call<H: ApplicationHandler>(
             let _ = operation.await;
             handler.request_finished(request.id, false).await;
             inflight.lock().await.remove(&request.id);
+            drop(permit);
+            drop(cleanup_permit);
             return;
         }
         _ = context.cancellation.cancelled() => {
@@ -967,10 +1023,13 @@ async fn run_call<H: ApplicationHandler>(
             let _ = operation.await;
             handler.request_finished(request.id, false).await;
             inflight.lock().await.remove(&request.id);
+            drop(permit);
+            drop(cleanup_permit);
             return;
         }
         result = &mut operation => response_from_result(request.id, result),
     };
+    let mut permit = Some(permit);
     let committed = commit_application_before(
         &writer,
         response,
@@ -978,10 +1037,13 @@ async fn run_call<H: ApplicationHandler>(
         context.deadline,
         &context.cancellation,
         &disconnected,
+        &mut permit,
     )
     .await;
     handler.request_finished(request.id, committed).await;
     inflight.lock().await.remove(&request.id);
+    drop(permit);
+    drop(cleanup_permit);
 }
 
 /// Deadline and cancellation are themselves terminal outcomes. The channel is
@@ -998,6 +1060,7 @@ async fn send_terminal(
             payload,
             limit,
             committed: None,
+            release_permit: None,
         })
         .await
         .map_err(|_| Error::Closed)
@@ -1041,6 +1104,7 @@ async fn commit_application_before(
     deadline: Instant,
     cancellation: &CancellationToken,
     disconnected: &CancellationToken,
+    permit: &mut Option<OwnedSemaphorePermit>,
 ) -> bool {
     let encoded = response
         .validate_wire_integers()
@@ -1067,39 +1131,41 @@ async fn commit_application_before(
         }
     };
     let (committed_tx, committed_rx) = oneshot::channel();
-    let command = WriterCommand {
-        payload,
-        limit,
-        committed: Some(committed_tx),
-    };
 
     // Only cancellation/deadline that wins before enqueue may replace the
     // application response. Once the writer owns a frame, it is the sole
     // terminal outcome; a later write timeout closes the session instead of
     // queueing a second response.
-    let enqueued = tokio::select! {
+    let reserved = tokio::select! {
         biased;
         _ = tokio::time::sleep_until(deadline) => {
             cancellation.cancel();
             let response = Response::error(request_id, RpcError::new(ErrorKind::DeadlineExceeded));
             let _ = send_terminal(writer, response, limit).await;
-            false
+            return false;
         }
         _ = cancellation.cancelled() => {
             let response = Response::error(request_id, RpcError::new(ErrorKind::Cancelled));
             let _ = send_terminal(writer, response, limit).await;
-            false
+            return false;
         }
-        result = writer.send(command) => result.is_ok(),
+        result = writer.reserve() => result,
     };
-    if !enqueued {
+    let Ok(slot) = reserved else {
         return false;
-    }
+    };
 
     // The terminal response now precedes any later writer command. End the
-    // child callback lifetime before waiting for the bytes to commit so no
-    // detached callback can be queued behind its parent response.
+    // child callback lifetime before transferring the permit or letting the
+    // writer emit the bytes so no detached callback can be queued behind its
+    // parent response.
     cancellation.cancel();
+    slot.send(WriterCommand {
+        payload,
+        limit,
+        committed: Some(committed_tx),
+        release_permit: permit.take(),
+    });
 
     match tokio::time::timeout_at(deadline, committed_rx).await {
         Ok(Ok(Ok(()))) => application_response,
@@ -1123,6 +1189,7 @@ async fn commit(
                 payload,
                 limit,
                 committed: Some(committed_tx),
+                release_permit: None,
             })
             .await
             .map_err(|_| Error::Closed)?;
