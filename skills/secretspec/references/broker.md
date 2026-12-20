@@ -48,6 +48,8 @@ not the installed client.
 | `export-declarations --reason R` | The manifest's exact bytes: names and descriptions, never values. |
 | `restore`, `destroy` | Value history; operator decisions (see below). |
 | `audit-verify` | Verify the audit ledger's hash chain. No reason. |
+| `audit-rotate` | Root-only ledger rotation (0.21.1-sudo.18+); requires authenticated sudo, never NOPASSWD. Takes `--archive-dir` or `--discard`, plus `--yes`. Leaves secrets, declarations and history untouched; refuses while a write, lock or backup `audit_anchor` is active. No reason. |
+| `amend-declarations` | Apply a reviewed declaration amendment (0.21.1-sudo.16+); requires authenticated sudo. Takes `--reviewed-manifest`, `--reviewed-sha256`, `--expected-runtime-sha256` (or `--recover`) and `--reason`. |
 | `doctor` | Drift and health check. No reason. |
 | `backup status\|run\|restore` | Independent backups. No reason. |
 | `install`, `uninstall`, `rollback` | Operator-only lifecycle. |

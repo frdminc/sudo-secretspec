@@ -72,6 +72,8 @@ REQUIRED_FILES = frozenset(
         f"{SHARE}/skills/secretspec/references/broker.md",
         f"{SHARE}/skills/secretspec/references/collect.md",
         f"{SHARE}/skills/secretspec/scripts/secrets-collect.py",
+        # Deprecated compatibility shim retained for one release (#43); gate
+        # removal on version in required_files() once install-skills.sh drops it.
         f"{SHARE}/skills/sudo-secretspec/SKILL.md",
         f"{SHARE}/skills/sudo-secretspec/scripts/secrets-collect.py",
         f"{SHARE}/backup/install.py",

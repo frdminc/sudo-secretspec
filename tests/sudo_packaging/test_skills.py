@@ -177,3 +177,31 @@ def test_package_builders_use_the_shared_skill_installer(script):
 def test_homebrew_formula_installs_both_skill_directories():
     text = (ROOT / "packaging/homebrew/sudo-secretspec.rb").read_text("utf-8")
     assert '.install "skills/secretspec", "skills/sudo-secretspec"' in text
+
+
+def test_secretspec_is_canonical_and_downstream_markers_are_balanced():
+    text = (SKILLS / "secretspec/SKILL.md").read_text(encoding="utf-8")
+    markers = re.findall(r"<!-- downstream:(start|end) -->", text)
+    assert markers == ["start", "end"] * (len(markers) // 2) and markers
+    for heading in (
+        "## 2. Managed mode",
+        "## 3. Project mode",
+        "## 4. Team sharing (SOPS/age)",
+    ):
+        assert heading in text
+
+
+def test_sudo_secretspec_entry_is_a_deprecated_thin_shim():
+    skill_path = SKILLS / "sudo-secretspec/SKILL.md"
+    fields = frontmatter(skill_path)
+    assert "deprecated" in fields["description"].lower()
+    assert "secretspec" in fields["description"]
+    text = skill_path.read_text(encoding="utf-8")
+    assert "**Deprecated:**" in text
+    assert "`../secretspec/SKILL.md`" in text
+    assert len(text.splitlines()) <= 60
+    helper = (SKILLS / "sudo-secretspec/scripts/secrets-collect.py").read_text(
+        encoding="utf-8"
+    )
+    assert "deprecated" in helper.lower()
+    assert '"secretspec", "scripts", "secrets-collect.py"' in helper

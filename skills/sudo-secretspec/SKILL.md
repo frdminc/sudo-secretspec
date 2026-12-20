@@ -1,15 +1,19 @@
 ---
 name: sudo-secretspec
-description: Use managed credentials through the privilege-separated sudo-secretspec client instead of touching a secret store directly. Use when a task needs an API key, token, or password; when a credential must be declared, set, rotated, read, deleted, or injected into a child process; or when the boundary, drift checker, or audit ledger reports an error. Compatibility entry for the secretspec skill, managed mode.
+description: Deprecated compatibility alias for the secretspec skill (managed mode). Use /secretspec instead. Use managed credentials through the privilege-separated sudo-secretspec client instead of touching a secret store directly.
 license: Apache-2.0
 compatibility: Needs the installed sudo-secretspec client (macOS or Linux) and the secretspec skill shipped beside this one.
 ---
 
-# sudo-secretspec
+# sudo-secretspec (deprecated alias)
 
-This entry keeps `/sudo-secretspec` working. The guidance now lives in the
-`secretspec` skill, in the directory beside this one. Invoking this entry
-selects its **managed** mode.
+> **Deprecated:** `/secretspec` is now the sole canonical skill name. This
+> `/sudo-secretspec` compatibility alias is retained for one release and is
+> scheduled for removal after `0.21.1-sudo.18`. Switch prompts, configs and
+> skill links to `/secretspec`. The `sudo-secretspec` CLI binary keeps its name.
+
+The guidance now lives in the `secretspec` skill, in the directory beside this
+one. Invoking this alias selects its **managed** mode.
 
 Resolve this skill's directory to its real path (it may be a symlink), then read:
 

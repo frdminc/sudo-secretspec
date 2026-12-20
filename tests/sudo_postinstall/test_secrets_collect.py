@@ -19,6 +19,7 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "skills/secretspec/scripts/secrets-collect.py"
+# Deprecated compatibility shim path retained for one release (#43).
 OLD_SCRIPT = ROOT / "skills/sudo-secretspec/scripts/secrets-collect.py"
 VALUE = "s3cretVALUE0123"
 LEN = len(VALUE)

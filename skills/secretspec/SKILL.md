@@ -21,7 +21,8 @@ never pass through you.
   write values to standard output.
 - Never list a child's environment: no `env`, `printenv`, `set`,
   `/proc/*/environ`, shell tracing (`set -x`) or crash dumps under `run`.
-- Pass a short, non-secret `--reason` on every command that accepts one.
+- Pass a short, non-secret `--reason` on every command that accepts one, and
+  keep `require_reason` intact (default `"agents"`).
 - Change stored values or declarations (`add`, `set`, `delete`, `import`) only
   when the user's request covers that name in that target.
 - When a command fails, report the non-secret part of the error and stop. Do not
@@ -39,6 +40,10 @@ never pass through you.
 Look for a managed boundary first. User, host and organisation instructions that
 name a credential broker, wrapper or policy make the host managed.
 <!-- downstream:start -->
+
+`/secretspec` is the sole canonical skill name; the legacy `/sudo-secretspec`
+entry is a deprecated compatibility alias scheduled for removal after
+`0.21.1-sudo.18` (the `sudo-secretspec` CLI binary keeps its name).
 
 This distribution's broker is `sudo-secretspec`. This check reads no secrets:
 
@@ -85,7 +90,8 @@ user's explicit authorisation.
 
 ### Preflight
 
-1. `secretspec --version`.
+1. `secretspec --version`. Features marked `0.22+` below require a matching
+   CLI release.
 2. Check for inherited overrides. This prints variable names only:
 
    ```sh
@@ -95,8 +101,10 @@ user's explicit authorisation.
    ```
 
    If one is set and the user did not ask for it, ask before continuing.
-3. Read `secretspec.toml` for names, profiles and provider routes. On a managed
-   host, confirm that no route leads to the broker's store.
+3. Read `secretspec.toml` for names, profiles, scopes and provider routes. On
+   0.22+, `secretspec config show` reports which manifest, profile, scope,
+   provider and source apply without fetching secrets, and redacts provider
+   URIs. On a managed host, confirm that no route leads to the broker's store.
 4. Pin the target: pass `-P PROFILE` and `-p PROVIDER` explicitly. Without
    `-p`, a read can move down a secret's `providers` chain after a miss or an
    error. `-p` with a single provider replaces the chain for every secret in the
@@ -104,27 +112,37 @@ user's explicit authorisation.
    Writes go to the first provider only. If you cannot say which provider is
    intended, ask.
 
-`secretspec config ... show` and `... list` print provider URIs unredacted. Do
-not paste their output.
+`secretspec config global show` and `secretspec config global provider list`
+print provider URIs unredacted. Do not paste their output.
 
 ### Commands
 
 ```sh
-secretspec init --from .env                      # declare names found in a dotenv file
-secretspec add NAME -d "purpose" -P PROFILE --reason "..."             # declare only
-secretspec set NAME -P PROFILE -p PROVIDER --reason "..."              # store a value
-secretspec run -P PROFILE -p PROVIDER --reason "..." -- COMMAND ARGS   # use it
-secretspec delete NAME -P PROFILE -p PROVIDER --reason "..."           # remove a value
+secretspec init --from dotenv://.env                                               # declare names from a dotenv file
+secretspec add NAME -d "purpose" -P PROFILE --reason "..." [--optional|--required] # declare only (flags 0.22+)
+secretspec set NAME -P PROFILE -p PROVIDER --reason "..."                          # store a value
+secretspec run -P PROFILE -p PROVIDER [-S SCOPE] --reason "..." -- COMMAND ARGS    # use it
+secretspec delete NAME -P PROFILE -p PROVIDER --reason "..."                       # remove a value
 ```
 
-`import` copies values between providers, and `--delete-source` removes the
-originals. Run either only on an explicit request.
+When you control the application code, prefer a SecretSpec SDK so resolved
+values go straight to the client instead of into the process environment (use
+`as_path = true` when a client expects a file path).
 
-`run` starts the program with your environment plus the resolved secrets and
-does not mask its output. A missing required secret stops the program from
-starting. A missing optional secret can leave an older inherited variable of the
-same name in place. `run` can also generate and store a declared `generate`
-secret, and can prompt on the terminal for a `prompt = true` secret.
+`import FROM_PROVIDER [-P PROFILE] --reason "..."` copies values between
+providers (`-P PROFILE` is 0.22+), and `--delete-source` (0.18+) removes the
+originals after confirming the destination matches. Run either only on an
+explicit request.
+
+`run` starts the program with your environment plus the resolved secrets. Use
+`-S SCOPE` (0.17+) to limit resolution to a consumer's subset; excluded
+secrets are removed from the child environment even if inherited. On 0.22+,
+`run` masks exact secret values in child stdout and stderr (older releases do
+not); transformed values and file writes can still leak in any release. A
+missing required secret stops the program from starting. Without `-S`, a
+missing optional secret can leave an older inherited variable of the same name
+in place. `run` can also generate and store a declared `generate` secret, and
+can prompt on the terminal for a `prompt = true` secret.
 
 ### Supplying a value
 
@@ -148,7 +166,8 @@ secretspec check --json --reason "verify required secrets" \
 ```
 
 - Report each secret's `name` and `status` (`resolved`, `missing_required` or
-  `missing_optional`). The JSON carries no values.
+  `missing_optional`). Neither `--json` nor `--explain` (human-readable)
+  prompts or generates/stores secrets, and neither prints values.
 - Exit 0 means no required secret is missing. A non-zero exit with JSON means a
   requirement failed. A non-zero exit without JSON is an error. Standard error
   is discarded because a parse error can quote a line of the source file; ask

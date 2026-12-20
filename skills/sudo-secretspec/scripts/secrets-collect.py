@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""Compatibility entry point: the collection helper ships with the `secretspec` skill."""
+"""Deprecated compatibility entry point (retained for one release, #43).
+
+The collection helper ships with the canonical `secretspec` skill.
+"""
 import os
 import runpy
 import sys

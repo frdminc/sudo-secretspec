@@ -77,6 +77,8 @@ class SudoSecretspec < Formula
 
     (share/"sudo-secretspec").install "sudo-secretspec/AI-GUIDANCE.md"
     (share/"sudo-secretspec").install "sudo-secretspec/sudo-secretspec-retired.toml"
+    # Canonical skill is skills/secretspec; skills/sudo-secretspec is kept as a
+    # deprecated compatibility shim for one release (#43).
     (share/"sudo-secretspec/skills").install "skills/secretspec", "skills/sudo-secretspec"
     (share/"sudo-secretspec").install "sudo-secretspec/BACKUPS.md"
     (share/"sudo-secretspec/backup").install "sudo-secretspec/backup/backup.py",
@@ -116,7 +118,10 @@ class SudoSecretspec < Formula
     refute_path_exists bin/"sudo-secretspec"
     skills = share/"sudo-secretspec/skills"
     assert_path_exists skills/"secretspec/SKILL.md"
+    assert_path_exists skills/"secretspec/references/broker.md"
+    assert_path_exists skills/"secretspec/references/collect.md"
     assert_path_exists skills/"secretspec/scripts/secrets-collect.py"
+    # Deprecated compatibility shim (retained for one release, #43).
     assert_path_exists skills/"sudo-secretspec/SKILL.md"
   end
 end

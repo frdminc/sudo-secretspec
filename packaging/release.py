@@ -179,6 +179,8 @@ LINUX_MEDIA_FILES_THROUGH_SUDO_9 = frozenset(
     }
 )
 # 0.21.1-sudo.10 and later. `packaging/install-skills.sh` lists the same skills.
+# `skills/secretspec/` is the canonical skill; `skills/sudo-secretspec/` is a
+# deprecated compatibility shim retained for one release (#43).
 LINUX_MEDIA_FILES = LINUX_MEDIA_FILES_THROUGH_SUDO_9 | {
     f"share/sudo-secretspec/skills/{name}"
     for name in (
