@@ -1393,11 +1393,14 @@ pub fn inspect_for_host(host: Host, layout: &Layout, opts: &InspectOptions) -> R
     // broker has run since, or the ledger cannot be written; either way the
     // operator should know an attempt may be open.
     const INFLIGHT_REPORT_CAP: usize = 10;
-    let stale = crate::inflight::stale_markers(
-        &layout.vault,
-        uid_for_user(&layout.service_user),
-        crate::inflight::MIN_AGE,
-    );
+    let stale = match uid_for_user(&layout.service_user) {
+        Some(service_uid) => crate::inflight::stale_markers(
+            &layout.vault,
+            Some(service_uid),
+            crate::inflight::MIN_AGE,
+        ),
+        None => Vec::new(),
+    };
     for marker in stale.iter().take(INFLIGHT_REPORT_CAP) {
         findings.push(finding(
             "INFLIGHT_STALE",
@@ -1818,6 +1821,45 @@ service_group = "{group}"
                 .iter()
                 .any(|f| f.code == "UNEXPECTED_RUNTIME_ENTRY"),
             "the marker directory is part of the runtime layout: {:?}",
+            report.findings
+        );
+    }
+
+    #[test]
+    fn unresolvable_service_user_does_not_report_or_read_inflight_markers() {
+        let tmp = tempdir().unwrap();
+        let vault = tmp.path().join("vault");
+        fs::create_dir_all(&vault).unwrap();
+        fs::set_permissions(&vault, fs::Permissions::from_mode(0o700)).unwrap();
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(300);
+
+        let dead = uuid::Uuid::new_v4();
+        let marker =
+            crate::inflight::Marker::acquire(&vault, dead, "should-not-be-read-detail").unwrap();
+        let path = marker.path().to_path_buf();
+        drop(marker);
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+
+        let mut layout = layout_for_vault(tmp.path(), &vault);
+        layout.service_user = "sudo-secretspec-no-such-user-for-test".into();
+        let report = inspect(&layout, &Default::default());
+
+        assert!(
+            !report.findings.iter().any(|f| f.code == "INFLIGHT_STALE"),
+            "unresolvable service user must fail closed instead of dropping owner check: {:?}",
+            report.findings
+        );
+        assert!(
+            !report
+                .findings
+                .iter()
+                .any(|f| f.detail.contains("should-not-be-read-detail")),
+            "marker contents must not be read when service user cannot be resolved: {:?}",
             report.findings
         );
     }

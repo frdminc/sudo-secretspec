@@ -845,8 +845,10 @@ fn run(broker: &Broker) -> Result<(), i32> {
                 }
                 Err(e) => eprintln!("broker: warning: cannot settle abandoned attempts: {e}"),
             }
-            // Polite kills (SIGTERM, SIGHUP, SIGINT) settle the open attempt
-            // before exiting; SIGKILL is covered by the marker taken below.
+            // Default-kill signals relayed by sudo (SIGTERM, SIGHUP, SIGINT,
+            // SIGQUIT, SIGALRM, SIGUSR1, SIGUSR2) settle the open attempt
+            // before exiting; SIGKILL and fault signals are covered by the
+            // marker taken below.
             // The environment is written here, while the process still has one
             // thread: the signal thread started next must never see a writer.
             set_state_home(&cfg.vault);

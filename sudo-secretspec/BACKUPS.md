@@ -45,10 +45,17 @@ ones older than a minute) appends an `unknown` event (result code 125) for it
 through the normal chained append and removes the marker. Nothing in the ledger
 is rewritten and the chain stays valid; the outcome is not invented, it is
 `unknown` because the one process that knew it is dead. A broker that receives
-`SIGTERM`, `SIGHUP` or `SIGINT` between the two events appends the `unknown`
-event itself and exits `128` plus the signal number. Backups do not include
-`.inflight`, and `doctor` reports a marker left unsettled as the advisory
-`INFLIGHT_STALE`.
+`SIGTERM`, `SIGHUP`, `SIGINT`, `SIGQUIT`, `SIGALRM`, `SIGUSR1` or `SIGUSR2`
+between the two events (when not ignored by its launcher) appends the `unknown`
+event itself and exits `128` plus the signal number. Other fatal or uncatchable
+signals (such as `SIGKILL`, `SIGABRT`, `SIGSEGV`, `SIGBUS`, `SIGFPE`, `SIGILL`,
+`SIGSYS`, `SIGXCPU`, or `SIGXFSZ`), or signals received before the handler is
+installed, rely on the kernel releasing the `.inflight` lock so the next broker
+call settles the attempt as `unknown`. Once settled as `unknown` (result code
+125 — meaning the broker did not record whether the operation succeeded or
+failed), the attempt is no longer unfinished and does not block backup capture.
+Backups do not include `.inflight`, and `doctor` reports a marker left
+unsettled as the advisory `INFLIGHT_STALE`.
 
 This covers only attempts written by a broker of that version, and only those: an
 attempt without a marker (every earlier one) is never touched, because nothing

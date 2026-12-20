@@ -686,7 +686,8 @@ fn ensure_schema(conn: &Connection) -> Result<(), AuditError> {
            singleton INTEGER PRIMARY KEY CHECK (singleton = 1),\
            sequence  INTEGER NOT NULL,\
            event_hash TEXT   NOT NULL\
-         ) STRICT;",
+         ) STRICT;\
+         CREATE INDEX IF NOT EXISTS events_transaction_id_idx ON events (transaction_id);",
     )?;
     Ok(())
 }
@@ -1113,20 +1114,14 @@ pub fn append_event(
     append_event_waiting(directory, request, WRITE_BUSY_TIMEOUT)
 }
 
-/// [`append_event`] with the busy timeout given, so a test can show the bound
-/// without waiting out the production one.
-pub(crate) fn append_event_waiting(
-    directory: &Path,
-    request: AppendEventRequest,
-    busy_timeout: Duration,
-) -> Result<AuditEvent, AuditError> {
-    // ---- Input validation (fail-closed, before opening the database) ----
-
+/// Validate the caller/row fields of an append request before opening the
+/// ledger. Returns `(reason_sha256, clean_names)` on success.
+pub(crate) fn validate_append_request(
+    request: &AppendEventRequest,
+) -> Result<(String, Vec<String>), AuditError> {
     // Operation
-    {
-        if !is_valid_operation(&request.operation) {
-            return Err(AuditError::Denied("invalid operation".into()));
-        }
+    if !is_valid_operation(&request.operation) {
+        return Err(AuditError::Denied("invalid operation".into()));
     }
 
     // Phase rules
@@ -1145,10 +1140,8 @@ pub(crate) fn append_event_waiting(
     validate_text("actor", &request.actor, 128)?;
 
     // Client
-    {
-        if !is_valid_client(request.client.as_str()) {
-            return Err(AuditError::Denied("invalid client".into()));
-        }
+    if !is_valid_client(request.client.as_str()) {
+        return Err(AuditError::Denied("invalid client".into()));
     }
 
     // Reason SHA-256
@@ -1175,13 +1168,24 @@ pub(crate) fn append_event_waiting(
     let mut clean_names: Vec<String> = request.names.to_vec();
     clean_names.sort();
     clean_names.dedup();
-    {
-        for name in &clean_names {
-            if !is_valid_secret_name(name) {
-                return Err(AuditError::Denied("invalid secret name".into()));
-            }
+    for name in &clean_names {
+        if !is_valid_secret_name(name) {
+            return Err(AuditError::Denied("invalid secret name".into()));
         }
     }
+
+    Ok((reason_sha256, clean_names))
+}
+
+/// [`append_event`] with the busy timeout given, so a test can show the bound
+/// without waiting out the production one.
+pub(crate) fn append_event_waiting(
+    directory: &Path,
+    request: AppendEventRequest,
+    busy_timeout: Duration,
+) -> Result<AuditEvent, AuditError> {
+    // ---- Input validation (fail-closed, before opening the database) ----
+    let (reason_sha256, clean_names) = validate_append_request(&request)?;
 
     // ---- Database operations ----
 
@@ -1324,6 +1328,16 @@ pub(crate) fn append_event_waiting(
     }
 }
 
+/// Error returned by [`unterminated_attempt_classified`].
+#[derive(Debug)]
+pub(crate) enum UnterminatedError {
+    /// One transaction's stored rows could not be decoded; other transactions
+    /// may still be settled.
+    Row(AuditError),
+    /// Ledger metadata, locking, I/O, or SQLite itself failed.
+    Ledger(AuditError),
+}
+
 /// The attempt of `transaction` if the ledger holds one and no terminal event
 /// follows it, as a request that repeats its identity fields.
 ///
@@ -1343,17 +1357,30 @@ pub fn unterminated_attempt(
     expected_uid: Option<u32>,
     transaction: uuid::Uuid,
 ) -> Result<Option<AppendEventRequest>, AuditError> {
+    unterminated_attempt_classified(directory, expected_uid, transaction).map_err(|e| match e {
+        UnterminatedError::Row(err) | UnterminatedError::Ledger(err) => err,
+    })
+}
+
+pub(crate) fn unterminated_attempt_classified(
+    directory: &Path,
+    expected_uid: Option<u32>,
+    transaction: uuid::Uuid,
+) -> Result<Option<AppendEventRequest>, UnterminatedError> {
     let conn = open_connection(
         directory,
         DB_NAME,
         expected_uid,
         VerifyMode::ReadOnly,
         READ_BUSY_TIMEOUT,
-    )?;
-    let mut stmt = conn.prepare(
-        "SELECT phase, operation, actor, client, reason_sha256, command_basename, names_json \
-         FROM events WHERE transaction_id = ?1 ORDER BY sequence",
-    )?;
+    )
+    .map_err(UnterminatedError::Ledger)?;
+    let mut stmt = conn
+        .prepare(
+            "SELECT phase, operation, actor, client, reason_sha256, command_basename, names_json \
+             FROM events WHERE transaction_id = ?1 ORDER BY sequence",
+        )
+        .map_err(|e| UnterminatedError::Ledger(AuditError::from(e)))?;
     type Row = (
         String,
         String,
@@ -1374,18 +1401,24 @@ pub fn unterminated_attempt(
                 row.get(5)?,
                 row.get(6)?,
             ))
-        })?
-        .collect::<Result<_, _>>()?;
+        })
+        .map_err(|e| UnterminatedError::Ledger(AuditError::from(e)))?
+        .collect::<Result<_, _>>()
+        .map_err(|e| UnterminatedError::Ledger(AuditError::from(e)))?;
 
     let mut attempt: Option<AppendEventRequest> = None;
     for (phase, operation, actor, client, reason, command_basename, names_json) in rows {
         match Outcome::from_label(&phase) {
             Some(Outcome::Attempt) => {
                 let client = ClientFamily::from_label(&client).ok_or_else(|| {
-                    AuditError::Denied(format!("invalid client in ledger: {client}"))
+                    UnterminatedError::Row(AuditError::Denied(format!(
+                        "invalid client in ledger: {client}"
+                    )))
                 })?;
                 let names: Vec<String> = serde_json::from_str(&names_json).map_err(|e| {
-                    AuditError::Denied(format!("invalid names_json in ledger: {e}"))
+                    UnterminatedError::Row(AuditError::Denied(format!(
+                        "invalid names_json in ledger: {e}"
+                    )))
                 })?;
                 attempt = Some(AppendEventRequest {
                     operation,
@@ -1403,9 +1436,9 @@ pub fn unterminated_attempt(
             // Any terminal event for the transaction settles it.
             Some(_) => return Ok(None),
             None => {
-                return Err(AuditError::Denied(format!(
+                return Err(UnterminatedError::Row(AuditError::Denied(format!(
                     "invalid phase in ledger: {phase}"
-                )));
+                ))));
             }
         }
     }
@@ -2869,5 +2902,166 @@ mod tests {
             write_lock_holder(&link).is_err(),
             "a symlinked ledger must not be followed by a root-run probe"
         );
+    }
+
+    #[test]
+    fn ensure_schema_adds_transaction_id_index_without_breaking_read_only_pre_index_dbs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = protected_dir(tmp.path());
+        let uid = Some(unsafe { libc::getuid() });
+        let db = dir.join(DB_NAME);
+
+        // Simulate a pre-index ledger created before events_transaction_id_idx existed.
+        let conn = Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE events (\
+               sequence       INTEGER PRIMARY KEY AUTOINCREMENT,\
+               timestamp_ns   INTEGER NOT NULL,\
+               transaction_id TEXT    NOT NULL,\
+               phase          TEXT    NOT NULL CHECK (phase IN ('attempt','success','failure','unknown')),\
+               operation      TEXT    NOT NULL,\
+               actor          TEXT    NOT NULL,\
+               client         TEXT    NOT NULL,\
+               reason_sha256  TEXT    NOT NULL,\
+               command_basename TEXT,\
+               names_json     TEXT    NOT NULL,\
+               result_code    INTEGER,\
+               previous_hash  TEXT    NOT NULL,\
+               event_hash     TEXT    NOT NULL UNIQUE\
+             ) STRICT;\
+             CREATE TABLE head (\
+               singleton INTEGER PRIMARY KEY CHECK (singleton = 1),\
+               sequence  INTEGER NOT NULL,\
+               event_hash TEXT   NOT NULL\
+             ) STRICT;",
+        )
+        .unwrap();
+        let tx = uuid::Uuid::new_v4();
+        let mut ev = AuditEvent {
+            sequence: 1,
+            timestamp_ns: 1,
+            transaction: tx,
+            phase: Outcome::Attempt,
+            operation: "source-get".into(),
+            actor: "alice".into(),
+            client: ClientFamily::Claude,
+            reason_sha256: sha256_hex(b"why"),
+            command_basename: None,
+            names: vec!["EXAMPLE_KEY".into()],
+            result_code: None,
+            previous_hash: ZERO_HASH.into(),
+            event_hash: String::new(),
+        };
+        ev.event_hash = compute_event_hash(ZERO_HASH, &ev);
+        conn.execute(
+            "INSERT INTO events (\
+               sequence, timestamp_ns, transaction_id, phase, operation, actor,\
+               client, reason_sha256, command_basename, names_json, result_code,\
+               previous_hash, event_hash\
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+            rusqlite::params![
+                ev.sequence,
+                ev.timestamp_ns,
+                ev.transaction.to_string(),
+                ev.phase.as_str(),
+                ev.operation,
+                ev.actor,
+                ev.client.as_str(),
+                ev.reason_sha256,
+                ev.command_basename,
+                serde_json::to_string(&ev.names).unwrap(),
+                Option::<i64>::None,
+                ev.previous_hash,
+                ev.event_hash,
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO head (singleton, sequence, event_hash) VALUES (1, ?1, ?2)",
+            rusqlite::params![ev.sequence, ev.event_hash],
+        )
+        .unwrap();
+        drop(conn);
+        fs::set_permissions(&db, fs::Permissions::from_mode(0o600)).unwrap();
+
+        // Read-only verification and lookup succeed on the pre-index DB without modifying it.
+        let bytes_before = fs::read(&db).unwrap();
+        assert_eq!(verify_read_only(&dir, uid).unwrap().count, 1);
+        assert!(unterminated_attempt(&dir, uid, tx).unwrap().is_some());
+        assert_eq!(fs::read(&db).unwrap(), bytes_before);
+        let ro =
+            Connection::open_with_flags(&db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        let has_idx_before: i64 = ro
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'events_transaction_id_idx'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(has_idx_before, 0);
+        drop(ro);
+
+        // Next read-write call lazily creates the index while preserving the chain.
+        terminal(&dir, tx, Outcome::Success, 0).unwrap();
+        assert_eq!(verify_read_only(&dir, uid).unwrap().count, 2);
+
+        let ro =
+            Connection::open_with_flags(&db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        let has_idx_after: i64 = ro
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'events_transaction_id_idx'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(has_idx_after, 1);
+
+        for sql in [
+            "EXPLAIN QUERY PLAN SELECT phase, operation, actor, client, reason_sha256, command_basename, names_json FROM events WHERE transaction_id = ?1 ORDER BY sequence",
+            "EXPLAIN QUERY PLAN SELECT operation, phase FROM events WHERE transaction_id = ?1 ORDER BY sequence DESC LIMIT 1",
+        ] {
+            let mut stmt = ro.prepare(sql).unwrap();
+            let details: Vec<String> = stmt
+                .query_map([tx.to_string()], |row| row.get::<_, String>(3))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            let joined = details.join(" | ");
+            assert!(
+                joined.contains("events_transaction_id_idx"),
+                "expected index lookup, got: {joined}"
+            );
+            assert!(
+                !joined.contains("TEMP B-TREE"),
+                "expected rowid-ordered index scan without temp sort, got: {joined}"
+            );
+        }
+    }
+
+    #[test]
+    fn unterminated_attempt_classified_separates_row_corruption_from_ledger_errors() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = protected_dir(tmp.path());
+        let uid = Some(unsafe { libc::getuid() });
+        let missing_tx = uuid::Uuid::new_v4();
+        assert!(matches!(
+            unterminated_attempt_classified(&dir, uid, missing_tx),
+            Err(UnterminatedError::Ledger(_))
+        ));
+
+        let bad_tx = uuid::Uuid::new_v4();
+        attempt(&dir, bad_tx).unwrap();
+        let conn = Connection::open(dir.join(DB_NAME)).unwrap();
+        conn.execute(
+            "UPDATE events SET names_json = 'not-json' WHERE transaction_id = ?1",
+            [bad_tx.to_string()],
+        )
+        .unwrap();
+        drop(conn);
+
+        assert!(matches!(
+            unterminated_attempt_classified(&dir, uid, bad_tx),
+            Err(UnterminatedError::Row(_))
+        ));
     }
 }
