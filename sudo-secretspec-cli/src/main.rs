@@ -40,7 +40,10 @@ enum Cmd {
     },
     /// Declare a new secret in the runtime manifest.
     ///
-    /// Creates the declaration only; it assigns no value. Follow with `set`.
+    /// Creates the declaration only; it assigns no value. Defaults to
+    /// `required = false` so declaring a name ahead of `set` does not break
+    /// `run` for unrelated consumers; pass `--required` to opt into
+    /// `required = true`. Follow with `set`.
     ///
     /// This edits the runtime manifest immediately, so `template-check` will
     /// report drift until you either mirror the declaration into the tracked
@@ -50,11 +53,14 @@ enum Cmd {
         /// Human description recorded in the declaration.
         #[arg(long)]
         description: String,
-        /// Declare the secret optional, writing `required = false`.
+        /// Declare the secret optional, writing `required = false` (the default).
         #[arg(long, conflicts_with = "required")]
         optional: bool,
-        /// Declare the secret required, writing `required = true`. Only needed
-        /// when the profile's `[defaults]` set `required = false`.
+        /// Declare the secret required, writing `required = true`.
+        ///
+        /// Without this flag, `add` explicitly writes `required = false` so
+        /// declaring a name ahead of `set` does not break `run` for unrelated
+        /// consumers.
         #[arg(long)]
         required: bool,
         #[arg(long)]
@@ -2227,5 +2233,94 @@ mod tests {
             ])
             .is_err()
         );
+    }
+
+    #[test]
+    fn add_parses_optional_required_defaults_and_rejects_conflict() {
+        let plain = Cli::try_parse_from([
+            "sudo-secretspec",
+            "add",
+            "NEW_TOKEN",
+            "--description",
+            "pending token",
+            "--reason",
+            "declare before set",
+        ])
+        .unwrap();
+        assert!(matches!(
+            plain.cmd,
+            Cmd::Add {
+                optional: false,
+                required: false,
+                ..
+            }
+        ));
+
+        let required = Cli::try_parse_from([
+            "sudo-secretspec",
+            "add",
+            "NEW_TOKEN",
+            "--description",
+            "needed now",
+            "--required",
+            "--reason",
+            "declare required",
+        ])
+        .unwrap();
+        assert!(matches!(
+            required.cmd,
+            Cmd::Add {
+                optional: false,
+                required: true,
+                ..
+            }
+        ));
+
+        let optional = Cli::try_parse_from([
+            "sudo-secretspec",
+            "add",
+            "NEW_TOKEN",
+            "--description",
+            "explicitly optional",
+            "--optional",
+            "--reason",
+            "declare optional",
+        ])
+        .unwrap();
+        assert!(matches!(
+            optional.cmd,
+            Cmd::Add {
+                optional: true,
+                required: false,
+                ..
+            }
+        ));
+
+        for args in [
+            [
+                "sudo-secretspec",
+                "add",
+                "NEW_TOKEN",
+                "--description",
+                "conflict",
+                "--optional",
+                "--required",
+                "--reason",
+                "bad",
+            ],
+            [
+                "sudo-secretspec",
+                "add",
+                "NEW_TOKEN",
+                "--description",
+                "conflict",
+                "--required",
+                "--optional",
+                "--reason",
+                "bad",
+            ],
+        ] {
+            assert!(Cli::try_parse_from(args).is_err(), "{args:?}");
+        }
     }
 }

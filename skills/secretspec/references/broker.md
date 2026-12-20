@@ -35,7 +35,7 @@ not the installed client.
 
 | Command | Purpose |
 | --- | --- |
-| `add NAME --description D --reason R [--optional\|--required]` | Declare a name. Stores no value. |
+| `add NAME --description D --reason R [--optional\|--required]` | Declare a name (defaults to `required = false`). Stores no value. |
 | `undeclare NAME --reason R` | Inverse of `add`; guarded (see below). |
 | `set NAME --reason R` | Supply or rotate a value. |
 | `delete NAME --reason R` | Drop a value, keeping the declaration. |
@@ -138,7 +138,7 @@ Tracked files hold declarations only.
   source configured`) there is nothing to mirror.
 
 ```sh
-sudo-secretspec add NAME --description "what it is" --optional --reason "purpose"
+sudo-secretspec add NAME --description "what it is" --reason "purpose"
 sudo-secretspec set NAME --reason "purpose"
 # undo, in this order:
 sudo-secretspec delete NAME --reason "purpose"
@@ -151,9 +151,17 @@ sudo-secretspec undeclare NAME --reason "purpose"
   nothing. Declare it only with the operator's authorisation, then mirror it.
   `install --declarations` neither merges new names into an adopted vault nor
   removes old ones.
-- Without `--optional` or `--required`, a declaration inherits the profile
-  default, which is usually required. A required but unset secret fails `check`.
-  `add` cannot change an existing declaration.
+- Without `--optional` or `--required`, `add` explicitly writes
+  `required = false` so declaring a name ahead of `set` does not break `run`
+  for unrelated consumers. Pass `--required` only when you want `required = true`
+  immediately; `--optional` remains accepted and conflicts with `--required`.
+  (Older releases omitted `required` and inherited the profile default,
+  usually required — pass `--optional` when talking to an older client.)
+- Between `add` and `set` (the declaration-to-value gap), an optional
+  declaration is simply absent from `run` (without `--scope`) and passes
+  `check`, whereas a required but unset declaration fails `check` and stops
+  every `run` on the host until `set` or `undeclare`. `add` cannot change an
+  existing declaration.
 - `undeclare` refuses a tracked name and a name that still holds a value.
 - The broker rolls back a failed change and records `unknown` if it cannot
   prove restoration. Report that state.

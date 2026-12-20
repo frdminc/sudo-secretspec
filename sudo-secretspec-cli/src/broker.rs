@@ -78,16 +78,17 @@ pub(crate) struct Broker {
     #[arg(long)]
     pub(crate) description: Option<String>,
 
-    /// Write `required = false` on the declaration, for `source-add` only.
+    /// Write `required = false` on the declaration, for `source-add` only (the default).
     #[arg(long, conflicts_with = "required")]
     pub(crate) optional: bool,
 
     /// Write `required = true` on the declaration, for `source-add` only.
     ///
-    /// Neither flag omits the key, leaving the secret to inherit `[defaults]
-    /// required` from its profile. That inherited value is not always
-    /// required, which is why this is a separate flag rather than the absence
-    /// of `--optional`.
+    /// Without this flag, `source-add` explicitly writes `required = false`
+    /// rather than omitting the key to inherit `[defaults] required`, so
+    /// declaring a name ahead of `set` does not break unrelated `run`
+    /// consumers (and keeps the declaration compatible with
+    /// `amend-declarations`).
     #[arg(long)]
     pub(crate) required: bool,
 
@@ -1250,13 +1251,17 @@ fn execute(
                     return (2, vec![name.into()]);
                 }
             };
-            // `Secret`'s three constructors are the tri-state this used to pass
-            // as `Option<bool>`: `new` leaves requiredness to the profile
-            // default, the other two pin it.
-            let declaration = match (broker.optional, broker.required) {
-                (true, _) => secretspec::Secret::optional(description),
-                (_, true) => secretspec::Secret::required(description),
-                _ => secretspec::Secret::new(description),
+            // Default to `required = false` so declaring a name ahead of `set`
+            // does not break unrelated `run` consumers. `--optional` matches
+            // the default; `--required` opts into `required = true`.
+            if broker.optional && broker.required {
+                eprintln!("broker: --optional and --required conflict");
+                return (2, vec![name.into()]);
+            }
+            let declaration = if broker.required {
+                secretspec::Secret::required(description)
+            } else {
+                secretspec::Secret::optional(description)
             };
             let updated = match manifest_with_declaration(&source, &cfg.profile, name, declaration)
             {
@@ -2318,18 +2323,18 @@ API_KEY = { description = "An existing key", required = true }
     fn adding_then_undeclaring_restores_the_document_byte_for_byte() {
         // The property `Mutation::restore` depends on: undo compares bytes, so
         // a round trip that merely preserves *meaning* would still fail it.
-        let added = manifest_with_declaration(
-            MANIFEST,
-            "default",
-            "NEW_TOKEN",
+        for declaration in [
+            secretspec::Secret::optional("A new token"),
             secretspec::Secret::required("A new token"),
-        )
-        .expect("add");
-        assert_ne!(added, MANIFEST, "the add must actually change the document");
+        ] {
+            let added = manifest_with_declaration(MANIFEST, "default", "NEW_TOKEN", declaration)
+                .expect("add");
+            assert_ne!(added, MANIFEST, "the add must actually change the document");
 
-        let restored =
-            manifest_without_declaration(&added, "default", "NEW_TOKEN").expect("undeclare");
-        assert_eq!(restored, MANIFEST);
+            let restored =
+                manifest_without_declaration(&added, "default", "NEW_TOKEN").expect("undeclare");
+            assert_eq!(restored, MANIFEST);
+        }
     }
 
     #[test]
@@ -2338,7 +2343,7 @@ API_KEY = { description = "An existing key", required = true }
             MANIFEST,
             "default",
             "NEW_TOKEN",
-            secretspec::Secret::required("A new token"),
+            secretspec::Secret::optional("A new token"),
         )
         .expect("add");
 
@@ -2350,10 +2355,10 @@ API_KEY = { description = "An existing key", required = true }
     }
 
     #[test]
-    fn the_three_secret_constructors_are_the_tri_state_the_cli_flags_select() {
-        // `--required` and `--optional` pin requiredness; neither leaves it to
-        // the profile default. Writing `required` when the caller asked for
-        // neither would silently override that default.
+    fn the_three_secret_constructors_preserve_requiredness_modes() {
+        // The engine retains all three shapes: explicit `required = true`,
+        // explicit `required = false`, and omitted (inherits profile default).
+        // `source-add` chooses `optional` unless `--required` is passed.
         let required =
             manifest_with_declaration(MANIFEST, "default", "T", secretspec::Secret::required("d"))
                 .expect("required");
@@ -2756,6 +2761,179 @@ secrets = ["BETA"]
             0
         );
         assert_ne!(execute(&restore, &cfg, &fixture_reason()).0, 0);
+    }
+
+    #[test]
+    fn source_add_defaults_to_optional_and_does_not_break_run_before_set() {
+        let _guard = EXECUTE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (_vault, cfg) = execute_fixture();
+        // Use `[profiles.default.defaults] required = true` to prove plain `add`
+        // explicitly writes `required = false` rather than omitting the key to
+        // inherit.
+        let initial = r#"[project]
+name = "fixture"
+revision = "1.0"
+
+[profiles.default]
+ALPHA = { description = "first", required = true }
+
+[profiles.default.defaults]
+required = true
+"#;
+        let manifest_path = cfg.vault.join("secretspec.toml");
+        std::fs::write(&manifest_path, initial).unwrap();
+        fixture_secrets(&cfg).set_text("ALPHA", "present").unwrap();
+
+        let mut add = broker_op("source-add");
+        add.name = Some("NEW_TOKEN".into());
+        add.description = Some("pending token".into());
+        assert_eq!(
+            execute(&add, &cfg, &fixture_reason()),
+            (0, vec!["NEW_TOKEN".into()])
+        );
+
+        let updated = std::fs::read_to_string(&manifest_path).unwrap();
+        let line = updated
+            .lines()
+            .find(|l| l.starts_with("NEW_TOKEN ="))
+            .expect("NEW_TOKEN declaration");
+        assert!(
+            line.contains("required = false"),
+            "plain add must explicitly write required = false: {line}"
+        );
+
+        // Unrelated `run` (unscoped `source-export`) and `source-check` keep
+        // working before `set`, with ALPHA present and NEW_TOKEN omitted.
+        assert_eq!(
+            execute(&broker_op("source-export"), &cfg, &fixture_reason()).0,
+            0
+        );
+        assert_eq!(
+            execute(&broker_op("source-check"), &cfg, &fixture_reason()).0,
+            0
+        );
+        let mut json = Vec::new();
+        fixture_secrets(&cfg)
+            .export(secretspec::ExportFormat::Json, &mut json)
+            .unwrap();
+        let exported: BTreeMap<String, String> = serde_json::from_slice(&json).unwrap();
+        assert_eq!(exported.get("ALPHA").map(String::as_str), Some("present"));
+        assert!(!exported.contains_key("NEW_TOKEN"));
+
+        let mut undeclare = broker_op("source-undeclare");
+        undeclare.name = Some("NEW_TOKEN".into());
+        assert_eq!(
+            execute(&undeclare, &cfg, &fixture_reason()),
+            (0, vec!["NEW_TOKEN".into()])
+        );
+        assert_eq!(std::fs::read_to_string(&manifest_path).unwrap(), initial);
+    }
+
+    #[test]
+    fn source_add_required_and_optional_flags_pin_requiredness() {
+        let _guard = EXECUTE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (_vault, cfg) = execute_fixture();
+        let manifest_path = cfg.vault.join("secretspec.toml");
+        fixture_secrets(&cfg).set_text("ALPHA", "present").unwrap();
+
+        let mut add_required = broker_op("source-add");
+        add_required.name = Some("REQ_TOKEN".into());
+        add_required.description = Some("required immediately".into());
+        add_required.required = true;
+        assert_eq!(
+            execute(&add_required, &cfg, &fixture_reason()),
+            (0, vec!["REQ_TOKEN".into()])
+        );
+        let after_required = std::fs::read_to_string(&manifest_path).unwrap();
+        let req_line = after_required
+            .lines()
+            .find(|l| l.starts_with("REQ_TOKEN ="))
+            .expect("REQ_TOKEN declaration");
+        assert!(
+            req_line.contains("required = true"),
+            "add --required must write required = true: {req_line}"
+        );
+        assert_ne!(
+            execute(&broker_op("source-export"), &cfg, &fixture_reason()).0,
+            0
+        );
+        assert_ne!(
+            execute(&broker_op("source-check"), &cfg, &fixture_reason()).0,
+            0
+        );
+
+        let mut undeclare = broker_op("source-undeclare");
+        undeclare.name = Some("REQ_TOKEN".into());
+        assert_eq!(execute(&undeclare, &cfg, &fixture_reason()).0, 0);
+
+        let mut add_optional = broker_op("source-add");
+        add_optional.name = Some("OPT_TOKEN".into());
+        add_optional.description = Some("explicitly optional".into());
+        add_optional.optional = true;
+        assert_eq!(
+            execute(&add_optional, &cfg, &fixture_reason()),
+            (0, vec!["OPT_TOKEN".into()])
+        );
+        let after_optional = std::fs::read_to_string(&manifest_path).unwrap();
+        let opt_line = after_optional
+            .lines()
+            .find(|l| l.starts_with("OPT_TOKEN ="))
+            .expect("OPT_TOKEN declaration");
+        assert!(
+            opt_line.contains("required = false"),
+            "add --optional must write required = false: {opt_line}"
+        );
+        assert_eq!(
+            execute(&broker_op("source-export"), &cfg, &fixture_reason()).0,
+            0
+        );
+        assert_eq!(
+            execute(&broker_op("source-check"), &cfg, &fixture_reason()).0,
+            0
+        );
+    }
+
+    #[test]
+    fn source_add_rejects_conflicting_optional_and_required_flags() {
+        for args in [
+            [
+                "broker",
+                "source-add",
+                "--name",
+                "NEW_TOKEN",
+                "--description",
+                "conflict",
+                "--optional",
+                "--required",
+            ],
+            [
+                "broker",
+                "source-add",
+                "--name",
+                "NEW_TOKEN",
+                "--description",
+                "conflict",
+                "--required",
+                "--optional",
+            ],
+        ] {
+            assert!(Broker::try_parse_from(args).is_err(), "{args:?}");
+        }
+
+        let _guard = EXECUTE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (_vault, cfg) = execute_fixture();
+        let manifest_path = cfg.vault.join("secretspec.toml");
+        let before = std::fs::read_to_string(&manifest_path).unwrap();
+        let mut conflicting = broker_op("source-add");
+        conflicting.name = Some("NEW_TOKEN".into());
+        conflicting.description = Some("conflict".into());
+        conflicting.optional = true;
+        conflicting.required = true;
+        assert_eq!(
+            execute(&conflicting, &cfg, &fixture_reason()),
+            (2, vec!["NEW_TOKEN".into()])
+        );
+        assert_eq!(std::fs::read_to_string(&manifest_path).unwrap(), before);
     }
 
     #[test]
