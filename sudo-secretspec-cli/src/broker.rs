@@ -906,7 +906,13 @@ fn run(broker: &Broker) -> Result<(), i32> {
                     None
                 };
 
-                let (rc, names) = execute(broker, &cfg, &reason_hash, &mut machine_reply);
+                let (rc, names) = execute(
+                    broker,
+                    &cfg,
+                    &reason_hash,
+                    Some(service_uid),
+                    &mut machine_reply,
+                );
 
                 // Commit or restore mutation
                 let mut unknown = false;
@@ -1122,6 +1128,7 @@ fn execute(
     broker: &Broker,
     cfg: &Config,
     reason_hash: &str,
+    service_uid: Option<u32>,
     machine_reply: &mut Option<MachineGetReply>,
 ) -> (u8, Vec<String>) {
     // The ambient environment was purged in `run` before dispatch; see
@@ -1192,6 +1199,23 @@ fn execute(
     };
 
     let name = broker.name.as_deref().unwrap_or("");
+
+    if let Err(e) = crate::vault_replication::runtime::enforce_broker_replication_policy(
+        &cfg.vault,
+        &cfg.profile,
+        service_uid,
+        &broker.operation,
+        broker.name.as_deref(),
+        broker.all,
+    ) {
+        eprintln!("broker: {e}");
+        let names = broker
+            .name
+            .as_deref()
+            .map(|n| vec![n.to_owned()])
+            .unwrap_or_default();
+        return (2, names);
+    }
 
     match broker.operation.as_str() {
         "source-get" if broker.machine => {
@@ -1890,7 +1914,7 @@ mod tests {
     use super::*;
 
     fn execute(broker: &Broker, cfg: &Config, reason_hash: &str) -> (u8, Vec<String>) {
-        super::execute(broker, cfg, reason_hash, &mut None)
+        super::execute(broker, cfg, reason_hash, None, &mut None)
     }
 
     /// Every `SECRETSPEC_*` name the engine reads, as of the pinned upstream.
@@ -2669,7 +2693,8 @@ secrets = ["BETA"]
             broker.name = Some(name.into());
             broker.machine = true;
             let mut reply = None;
-            let (status, names) = super::execute(&broker, &cfg, &fixture_reason(), &mut reply);
+            let (status, names) =
+                super::execute(&broker, &cfg, &fixture_reason(), None, &mut reply);
             assert_eq!(names, [name]);
             if status != 0 {
                 assert!(reply.is_none());

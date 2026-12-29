@@ -144,16 +144,16 @@ pub use provider::{
 #[cfg(feature = "sqlite")]
 pub use rusqlite;
 
-/// The parts of the `sqlite` provider's history chain that a caller holding
-/// its own connection to the same database legitimately needs.
+/// The parts of the `sqlite` provider's history chain and durable connection
+/// setup that a caller sharing the same database legitimately needs.
 ///
-/// Deliberately narrow: the provider module stays private, and only chain
-/// *append* is shared. It exists so a second writer cannot end up with its own
-/// copy of the hashing rules — two implementations of one chain is how a
-/// ledger stops being provable.
+/// Deliberately narrow: the provider module stays private, and only schema
+/// open, live-value write, and chain append are shared. It exists so a second
+/// writer cannot end up with its own copy of the hashing or pragma rules — two
+/// implementations of one chain is how a ledger stops being provable.
 #[cfg(feature = "sqlite")]
 pub mod sqlite_history {
-    pub use crate::provider::sqlite::{capture_history, write_live_value};
+    pub use crate::provider::sqlite::{capture_history, open_history_connection, write_live_value};
 }
 pub use redaction::{RedactionStream, Redactor};
 pub use report::{

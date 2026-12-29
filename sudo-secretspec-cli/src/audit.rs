@@ -384,7 +384,7 @@ fn is_valid_command_basename(s: &str) -> bool {
 }
 
 /// Manual validation: uppercase letter followed by uppercase letters, digits, underscores.
-fn is_valid_secret_name(s: &str) -> bool {
+pub(crate) fn is_valid_secret_name(s: &str) -> bool {
     let bytes = s.as_bytes();
     if bytes.is_empty() || !bytes[0].is_ascii_uppercase() {
         return false;

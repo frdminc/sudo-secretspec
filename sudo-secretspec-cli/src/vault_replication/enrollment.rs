@@ -133,12 +133,27 @@ impl VerifiedEnrollment {
     }
 
     #[must_use]
+    pub fn group(&self) -> Uuid {
+        self.stream.group
+    }
+
+    #[must_use]
+    pub fn epoch(&self) -> NonZeroU64 {
+        self.stream.epoch
+    }
+
+    #[must_use]
     pub fn slots(&self) -> &[Uuid] {
         &self.slots
     }
 
     pub(super) fn is_writer(&self, signer: &SigningKey) -> bool {
         signer.verifying_key() == self.stream.writer
+    }
+
+    pub(super) fn is_recipient(&self, identity: &Identity) -> bool {
+        let public = identity.to_public();
+        self.recipients.iter().any(|member| member == &public)
     }
 
     pub(super) fn seal(

@@ -19,6 +19,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   retries and position conflict detection.
 - Capture approved SQLite slots as a sealed checkpoint and release its
   ciphertext from the outbox after audit confirmation.
+- Add `sudo-secretspec replication` (`keygen`, `sign-enrollment`, `enroll`,
+  `status`, `capture`, `sync`, and `reconcile`) for opt-in encrypted
+  single-writer vault replication over a local directory relay, enforce
+  follower read-only protection on enrolled slots inside the broker, validate
+  vault replication state in `doctor`, and refuse `audit-rotate` while any
+  replication audit receipt is pending confirmation.
 
 - Add an authenticated root-only `sudo-secretspec audit-rotate` command
   (0.21.1-sudo.18+) to start a fresh audit ledger chain without touching

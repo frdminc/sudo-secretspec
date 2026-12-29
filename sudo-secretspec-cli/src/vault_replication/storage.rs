@@ -7,10 +7,13 @@
 use std::collections::{BTreeMap, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use age::x25519::Identity;
 use ed25519_dalek::SigningKey;
-use rusqlite::{Connection, DatabaseName, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{
+    Connection, DatabaseName, OpenFlags, OptionalExtension, TransactionBehavior, params,
+};
 use secretspec::SecretBytes;
 use secretspec::sqlite_history::{capture_history, write_live_value};
 use sha2::{Digest, Sha256};
@@ -367,6 +370,22 @@ impl<'a> LocalReplica<'a> {
             .optional()?)
     }
 
+    /// Return the latest applied sequence on this follower (0 if none yet).
+    pub(crate) fn applied_sequence(&self, db: &Connection) -> Result<u64, StorageError> {
+        if !has_table(db, "replica_position")? {
+            return Ok(0);
+        }
+        Ok(self.position(db)?.map_or(0, |p| p.cursor.sequence))
+    }
+
+    /// Return the latest captured sequence in this writer's outbox (0 if none yet).
+    pub(crate) fn latest_outbound_sequence(&self, db: &Connection) -> Result<u64, StorageError> {
+        if !has_table(db, "replica_outbox")? {
+            return Ok(0);
+        }
+        Ok(self.latest_outbound(db)?.map_or(0, |p| p.cursor.sequence))
+    }
+
     fn position(&self, db: &Connection) -> Result<Option<Position>, StorageError> {
         self.read_position(
             db,
@@ -426,6 +445,36 @@ fn has_table(db: &Connection, name: &str) -> rusqlite::Result<bool> {
         [name],
         |row| row.get(0),
     )
+}
+
+/// Inspect `<vault>/secrets.db` read-only for any unconfirmed replication
+/// audit receipt (`pending != 0` in `replica_position` or `replica_outbox`).
+///
+/// Called by `audit-rotate` while holding the exclusive vault directory lock
+/// and `BEGIN EXCLUSIVE` on the audit ledger so rotating the audit chain can
+/// never orphan a pending replica receipt.
+pub(crate) fn pending_receipt_table(db_path: &Path) -> Result<Option<&'static str>, StorageError> {
+    match std::fs::symlink_metadata(db_path) {
+        Ok(meta) if !meta.is_symlink() && meta.is_file() => {}
+        Ok(_) => return Err(StorageError::Connection),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(StorageError::Connection),
+    }
+    let conn = Connection::open_with_flags(
+        db_path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    conn.busy_timeout(Duration::ZERO)?;
+    for table in ["replica_position", "replica_outbox"] {
+        if has_table(&conn, table)? {
+            let query = format!("SELECT EXISTS (SELECT 1 FROM {table} WHERE pending != 0)");
+            let pending: bool = conn.query_row(&query, [], |row| row.get(0))?;
+            if pending {
+                return Ok(Some(table));
+            }
+        }
+    }
+    Ok(None)
 }
 
 fn require_connection(db: &Connection) -> Result<(), StorageError> {

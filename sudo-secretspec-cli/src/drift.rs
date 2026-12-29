@@ -389,6 +389,20 @@ pub fn uid_for_user(name: &str) -> Option<u32> {
     }
 }
 
+pub fn gid_for_group(name: &str) -> Option<u32> {
+    let c = std::ffi::CString::new(name).ok()?;
+    // SAFETY: `getgrnam` is called with a valid NUL-terminated string and the
+    // returned pointer is only dereferenced while non-null.
+    unsafe {
+        let gr = libc::getgrnam(c.as_ptr());
+        if gr.is_null() {
+            None
+        } else {
+            Some((*gr).gr_gid)
+        }
+    }
+}
+
 fn group_name(gid: u32) -> String {
     unsafe {
         let gr = libc::getgrgid(gid);
@@ -1332,6 +1346,9 @@ pub fn inspect_for_host(host: Host, layout: &Layout, opts: &InspectOptions) -> R
         // broker killed between its attempt and its outcome can be proven dead
         // (`inflight`). `INFLIGHT_STALE` below reports the leftovers.
         crate::inflight::DIR_NAME,
+        // Opt-in vault replication state (`config.toml`, `enrollment.bin`, and
+        // role key material), checked entry-by-entry below when present.
+        crate::vault_replication::runtime::DIR_NAME,
     ];
     if let Ok(entries) = fs::read_dir(&layout.vault) {
         for entry in entries.flatten() {
@@ -1375,6 +1392,12 @@ pub fn inspect_for_host(host: Host, layout: &Layout, opts: &InspectOptions) -> R
                     "vault contains a file outside the runtime allowlist",
                 ));
             }
+            if name == crate::vault_replication::runtime::DIR_NAME {
+                // Validated in full (including symlink/mode/owner/ACL checks)
+                // by `audit_drift_entries` below so symlinked `replication` is
+                // not reported twice.
+                continue;
+            }
             if path.is_file() || path.is_symlink() {
                 check_protected_file(
                     &path,
@@ -1385,6 +1408,17 @@ pub fn inspect_for_host(host: Host, layout: &Layout, opts: &InspectOptions) -> R
                     &mut findings,
                 );
             }
+        }
+    }
+
+    if let (Some(uid), Some(gid)) = (
+        uid_for_user(&layout.service_user),
+        gid_for_group(&layout.service_group),
+    ) {
+        for (path, code, message) in
+            crate::vault_replication::runtime::audit_drift_entries(&layout.vault, uid, gid)
+        {
+            findings.push(finding(code, Some(&path), message));
         }
     }
 

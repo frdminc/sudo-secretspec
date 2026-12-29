@@ -421,6 +421,18 @@ impl Provider for SqliteProvider {
     }
 }
 
+/// Open (and initialize with `secrets` and the hash-chained history schema plus
+/// durable pragmas) the SQLite database at `path`. Used by the privileged
+/// broker for vault replication without fabricating a dummy secret write.
+#[doc(hidden)]
+pub fn open_history_connection(path: &Path) -> Result<Connection> {
+    let provider = SqliteProvider::new(SqliteConfig {
+        path: path.to_path_buf(),
+        history: true,
+    });
+    provider.connection()
+}
+
 /// Write one resolved SQLite item in the caller's transaction. The caller
 /// owns authorization, history capture and the transaction outcome.
 #[doc(hidden)]

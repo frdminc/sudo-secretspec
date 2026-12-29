@@ -746,6 +746,23 @@ fn rotate_checked(
     let held_markers = collect_and_lock_inflight(vault, expected_uid)?;
     let held_marker_names: BTreeSet<String> = held_markers.iter().map(|m| m.name.clone()).collect();
 
+    // 4b. Refuse rotation while any vault-replication receipt in secrets.db is
+    //     waiting for audit confirmation (`pending != 0`): replacing the audit
+    //     ledger would erase the transaction evidence needed to confirm it.
+    match crate::vault_replication::storage::pending_receipt_table(&vault.join("secrets.db")) {
+        Ok(None) => {}
+        Ok(Some(table)) => {
+            return Err(RotateError::Busy(format!(
+                "vault replication has a pending audit receipt in {table}; reconcile replication before rotating the audit ledger"
+            )));
+        }
+        Err(e) => {
+            return Err(RotateError::VaultInvalid(format!(
+                "cannot inspect secrets.db for pending replication receipts: {e}"
+            )));
+        }
+    }
+
     // 5. Record identity of every protected file before touching anything.
     let mut protected_before = Vec::new();
     for &name in PROTECTED_FILES {
@@ -943,7 +960,15 @@ mod tests {
         fs::create_dir(&vault).unwrap();
         fs::set_permissions(&vault, fs::Permissions::from_mode(0o700)).unwrap();
 
-        fs::write(vault.join("secrets.db"), b"secret-db-bytes").unwrap();
+        let secrets_db = vault.join("secrets.db");
+        let conn = Connection::open(&secrets_db).unwrap();
+        conn.execute_batch(
+            "PRAGMA journal_mode=DELETE;\
+             CREATE TABLE secrets (item TEXT PRIMARY KEY, value BLOB NOT NULL) STRICT;",
+        )
+        .unwrap();
+        drop(conn);
+        fs::set_permissions(&secrets_db, fs::Permissions::from_mode(0o600)).unwrap();
         fs::write(vault.join("secretspec.toml"), b"[project]\nname = \"t\"\n").unwrap();
         fs::write(vault.join("broker-history.sqlite3"), b"history-bytes").unwrap();
 
@@ -995,6 +1020,7 @@ mod tests {
         fs::write(vault.join("broker-audit.sqlite3-journal"), b"journal").unwrap();
 
         let before_secrets = stat_regular_identity(&vault.join("secrets.db")).unwrap();
+        let before_secrets_bytes = fs::read(vault.join("secrets.db")).unwrap();
         let before_toml = stat_regular_identity(&vault.join("secretspec.toml")).unwrap();
         let before_hist = stat_regular_identity(&vault.join("broker-history.sqlite3")).unwrap();
 
@@ -1045,7 +1071,7 @@ mod tests {
         );
         assert_eq!(
             fs::read(vault.join("secrets.db")).unwrap(),
-            b"secret-db-bytes"
+            before_secrets_bytes
         );
 
         // Fresh ledger exists, is 0600, verifies empty, and accepts new events.
@@ -1077,6 +1103,7 @@ mod tests {
     fn discard_removes_old_ledger_without_creating_archive() {
         let tmp = protected_fixture_dir();
         let vault = setup_vault(tmp.path());
+        let before_secrets_bytes = fs::read(vault.join("secrets.db")).unwrap();
 
         let report = rotate(
             &vault,
@@ -1094,7 +1121,7 @@ mod tests {
         assert_eq!(verified.hash, audit::ZERO_HASH);
         assert_eq!(
             fs::read(vault.join("secrets.db")).unwrap(),
-            b"secret-db-bytes"
+            before_secrets_bytes
         );
     }
 
@@ -1454,5 +1481,63 @@ mod tests {
         competing.busy_timeout(Duration::ZERO).unwrap();
         competing.execute_batch("BEGIN IMMEDIATE;").unwrap();
         competing.execute_batch("ROLLBACK;").unwrap();
+    }
+
+    #[test]
+    fn refuses_when_replica_position_has_pending_receipt() {
+        let tmp = protected_fixture_dir();
+        let vault = setup_vault(tmp.path());
+        let conn = Connection::open(vault.join("secrets.db")).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE replica_position (
+                singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+                enrollment BLOB NOT NULL,
+                layout BLOB NOT NULL,
+                sequence BLOB NOT NULL,
+                commitment BLOB NOT NULL,
+                audit_id BLOB NOT NULL,
+                pending INTEGER NOT NULL CHECK (pending IN (0, 1))
+            ) STRICT;
+            INSERT INTO replica_position VALUES (1, zeroblob(32), zeroblob(32), zeroblob(8), zeroblob(32), zeroblob(16), 1);",
+        )
+        .unwrap();
+        drop(conn);
+
+        let err = rotate(&vault, None, &RotateOptions::default()).unwrap_err();
+        assert!(matches!(err, RotateError::Busy(_)), "{err}");
+        assert!(err.to_string().contains("replica_position"), "{err}");
+        assert_eq!(audit::verify_read_only(&vault, None).unwrap().count, 1);
+    }
+
+    #[test]
+    fn refuses_when_replica_outbox_has_pending_receipt_and_allows_confirmed() {
+        let tmp = protected_fixture_dir();
+        let vault = setup_vault(tmp.path());
+        let conn = Connection::open(vault.join("secrets.db")).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE replica_outbox (
+                sequence BLOB PRIMARY KEY,
+                enrollment BLOB NOT NULL,
+                layout BLOB NOT NULL,
+                commitment BLOB NOT NULL,
+                audit_id BLOB UNIQUE NOT NULL,
+                sealed BLOB NOT NULL,
+                pending INTEGER NOT NULL CHECK (pending IN (0, 1))
+            ) STRICT;
+            INSERT INTO replica_outbox VALUES (zeroblob(8), zeroblob(32), zeroblob(32), zeroblob(32), zeroblob(16), X'01', 1);",
+        )
+        .unwrap();
+
+        let err = rotate(&vault, None, &RotateOptions::default()).unwrap_err();
+        assert!(matches!(err, RotateError::Busy(_)), "{err}");
+        assert!(err.to_string().contains("replica_outbox"), "{err}");
+
+        // Once the receipt is confirmed (pending = 0), rotation proceeds cleanly.
+        conn.execute("UPDATE replica_outbox SET pending = 0", [])
+            .unwrap();
+        drop(conn);
+
+        let report = rotate(&vault, None, &RotateOptions::default()).unwrap();
+        assert_eq!(report.new_tip, audit::ZERO_HASH);
     }
 }
