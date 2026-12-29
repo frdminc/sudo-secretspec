@@ -153,7 +153,7 @@ pub use rusqlite;
 /// ledger stops being provable.
 #[cfg(feature = "sqlite")]
 pub mod sqlite_history {
-    pub use crate::provider::sqlite::capture_history;
+    pub use crate::provider::sqlite::{capture_history, write_live_value};
 }
 pub use redaction::{RedactionStream, Redactor};
 pub use report::{
