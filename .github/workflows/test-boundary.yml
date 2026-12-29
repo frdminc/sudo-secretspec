@@ -181,10 +181,10 @@ jobs:
       - name: Test declaration amendment and recovery
         run: |
           cargo test --release --locked -p sudo-secretspec-cli --features test-boundary --lib declarations::
-      - name: Test vault replication envelope
-        if: runner.os == 'Linux' && matrix.os == 'linux'
+      - name: Test vault replication and audit rotation
         run: |
           cargo test --release --locked -p sudo-secretspec-cli --features test-boundary --lib vault_replication::
+          cargo test --release --locked -p sudo-secretspec-cli --features test-boundary --lib audit_rotate::
       - name: Run the lifecycle
         env:
           SUDOERS_FILE: ${{ matrix.sudoers }}
@@ -371,6 +371,199 @@ jobs:
             exit 1
           fi
           grep -F 'runtime declaration digest changed' "$RUNNER_TEMP/amend-stale.log"
+          # Exercise real-binary vault replication against the installed
+          # test-boundary binary (synthetic values only).
+          rep_work="$RUNNER_TEMP/replication-e2e"
+          relay="$rep_work/relay"
+          mkdir -p "$rep_work" "$relay"
+          chmod 0700 "$rep_work" "$relay"
+          group_uuid=$(python3 -c 'import uuid; print(uuid.uuid4())')
+          slot_uuid=$(python3 -c 'import uuid; print(uuid.uuid4())')
+          root_pubkey=$("$client" replication keygen --kind root --output "$rep_work/root.key" | awk -F': ' '$1=="root_verifying_key"{print $2}')
+          writer_pubkey=$("$client" replication keygen --kind writer --output "$rep_work/writer.key" | awk -F': ' '$1=="writer_pubkey"{print $2}')
+          recipient_pub=$("$client" replication keygen --kind recipient --output "$rep_work/recipient.key" | awk -F': ' '$1=="recipient"{print $2}')
+          test -n "$root_pubkey" && test -n "$writer_pubkey" && test -n "$recipient_pub"
+          for key_file in "$rep_work/root.key" "$rep_work/writer.key" "$rep_work/recipient.key"; do
+            python3 -c 'import os, stat, sys; assert stat.S_IMODE(os.lstat(sys.argv[1]).st_mode) == 0o600' "$key_file"
+          done
+          enrollment_digest=$("$client" replication sign-enrollment \
+            --root-key "$rep_work/root.key" \
+            --group "$group_uuid" \
+            --epoch 1 \
+            --writer-pubkey "$writer_pubkey" \
+            --recipient "$recipient_pub" \
+            --slot "$slot_uuid" \
+            --output "$rep_work/enrollment.bin" | awk -F': ' '$1=="enrollment_digest"{print $2}')
+          test -n "$enrollment_digest"
+          # Direct-root capture and sync must refuse so root never touches --relay.
+          # shellcheck disable=SC2024
+          if sudo "$client" replication capture --relay "$relay" --reason "direct root refused" > "$rep_work/root-capture.log" 2>&1; then
+            echo "direct root replication capture unexpectedly succeeded" >&2
+            exit 1
+          fi
+          grep -F 'as the unprivileged operator so relay I/O never executes as root' "$rep_work/root-capture.log"
+          # shellcheck disable=SC2024
+          if sudo "$client" replication sync --relay "$relay" --reason "direct root refused" > "$rep_work/root-sync.log" 2>&1; then
+            echo "direct root replication sync unexpectedly succeeded" >&2
+            exit 1
+          fi
+          grep -F 'as the unprivileged operator so relay I/O never executes as root' "$rep_work/root-sync.log"
+          "$client" replication enroll \
+            --role writer \
+            --group "$group_uuid" \
+            --root-pubkey "$root_pubkey" \
+            --enrollment-digest "$enrollment_digest" \
+            --enrollment "$rep_work/enrollment.bin" \
+            --writer-key "$rep_work/writer.key" \
+            --slot "${slot_uuid}=TEST_TOKEN" | tee "$rep_work/writer-enroll.log"
+          grep -Fx 'role: writer' "$rep_work/writer-enroll.log"
+          "$client" replication status | tee "$rep_work/writer-status-0.log"
+          grep -Fx 'configured: true' "$rep_work/writer-status-0.log"
+          grep -Fx 'role: writer' "$rep_work/writer-status-0.log"
+          grep -Fx 'epoch: 1' "$rep_work/writer-status-0.log"
+          grep -Fx 'enrolled_slots: 1' "$rep_work/writer-status-0.log"
+          grep -Fx 'sequence: 0' "$rep_work/writer-status-0.log"
+          grep -Fx 'pending_audit: none' "$rep_work/writer-status-0.log"
+          "$client" doctor
+          # Capture sequence 1 and verify sealed envelope is ciphertext-only.
+          "$client" replication capture --relay "$relay" --reason "e2e capture 1" | tee "$rep_work/capture1.log"
+          grep -Fx 'sequence: 1' "$rep_work/capture1.log"
+          grep -Fx 'published_new: 1' "$rep_work/capture1.log"
+          test -f "$relay/${enrollment_digest}-1.sealed"
+          rc=0
+          grep -a -F 'synthetic-value' "$relay/${enrollment_digest}-1.sealed" || rc=$?
+          test "$rc" -eq 1
+          # Gap-healing proof: delete sequence 1 from relay, rotate value, capture sequence 2.
+          rm -f "$relay/${enrollment_digest}-1.sealed"
+          printf '%s' synthetic-v2 | "$client" set TEST_TOKEN --reason "e2e rotate"
+          "$client" replication capture --relay "$relay" --reason "e2e capture 2" | tee "$rep_work/capture2.log"
+          grep -Fx 'sequence: 2' "$rep_work/capture2.log"
+          grep -Fx 'published_new: 2' "$rep_work/capture2.log"
+          test -f "$relay/${enrollment_digest}-1.sealed"
+          test -f "$relay/${enrollment_digest}-2.sealed"
+          rc=0
+          grep -a -F 'synthetic-v2' "$relay/${enrollment_digest}-2.sealed" || rc=$?
+          test "$rc" -eq 1
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            # Provision a second isolated follower pool under the same test prefix.
+            follower_acct=ss-rep-follower
+            follower_vault="$prefix/ss-rep-follower"
+            follower_policy=/etc/sudoers.d/ss-rep-follower
+            pins="$prefix/share/sudo-secretspec/MANIFEST.sha256"
+            template="$prefix/share/sudo-secretspec/secretspec.toml"
+            pins_owner=$(sudo stat -c '%u' "$pins")
+            pins_group=$(sudo stat -c '%g' "$pins")
+            template_owner=$(sudo stat -c '%u' "$template")
+            template_group=$(sudo stat -c '%g' "$template")
+            sudo cp -p "$prefix/etc/sudo-secretspec.toml" "$rep_work/default-config.toml"
+            sudo cp -p "$pins" "$rep_work/default-pins"
+            sudo cp -p "$template" "$rep_work/default-template.toml"
+            sudo install -m 0444 -o root -g root "$rep_work/default-template.toml" "$template.new"
+            sudo mv "$template.new" "$template"
+            sudo install -m 0444 -o root -g root "$rep_work/default-pins" "$pins.new"
+            sudo mv "$pins.new" "$pins"
+            sudo useradd --system --user-group --shell /usr/sbin/nologin "$follower_acct"
+            sudo install -d -m 0700 -o "$follower_acct" -g "$follower_acct" "$follower_vault"
+            sudo install -m 0600 -o "$follower_acct" -g "$follower_acct" "$rep_work/default-template.toml" "$follower_vault/secretspec.toml"
+            cat "$rep_work/default-config.toml" > "$rep_work/config-with-follower.toml"
+            cat >> "$rep_work/config-with-follower.toml" <<TOML
+
+          [pools.replica-follower]
+          service_user = "$follower_acct"
+          service_group = "$follower_acct"
+          declarations = "$template"
+          vault = "$follower_vault"
+          vault_realpath = "$follower_vault"
+          TOML
+            sudo install -m 0444 -o root -g root "$rep_work/config-with-follower.toml" "$prefix/etc/sudo-secretspec.toml"
+            awk -v target="$prefix/etc/sudo-secretspec.toml" '$2 != target' "$rep_work/default-pins" > "$rep_work/pins-with-follower"
+            sha256sum "$prefix/etc/sudo-secretspec.toml" >> "$rep_work/pins-with-follower"
+            sudo install -m 0444 -o root -g root "$rep_work/pins-with-follower" "$pins.new"
+            sudo mv "$pins.new" "$pins"
+            "$client" --pool replica-follower print-sudoers --operator "$USER" --service-user "$follower_acct" > "$rep_work/follower-policy"
+            sudo visudo -cf "$rep_work/follower-policy"
+            sudo install -m 0440 -o root -g root "$rep_work/follower-policy" "$follower_policy"
+            sudo visudo -c
+            # Populate a non-enrolled slot locally before enrolling the follower.
+            printf '%s' follower-local | "$client" --pool replica-follower set OTHER_TOKEN --reason "e2e local before enroll"
+            "$client" --pool replica-follower replication enroll \
+              --role follower \
+              --group "$group_uuid" \
+              --root-pubkey "$root_pubkey" \
+              --enrollment-digest "$enrollment_digest" \
+              --enrollment "$rep_work/enrollment.bin" \
+              --recipient-key "$rep_work/recipient.key" \
+              --slot "${slot_uuid}=TEST_TOKEN" | tee "$rep_work/follower-enroll.log"
+            grep -Fx 'role: follower' "$rep_work/follower-enroll.log"
+            # Follower refuses local mutations on enrolled slot, allows non-enrolled slot.
+            if printf '%s' bad-local | "$client" --pool replica-follower set TEST_TOKEN --reason "e2e follower refuse set" > "$rep_work/follower-set-refused.log" 2>&1; then
+              echo "follower unexpectedly allowed set on enrolled slot" >&2
+              exit 1
+            fi
+            grep -F 'cannot locally modify enrolled replication slot' "$rep_work/follower-set-refused.log"
+            if "$client" --pool replica-follower delete TEST_TOKEN --reason "e2e follower refuse delete" > "$rep_work/follower-del-refused.log" 2>&1; then
+              echo "follower unexpectedly allowed delete on enrolled slot" >&2
+              exit 1
+            fi
+            grep -F 'cannot locally modify enrolled replication slot' "$rep_work/follower-del-refused.log"
+            printf '%s' follower-local-2 | "$client" --pool replica-follower set OTHER_TOKEN --reason "e2e follower local write"
+            "$client" doctor
+            # Sync sequences 1..=2 and prove values and replay idempotence.
+            "$client" --pool replica-follower replication sync --relay "$relay" --reason "e2e follower sync 1" | tee "$rep_work/sync1.log"
+            grep -Fx 'start_sequence: 0' "$rep_work/sync1.log"
+            grep -Fx 'end_sequence: 2' "$rep_work/sync1.log"
+            grep -Fx 'applied: 2' "$rep_work/sync1.log"
+            test "$("$client" --pool replica-follower get TEST_TOKEN --reason "e2e follower read")" = synthetic-v2
+            test "$("$client" --pool replica-follower get OTHER_TOKEN --reason "e2e follower local read")" = follower-local-2
+            "$client" --pool replica-follower replication sync --relay "$relay" --reason "e2e follower replay" | tee "$rep_work/sync-replay.log"
+            grep -Fx 'start_sequence: 2' "$rep_work/sync-replay.log"
+            grep -Fx 'end_sequence: 2' "$rep_work/sync-replay.log"
+            grep -Fx 'applied: 0' "$rep_work/sync-replay.log"
+            # Delete tombstone propagation from writer to follower.
+            "$client" delete TEST_TOKEN --reason "e2e delete"
+            "$client" replication capture --relay "$relay" --reason "e2e capture delete" | tee "$rep_work/capture3.log"
+            grep -Fx 'sequence: 3' "$rep_work/capture3.log"
+            "$client" --pool replica-follower replication sync --relay "$relay" --reason "e2e sync delete" | tee "$rep_work/sync3.log"
+            grep -Fx 'end_sequence: 3' "$rep_work/sync3.log"
+            grep -Fx 'applied: 1' "$rep_work/sync3.log"
+            if "$client" --pool replica-follower get TEST_TOKEN --reason "e2e read deleted" > "$rep_work/deleted.log" 2>&1; then
+              echo "follower still returned deleted secret after tombstone sync" >&2
+              exit 1
+            fi
+            # Value-free audit ledgers, audit-verify, status, reconcile, and audit-rotate.
+            for vault_dir in "$prefix/sudo-secretspec" "$follower_vault"; do
+              rc=0
+              sudo grep -a -E 'synthetic-value|synthetic-v2|follower-local-2' "$vault_dir/broker-audit.sqlite3" || rc=$?
+              test "$rc" -eq 1
+            done
+            "$client" audit-verify
+            "$client" --pool replica-follower audit-verify
+            "$client" replication status | grep -Fx 'sequence: 3'
+            "$client" --pool replica-follower replication status | grep -Fx 'sequence: 3'
+            "$client" replication reconcile
+            "$client" --pool replica-follower replication reconcile
+            sudo "$client" --pool replica-follower audit-rotate --yes --discard
+            "$client" --pool replica-follower audit-verify
+            # Tear down the temporary follower pool before uninstalling default.
+            sudo rm -f "$follower_policy"
+            sudo install -m 0444 -o root -g root "$rep_work/default-config.toml" "$prefix/etc/sudo-secretspec.toml.new"
+            sudo mv "$prefix/etc/sudo-secretspec.toml.new" "$prefix/etc/sudo-secretspec.toml"
+            sudo install -m 0444 -o "$pins_owner" -g "$pins_group" "$rep_work/default-pins" "$pins.new"
+            sudo mv "$pins.new" "$pins"
+            sudo install -m 0444 -o "$template_owner" -g "$template_group" "$rep_work/default-template.toml" "$template.new"
+            sudo mv "$template.new" "$template"
+            sudo rm -rf "$follower_vault"
+            sudo userdel "$follower_acct"
+            sudo visudo -c
+            "$client" doctor
+          else
+            "$client" replication reconcile
+            "$client" audit-verify
+            sudo "$client" audit-rotate --yes --discard
+            "$client" audit-verify
+            "$client" doctor
+          fi
+          rm -rf "$rep_work"
           sudo "$client" uninstall --non-interactive --purge-vault --remove-service-user
           # Empty directories may remain. Any other entry or a failed walk fails CI.
           test -x "${prefix%/*}"

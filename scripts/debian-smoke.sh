@@ -22,7 +22,7 @@ version=${version#sudo-secretspec }
 root=$(realpath "$(dirname "${BASH_SOURCE[0]}")/..")
 bash "$root/packaging/check-production-broker.sh" "$binary"
 work=$(mktemp -d /opt/sudo-secretspec-smoke.XXXXXX)
-trap 'rm -f /run/current-system /etc/NIXOS; rm -rf "$work"' EXIT
+trap 'rm -f /run/current-system /etc/NIXOS /etc/sudoers.d/zz-smoke-rep; rm -rf "$work" ${rep_work:+"$rep_work"}' EXIT
 ok() { printf 'PASS: %s\n' "$*"; }
 fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
 must_fail() {
@@ -297,6 +297,113 @@ for pool in blue green; do
   su opuser -c "sudo-secretspec --pool $pool audit-verify" | cmp "$work/audit-$pool" -
 done
 ok 'audit ledgers are independent and value-free, and rejected routes leave them unchanged'
+
+# Exercise real-binary vault replication between the existing blue (writer) and
+# green (follower) pools over an unprivileged directory relay. Only SMOKE_REQUIRED
+# is enrolled so SMOKE_OPTIONAL proves non-enrolled follower writes stay allowed.
+rep_work=$(mktemp -d /tmp/sudo-secretspec-rep-smoke.XXXXXX)
+chown opuser:opuser "$rep_work"
+chmod 0700 "$rep_work"
+relay="$rep_work/relay"
+su opuser -c "mkdir -m 0700 '$relay'"
+group_uuid=$(</proc/sys/kernel/random/uuid)
+slot_uuid=$(</proc/sys/kernel/random/uuid)
+root_pubkey=$(su opuser -c "sudo-secretspec replication keygen --kind root --output '$rep_work/root.key'" | awk -F': ' '$1=="root_verifying_key"{print $2}')
+writer_pubkey=$(su opuser -c "sudo-secretspec replication keygen --kind writer --output '$rep_work/writer.key'" | awk -F': ' '$1=="writer_pubkey"{print $2}')
+recipient_pub=$(su opuser -c "sudo-secretspec replication keygen --kind recipient --output '$rep_work/recipient.key'" | awk -F': ' '$1=="recipient"{print $2}')
+[[ -n $root_pubkey && -n $writer_pubkey && -n $recipient_pub ]]
+for key_file in "$rep_work/root.key" "$rep_work/writer.key" "$rep_work/recipient.key"; do
+  meta "$key_file" '600 opuser:opuser'
+done
+enrollment_digest=$(su opuser -c "sudo-secretspec replication sign-enrollment \
+  --root-key '$rep_work/root.key' \
+  --group '$group_uuid' \
+  --epoch 1 \
+  --writer-pubkey '$writer_pubkey' \
+  --recipient '$recipient_pub' \
+  --slot '$slot_uuid' \
+  --output '$rep_work/enrollment.bin'" | awk -F': ' '$1=="enrollment_digest"{print $2}')
+[[ -n $enrollment_digest ]]
+# Direct-root capture and sync must refuse so root never reads/writes --relay.
+must_fail 'direct root replication capture' /usr/bin/sudo-secretspec --pool blue replication capture --relay "$relay" --reason debian-smoke-root > "$work/rep-root-cap.txt" 2>&1
+grep -F 'as the unprivileged operator so relay I/O never executes as root' "$work/rep-root-cap.txt"
+must_fail 'direct root replication sync' /usr/bin/sudo-secretspec --pool green replication sync --relay "$relay" --reason debian-smoke-root > "$work/rep-root-sync.txt" 2>&1
+grep -F 'as the unprivileged operator so relay I/O never executes as root' "$work/rep-root-sync.txt"
+# Temporary scoped sudoers drop-in so non-interactive opuser can exercise the
+# real unprivileged -> sudo -k -> root pipe; removed immediately after this block.
+rep_sudoers=/etc/sudoers.d/zz-smoke-rep
+cat > "$work/rep-sudoers" <<'SUDOERS'
+opuser ALL=(root) NOPASSWD: /usr/bin/sudo-secretspec --pool blue replication *, /usr/bin/sudo-secretspec --pool green replication *
+SUDOERS
+visudo -cf "$work/rep-sudoers"
+install -m 0440 "$work/rep-sudoers" "$rep_sudoers"
+visudo -c
+su opuser -c "sudo-secretspec --pool blue replication enroll \
+  --role writer \
+  --group '$group_uuid' \
+  --root-pubkey '$root_pubkey' \
+  --enrollment-digest '$enrollment_digest' \
+  --enrollment '$rep_work/enrollment.bin' \
+  --writer-key '$rep_work/writer.key' \
+  --slot '${slot_uuid}=SMOKE_REQUIRED'"
+su opuser -c "sudo-secretspec --pool green replication enroll \
+  --role follower \
+  --group '$group_uuid' \
+  --root-pubkey '$root_pubkey' \
+  --enrollment-digest '$enrollment_digest' \
+  --enrollment '$rep_work/enrollment.bin' \
+  --recipient-key '$rep_work/recipient.key' \
+  --slot '${slot_uuid}=SMOKE_REQUIRED'"
+# Follower refuses local mutation on enrolled slot, allows non-enrolled slot.
+must_fail 'follower set on enrolled slot' su opuser -c "printf '%s' 'bad-local' | sudo-secretspec --pool green set SMOKE_REQUIRED --reason debian-smoke-rep" > "$work/rep-follower-set.txt" 2>&1
+grep -F 'cannot locally modify enrolled replication slot' "$work/rep-follower-set.txt"
+must_fail 'follower delete on enrolled slot' su opuser -c "sudo-secretspec --pool green delete SMOKE_REQUIRED --reason debian-smoke-rep" > "$work/rep-follower-del.txt" 2>&1
+grep -F 'cannot locally modify enrolled replication slot' "$work/rep-follower-del.txt"
+printf '%s' 'green-local-2' | su opuser -c 'sudo-secretspec --pool green set SMOKE_OPTIONAL --reason debian-smoke-rep'
+/usr/bin/sudo-secretspec doctor
+# Writer sets SMOKE_REQUIRED, captures seq 1, then proves backwards gap-healing at seq 2.
+printf '%s' 'rep-secret-v1' | su opuser -c 'sudo-secretspec --pool blue set SMOKE_REQUIRED --reason debian-smoke-rep'
+su opuser -c "sudo-secretspec --pool blue replication capture --relay '$relay' --reason debian-smoke-rep" > "$work/rep-cap1.txt"
+grep -Fx 'sequence: 1' "$work/rep-cap1.txt"
+grep -Fx 'published_new: 1' "$work/rep-cap1.txt"
+[[ -f "$relay/${enrollment_digest}-1.sealed" ]]
+forbid_match 'rep-secret-v1' "$relay/${enrollment_digest}-1.sealed"
+rm -f "$relay/${enrollment_digest}-1.sealed"
+printf '%s' 'rep-secret-v2' | su opuser -c 'sudo-secretspec --pool blue set SMOKE_REQUIRED --reason debian-smoke-rep'
+su opuser -c "sudo-secretspec --pool blue replication capture --relay '$relay' --reason debian-smoke-rep" > "$work/rep-cap2.txt"
+grep -Fx 'sequence: 2' "$work/rep-cap2.txt"
+grep -Fx 'published_new: 2' "$work/rep-cap2.txt"
+[[ -f "$relay/${enrollment_digest}-1.sealed" && -f "$relay/${enrollment_digest}-2.sealed" ]]
+forbid_match 'rep-secret-v2' "$relay/${enrollment_digest}-2.sealed"
+# Follower syncs both sequences, verifies values and replay idempotence.
+su opuser -c "sudo-secretspec --pool green replication sync --relay '$relay' --reason debian-smoke-rep" > "$work/rep-sync1.txt"
+grep -Fx 'start_sequence: 0' "$work/rep-sync1.txt"
+grep -Fx 'end_sequence: 2' "$work/rep-sync1.txt"
+grep -Fx 'applied: 2' "$work/rep-sync1.txt"
+[[ $(su opuser -c 'sudo-secretspec --pool green get SMOKE_REQUIRED --reason debian-smoke-rep') == rep-secret-v2 ]]
+[[ $(su opuser -c 'sudo-secretspec --pool green get SMOKE_OPTIONAL --reason debian-smoke-rep') == green-local-2 ]]
+su opuser -c "sudo-secretspec --pool green replication sync --relay '$relay' --reason debian-smoke-rep" > "$work/rep-sync-replay.txt"
+grep -Fx 'applied: 0' "$work/rep-sync-replay.txt"
+# Delete tombstone propagation.
+su opuser -c 'sudo-secretspec --pool blue delete SMOKE_REQUIRED --reason debian-smoke-rep'
+su opuser -c "sudo-secretspec --pool blue replication capture --relay '$relay' --reason debian-smoke-rep" | grep -Fx 'sequence: 3'
+su opuser -c "sudo-secretspec --pool green replication sync --relay '$relay' --reason debian-smoke-rep" | grep -Fx 'applied: 1'
+must_fail 'follower get after delete tombstone' su opuser -c 'sudo-secretspec --pool green get SMOKE_REQUIRED --reason debian-smoke-rep'
+# Value-free ledgers, status, reconcile, audit-verify, and doctor.
+for pool in blue green; do
+  forbid_match 'rep-secret-v1|rep-secret-v2|green-local-2' "/var/lib/ss-smoke-$pool/broker-audit.sqlite3"
+  su opuser -c "sudo-secretspec --pool $pool replication status" | grep -Fx 'sequence: 3'
+  su opuser -c "sudo-secretspec --pool $pool replication status" | grep -Fx 'pending_audit: none'
+  su opuser -c "sudo-secretspec --pool $pool replication reconcile"
+  su opuser -c "sudo-secretspec --pool $pool audit-verify" > /dev/null
+done
+/usr/bin/sudo-secretspec --pool green audit-rotate --yes --discard
+su opuser -c 'sudo-secretspec --pool green audit-verify' > /dev/null
+rm -f "$rep_sudoers"
+rm -rf "$rep_work"
+visudo -c
+/usr/bin/sudo-secretspec doctor
+ok 'real-binary two-pool vault replication (enroll, capture, gap-heal, sync, tombstone, reconcile, audit-rotate) passed'
 
 rm /etc/sudoers.d/ss-smoke-blue /etc/sudoers.d/ss-smoke-green
 cp -p "$work/default-config.toml" /etc/sudo-secretspec.toml
