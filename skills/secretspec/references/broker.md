@@ -115,12 +115,15 @@ do not parse a key out of it: `delete` it and collect it again.
 
 ## Supplying a value
 
-`set` shows a hidden prompt on a terminal. Otherwise it reads all of standard
-input, requires UTF-8, trims leading and trailing whitespace and rejects an
-empty value.
+`set` reads all of standard input when piped, requires UTF-8, trims leading and
+trailing whitespace and rejects an empty value. Do **not** run bare interactive
+`sudo-secretspec set` on a terminal: `run_broker` pipes the broker's `stderr`,
+so `inquire`'s prompt renders with terminal `ECHO` left on and spins without
+reading `stdin` (`frdminc/sudo-secretspec#98`).
 
 - When a person holds the value, use the collection helper in
-  [collect.md](collect.md). Never ask them to paste it into the chat.
+  [collect.md](collect.md) (never bare interactive `set` on a TTY). Never ask
+  them to paste it into the chat.
 - When piping from a clipboard or password manager, validate and forward in one
   process, so a later copy cannot be stored by mistake. Nothing in the pipeline
   may print the value.
@@ -139,7 +142,8 @@ Tracked files hold declarations only.
 
 ```sh
 sudo-secretspec add NAME --description "what it is" --optional --reason "purpose"
-sudo-secretspec set NAME --reason "purpose"
+# supply the value via secrets-collect.py (or piped stdin), never bare interactive `set` on a TTY (#98):
+python3 -I scripts/secrets-collect.py --destination managed --secret 'NAME=what it is' --reason "purpose"
 # undo, in this order:
 sudo-secretspec delete NAME --reason "purpose"
 sudo-secretspec undeclare NAME --reason "purpose"
