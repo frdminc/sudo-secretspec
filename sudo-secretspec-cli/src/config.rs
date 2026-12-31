@@ -58,6 +58,15 @@ pub struct Config {
     /// older installer must still parse.
     #[serde(default)]
     pub version: Option<String>,
+    /// Upgrade contract the installer that wrote this file implements.
+    ///
+    /// `1` means this boundary was written by a release that can jump to any
+    /// later release: the newest installer applies every registered schema hop
+    /// and does not require the intermediate releases to be installed. `0` is
+    /// a boundary written before that field existed. Missing stays `0` so an
+    /// older file still parses.
+    #[serde(default)]
+    pub upgrade_contract: u32,
     #[serde(default)]
     pub adopted_vault: bool,
     #[serde(default)]

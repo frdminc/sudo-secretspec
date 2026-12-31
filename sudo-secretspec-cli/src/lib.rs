@@ -10,7 +10,9 @@ pub mod inflight;
 pub mod install;
 pub mod platform;
 pub mod rollback;
+mod store_version;
 pub mod uninstall;
+pub mod upgrade;
 pub mod version_pair;
 
 pub use drift::{

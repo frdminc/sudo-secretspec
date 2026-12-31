@@ -603,9 +603,18 @@ fn open_connection(
     // any statement runs: the `journal_mode` pragma below takes a lock too.
     conn.busy_timeout(busy_timeout)?;
 
-    // 4. Set pragmas immediately. `journal_mode` is a property of the database
-    //    file rather than the connection, so setting it needs write access and
-    //    is skipped under `ReadOnly`; the rest are per-connection.
+    // 4. Version gate BEFORE any persistent PRAGMA: a ledger newer than this
+    //    build, or a legacy ledger whose columns do not match, is refused with
+    //    its bytes untouched — journal_mode must not run first. Read-only
+    //    opens refuse newer stamps and never write.
+    let mut conn = conn;
+    crate::store_version::open_gate(&mut conn, &gate_for(db_name), mode == VerifyMode::ReadOnly)
+        .map_err(AuditError::Denied)?;
+    let mut conn = conn;
+
+    // 4b. Set pragmas after the gate. `journal_mode` is a property of the
+    //     database file rather than the connection, so setting it needs write
+    //     access and is skipped under `ReadOnly`; the rest are per-connection.
     if mode == VerifyMode::ReadWrite {
         conn.execute_batch("PRAGMA journal_mode=DELETE;")?;
     }
@@ -665,29 +674,86 @@ fn open_connection(
 // Schema
 // ---------------------------------------------------------------------------
 
+/// On-disk schema version of this ledger.
+///
+/// Day one of the skip-version upgrade contract: an unstamped ledger with the
+/// current columns is stamped on its first open by a versioned build; one
+/// whose columns differ predates the contract and is refused rather than
+/// stamped; a newer stamp is refused outright. The stamp happens in the
+/// store gate (`store_version::open_gate`), transactionally and before any
+/// persistent PRAGMA.
+const SCHEMA_VERSION: i64 = 1;
+
+/// The audit ledger's DDL, shared by the gate (fresh databases) and by
+/// `ensure_schema` (idempotent repair).
+const SCHEMA_DDL: &str = "CREATE TABLE IF NOT EXISTS events (\
+   sequence       INTEGER PRIMARY KEY AUTOINCREMENT,\
+   timestamp_ns   INTEGER NOT NULL,\
+   transaction_id TEXT    NOT NULL,\
+   phase          TEXT    NOT NULL CHECK (phase IN ('attempt','success','failure','unknown')),\
+   operation      TEXT    NOT NULL,\
+   actor          TEXT    NOT NULL,\
+   client         TEXT    NOT NULL,\
+   reason_sha256  TEXT    NOT NULL,\
+   command_basename TEXT,\
+   names_json     TEXT    NOT NULL,\
+   result_code    INTEGER,\
+   previous_hash  TEXT    NOT NULL,\
+   event_hash     TEXT    NOT NULL UNIQUE\
+ ) STRICT;\
+ CREATE TABLE IF NOT EXISTS head (\
+   singleton INTEGER PRIMARY KEY CHECK (singleton = 1),\
+   sequence  INTEGER NOT NULL,\
+   event_hash TEXT   NOT NULL\
+ ) STRICT;";
+
+/// The audit ledger's schema contract for [`crate::store_version::open_gate`].
+/// Shape validation includes every column the canonical event serialization
+/// reads, `command_basename` and `result_code` included.
+fn audit_gate() -> crate::store_version::StoreGate {
+    crate::store_version::StoreGate {
+        store: "the audit ledger",
+        current: SCHEMA_VERSION,
+        ddl: SCHEMA_DDL,
+        probe_table: "events",
+        required: &[
+            (
+                "events",
+                &[
+                    "sequence",
+                    "timestamp_ns",
+                    "transaction_id",
+                    "phase",
+                    "operation",
+                    "actor",
+                    "client",
+                    "reason_sha256",
+                    "command_basename",
+                    "names_json",
+                    "result_code",
+                    "previous_hash",
+                    "event_hash",
+                ],
+            ),
+            ("head", &["singleton", "sequence", "event_hash"]),
+        ],
+    }
+}
+
+/// The gate for an open of `db_name`. Each store this helper serves has its
+/// own contract; a name outside both is a programmer error.
+fn gate_for(db_name: &str) -> crate::store_version::StoreGate {
+    if db_name == DB_NAME {
+        audit_gate()
+    } else {
+        crate::history::history_gate()
+    }
+}
+
 fn ensure_schema(conn: &Connection) -> Result<(), AuditError> {
-    conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS events (\
-           sequence       INTEGER PRIMARY KEY AUTOINCREMENT,\
-           timestamp_ns   INTEGER NOT NULL,\
-           transaction_id TEXT    NOT NULL,\
-           phase          TEXT    NOT NULL CHECK (phase IN ('attempt','success','failure','unknown')),\
-           operation      TEXT    NOT NULL,\
-           actor          TEXT    NOT NULL,\
-           client         TEXT    NOT NULL,\
-           reason_sha256  TEXT    NOT NULL,\
-           command_basename TEXT,\
-           names_json     TEXT    NOT NULL,\
-           result_code    INTEGER,\
-           previous_hash  TEXT    NOT NULL,\
-           event_hash     TEXT    NOT NULL UNIQUE\
-         ) STRICT;\
-         CREATE TABLE IF NOT EXISTS head (\
-           singleton INTEGER PRIMARY KEY CHECK (singleton = 1),\
-           sequence  INTEGER NOT NULL,\
-           event_hash TEXT   NOT NULL\
-         ) STRICT;",
-    )?;
+    // Idempotent repair on top of the gate: the gate created or validated the
+    // schema before any of this ran.
+    conn.execute_batch(SCHEMA_DDL)?;
     Ok(())
 }
 

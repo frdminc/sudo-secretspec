@@ -66,6 +66,12 @@ pub struct InstallRequest {
     /// left to the caller's environment.
     pub profile: String,
     pub source_root: Option<PathBuf>,
+    /// Set only by the `upgrade` route: re-validate, inside the authenticated
+    /// lifecycle lock and before any artifact write, that the boundary being
+    /// replaced is present and verifiable, and refuse a downgrade. The
+    /// unprivileged preflight in `upgrade.rs` can be raced between its read
+    /// and elevation; this copy is the authoritative one.
+    pub upgrade_guard: bool,
 }
 
 impl InstallRequest {
@@ -83,8 +89,118 @@ impl InstallRequest {
             operator,
             profile: DEFAULT_PROFILE.into(),
             source_root: None,
+            upgrade_guard: false,
         }
     }
+}
+
+/// The upgrade route's in-lock boundary validation.
+///
+/// Absent, unverifiable and older boundaries are three distinct refusals:
+/// `upgrade` only replaces a boundary whose recorded release it can compare
+/// against, so a missing config, an unreadable one, or an older staged
+/// package each names exactly what stopped the activation.
+fn validate_upgrade_boundary(config_path: &Path) -> Result<crate::config::Config, InstallError> {
+    let content = match fs::read_to_string(config_path) {
+        Ok(content) => content,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Err(InstallError::Denied(
+                "no boundary is installed yet, so there is nothing to upgrade; run `install` \
+                 from the package media to set one up"
+                    .into(),
+            ));
+        }
+        Err(error) => {
+            return Err(InstallError::Denied(format!(
+                "cannot read the installed boundary config {}: {error}",
+                config_path.display()
+            )));
+        }
+    };
+    let unverifiable = || {
+        InstallError::Denied(
+            "cannot verify the release of the installed boundary; nothing was changed. Run \
+             `sudo-secretspec doctor` to inspect it, then install from the package media after \
+             reviewing its output"
+                .into(),
+        )
+    };
+    let config = crate::config::Config::parse(&content).map_err(|_| unverifiable())?;
+    let previous = config.version.as_deref().ok_or_else(unverifiable)?;
+    match version_pair::is_older_release(version_pair::VERSION, previous) {
+        Some(false) => Ok(config),
+        Some(true) => Err(InstallError::Denied(format!(
+            "refusing to downgrade the installed boundary from {previous} to {}; the staged \
+             package is older than the installed boundary",
+            version_pair::VERSION
+        ))),
+        None => Err(InstallError::Denied(
+            "cannot compare the staged and installed releases".into(),
+        )),
+    }
+}
+
+fn bind_upgrade_request(
+    req: &mut InstallRequest,
+    config: crate::config::Config,
+) -> Result<(), InstallError> {
+    let vault = &config.vault;
+    if !vault.is_dir() || vault.is_symlink() || resolve_path(vault) != config.vault_realpath {
+        return Err(InstallError::Denied(
+            "the installed boundary's recorded vault is unavailable; refusing to upgrade".into(),
+        ));
+    }
+    req.adopt_existing = true;
+    req.vault = config.vault;
+    req.service_user = config.service_user;
+    req.service_group = config.service_group;
+    req.profile = config.profile;
+    req.declarations = config.declarations;
+    Ok(())
+}
+
+/// A guarded upgrade replaces the whole managed policy. Refuse local rules
+/// it cannot carry forward, including differences outside the broker grants.
+fn recorded_upgrade_operator<'a>(
+    host: platform::Host,
+    policy: &'a str,
+    service_user: &str,
+    broker: &str,
+    recorded_release: &str,
+) -> Result<&'a str, InstallError> {
+    let grant = format!(" ALL=({service_user}) NOPASSWD: {broker} __broker ");
+    let refused = || {
+        InstallError::Denied(
+            "the installed sudoers file does not match a managed policy; refusing to upgrade"
+                .into(),
+        )
+    };
+    let operator = policy
+        .lines()
+        .find_map(|line| line.split_once(&grant).map(|(operator, _)| operator))
+        .filter(|operator| linux_identity_valid(operator))
+        .ok_or_else(refused)?;
+
+    let version_option = version_pair::CLIENT_VERSION_OPTION;
+    let current = format!(" __broker audit-verify {version_option} {VERSION}\n");
+    let recorded = format!(" __broker audit-verify {version_option} {recorded_release}\n");
+    let expected = sudoers_text_for_host(host, operator, service_user)
+        .map_err(InstallError::Denied)?
+        .replace(&current, &recorded);
+    // Comments can carry sudoers include directives. Compare the entire
+    // nonempty policy so those are never silently dropped along with grants.
+    let policy_lines = policy
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty());
+    let expected_lines = expected
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty());
+    if policy_lines.ne(expected_lines) {
+        return Err(refused());
+    }
+    Ok(operator)
 }
 
 /// Every absolute path the installer owns, with the mode it must be installed
@@ -1057,6 +1173,7 @@ fn config_toml(req: &InstallRequest, vault_real: &Path) -> String {
          service_group = \"{group}\"\n\
          profile = \"{profile}\"\n\
          version = \"{version}\"\n\
+         upgrade_contract = {contract}\n\
          adopted_vault = {adopted}\n",
         prefix = PREFIX,
         vault = req.vault.display(),
@@ -1065,6 +1182,7 @@ fn config_toml(req: &InstallRequest, vault_real: &Path) -> String {
         group = req.service_group,
         profile = req.profile,
         version = VERSION,
+        contract = crate::upgrade::CONTRACT,
         adopted = req.adopt_existing,
     );
     if req.declarations.is_some() {
@@ -1516,16 +1634,22 @@ fn read_install_manifest(path: &Path, label: &str) -> Result<String, InstallErro
     Ok(manifest)
 }
 
-fn run_for_host(host: platform::Host, req: InstallRequest) -> Result<(), InstallError> {
+fn run_for_host(host: platform::Host, mut req: InstallRequest) -> Result<(), InstallError> {
     if let Some(message) = platform::lifecycle_refusal_for(host, platform::BROKER_PATH, "install") {
         return Err(InstallError::Denied(message));
     }
     require_root(host)?;
-    let declarations = req
-        .declarations
-        .as_deref()
-        .map(|path| read_install_manifest(path, "declarations"))
-        .transpose()?;
+    let read_declarations = |req: &InstallRequest| {
+        req.declarations
+            .as_deref()
+            .map(|path| read_install_manifest(path, "declarations"))
+            .transpose()
+    };
+    let mut declarations = if req.upgrade_guard {
+        None
+    } else {
+        read_declarations(&req)?
+    };
     let _installation_guard = if req.dry_run {
         None
     } else {
@@ -1534,6 +1658,32 @@ fn run_for_host(host: platform::Host, req: InstallRequest) -> Result<(), Install
     let declaration_guard = crate::declarations::lifecycle_vault_guard()?;
     crate::config::require_single_pool_installation()
         .map_err(|e| InstallError::Denied(e.to_string()))?;
+    if req.upgrade_guard {
+        crate::config::protect_shared_path(Path::new(CONFIG_PATH))
+            .map_err(|error| InstallError::Denied(error.to_string()))?;
+        let config = validate_upgrade_boundary(Path::new(CONFIG_PATH))?;
+        crate::config::protect_shared_path(Path::new(SUDOERS_PATH))
+            .map_err(|error| InstallError::Denied(error.to_string()))?;
+        let policy = fs::read_to_string(SUDOERS_PATH)?;
+        let recorded_release = config.version.as_deref().ok_or_else(|| {
+            InstallError::Denied("cannot verify the release of the installed boundary".into())
+        })?;
+        req.operator = recorded_upgrade_operator(
+            host,
+            &policy,
+            &config.service_user,
+            platform::BROKER_PATH,
+            recorded_release,
+        )?
+        .into();
+        bind_upgrade_request(&mut req, config)?;
+        if declaration_guard.is_none() {
+            return Err(InstallError::Denied(
+                "cannot lock the installed vault for upgrade".into(),
+            ));
+        }
+        declarations = read_declarations(&req)?;
+    }
     if host == platform::Host::Linux {
         linux_install_prerequisites()?;
     }
@@ -1928,6 +2078,14 @@ pub struct ExistingVault {
     pub service_user: String,
     pub service_group: String,
     pub origin: VaultOrigin,
+    /// Manifest profile the installed boundary resolves from, when the
+    /// boundary itself recorded one. An upgrade must not silently reset this
+    /// to `default` — the profile is part of what the boundary serves.
+    pub profile: Option<String>,
+    /// Declarations file the installed boundary compares against, when its
+    /// config names one. An upgrade must not silently detach the tracked
+    /// template; explicit `--declarations` still wins.
+    pub declarations: Option<PathBuf>,
 }
 
 /// Refusal for a fresh install onto a boundary that already exists.
@@ -2016,6 +2174,8 @@ pub fn detect_existing_vault(
                 service_user: user.into(),
                 service_group: group.into(),
                 origin: VaultOrigin::PathScan,
+                profile: None,
+                declarations: None,
             });
         }
     }
@@ -2037,6 +2197,8 @@ fn installed_identity(
         service_user: config.service_user,
         service_group: config.service_group,
         origin: VaultOrigin::InstalledConfig,
+        profile: Some(config.profile),
+        declarations: config.declarations,
     })
 }
 
@@ -2719,6 +2881,124 @@ mod tests {
     }
 
     #[test]
+    fn the_upgrade_guard_distinguishes_absent_unverifiable_and_downgrade() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config = tmp.path().join("sudo-secretspec.toml");
+
+        // Absent: no config at all.
+        let error = validate_upgrade_boundary(&config).unwrap_err();
+        assert!(error.to_string().contains("nothing to upgrade"), "{error}");
+
+        // Unverifiable: parses but predates the version stamp (the fixture
+        // helper never writes one).
+        fs::write(
+            &config,
+            installed_config("sudo-secretspec", DEFAULT_USER, DEFAULT_GROUP),
+        )
+        .unwrap();
+        let error = validate_upgrade_boundary(&config).unwrap_err();
+        assert!(
+            error.to_string().contains("cannot verify the release"),
+            "{error}"
+        );
+
+        // Unverifiable: not TOML at all.
+        fs::write(&config, "this is not toml {{{").unwrap();
+        let error = validate_upgrade_boundary(&config).unwrap_err();
+        assert!(
+            error.to_string().contains("cannot verify the release"),
+            "{error}"
+        );
+
+        // Downgrade: recorded release newer than this build.
+        let stamped = |recorded: &str| {
+            format!(
+                "{}version = \"{recorded}\"\n",
+                installed_config("sudo-secretspec", DEFAULT_USER, DEFAULT_GROUP)
+            )
+        };
+        fs::write(&config, stamped("9.9.9-sudo.9")).unwrap();
+        let error = validate_upgrade_boundary(&config).unwrap_err();
+        assert!(
+            error.to_string().contains("refusing to downgrade"),
+            "{error}"
+        );
+
+        fs::write(&config, stamped("unrecognized")).unwrap();
+        let error = validate_upgrade_boundary(&config).unwrap_err();
+        assert!(error.to_string().contains("cannot compare"), "{error}");
+
+        // Older recorded release: accepted.
+        fs::write(&config, stamped("0.19.1-sudo.1")).unwrap();
+        validate_upgrade_boundary(&config).unwrap();
+
+        // Same release: accepted (reinstall unchanged).
+        fs::write(&config, stamped(VERSION)).unwrap();
+        validate_upgrade_boundary(&config).unwrap();
+    }
+
+    #[test]
+    fn guarded_upgrade_preserves_the_operator_from_installed_broker_grants() {
+        for (host, broker) in [
+            (
+                platform::Host::MacOs,
+                format!("{PREFIX}/libexec/sudo-secretspec"),
+            ),
+            (platform::Host::Linux, platform::DEFAULT_BROKER_PATH.into()),
+        ] {
+            let old_release = "0.21.1-sudo.17";
+            let policy = sudoers_text_for_host(host, "existing-operator", "service")
+                .unwrap()
+                .replace(VERSION, old_release);
+            assert_eq!(
+                recorded_upgrade_operator(host, &policy, "service", &broker, old_release).unwrap(),
+                "existing-operator",
+            );
+            let extra_rule =
+                format!("other-operator ALL = (service) NOPASSWD: {broker} __broker source-get *");
+            let modified = format!("{policy}\n{extra_rule}\n");
+            for bad_policy in [modified.as_str(), ""] {
+                assert!(
+                    recorded_upgrade_operator(host, bad_policy, "service", &broker, old_release)
+                        .is_err()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn guarded_upgrade_uses_only_the_installed_vault_and_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault = dir.path().join("vault");
+        let config = || {
+            let mut config = crate::config::Config::parse(&installed_config(
+                "sudo-secretspec",
+                DEFAULT_USER,
+                DEFAULT_GROUP,
+            ))
+            .unwrap();
+            config.vault = vault.clone();
+            config.vault_realpath = dir.path().canonicalize().unwrap().join("vault");
+            config.profile = "recorded-profile".into();
+            config.declarations = None;
+            config
+        };
+
+        let mut req = InstallRequest::from_cli(Some(dir.path().join("other.toml")), false, false);
+        let original_vault = req.vault.clone();
+        assert!(bind_upgrade_request(&mut req, config()).is_err());
+        assert_eq!(req.vault, original_vault);
+        assert!(!req.adopt_existing);
+
+        fs::create_dir(&vault).unwrap();
+        bind_upgrade_request(&mut req, config()).unwrap();
+        assert_eq!(req.vault, vault);
+        assert_eq!(req.profile, "recorded-profile");
+        assert!(req.declarations.is_none());
+        assert!(req.adopt_existing);
+    }
+
+    #[test]
     fn the_version_line_distinguishes_an_upgrade_from_a_reinstall() {
         // Deliberately not a real predecessor: pinning one would make this test
         // pass or fail on whatever `VERSION` happens to be today.
@@ -2842,6 +3122,9 @@ adopted_vault = true
         assert_eq!(found.service_user, DEFAULT_USER);
         assert_eq!(found.service_group, DEFAULT_GROUP);
         assert_eq!(found.origin, VaultOrigin::InstalledConfig);
+        // What the boundary recorded is carried out, so an upgrade can keep it.
+        assert_eq!(found.profile.as_deref(), Some("default"));
+        assert!(found.declarations.is_some());
     }
 
     #[test]
@@ -2916,6 +3199,8 @@ adopted_vault = true
                 // from the scan after all -- and must demand the flag, even
                 // though a config exists.
                 origin: VaultOrigin::PathScan,
+                profile: None,
+                declarations: None,
             })
         );
     }

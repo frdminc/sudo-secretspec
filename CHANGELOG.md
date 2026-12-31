@@ -20,6 +20,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Reject a missing or unsupported project revision before installing a broker
   declaration.
 
+- `sudo-secretspec upgrade` selects staged media for an authenticated upgrade
+  of an existing boundary. The installer verifies the recorded release again
+  under the lifecycle lock before replacing files. NixOS continues to use its
+  declarative rebuild path.
+- Add an append-only schema migration registry for history stores. The registry
+  currently marks the existing schema, with no migrations to apply. End-to-end
+  skip-version upgrades still require compatibility checks before activation,
+  a crash-safe install journal with a durable rollback baseline, and rollback
+  schema checks.
+
+- The broker's restore and destroy verbs open `secrets.db` through the same
+  checked path as the provider, refusing an unsupported or newer-than-self
+  store instead of reading past the version gate.
+
+- The audit ledger and manifest-history ledger now record a schema version:
+  an unstamped ledger with the current columns is stamped on open, a
+  mismatched legacy file is refused rather than stamped, and a newer stamp is
+  refused outright.
+
+- An upgrade over an installed boundary keeps the manifest profile and the
+  declarations file that boundary recorded, instead of resetting the profile
+  to `default` and re-detecting declarations from the working directory.
+
 - On an installer-managed single vault, `sudo-secretspec amend-declarations`
   (0.21.1-sudo.16+) applies a reviewed declaration document against the current runtime digest.
   It can amend optional descriptions and add a matching explicit scope without
