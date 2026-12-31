@@ -73,7 +73,7 @@ jobs:
         with:
           name: devenv
       - name: Install devenv.sh
-        run: nix profile install nixpkgs#devenv
+        run: nix profile install github:NixOS/nixpkgs/8ce2e123397cb5ca9d260b61f2f181cfab2c07ac#devenv
       - name: Build staticlib + CLI and run the Haskell SDK test-suite
         run: |
           # The script reaches the devenv shell as a file written from a quoted
@@ -243,7 +243,7 @@ jobs:
         with:
           name: devenv
       - name: Install devenv.sh
-        run: nix profile install nixpkgs#devenv
+        run: nix profile install github:NixOS/nixpkgs/8ce2e123397cb5ca9d260b61f2f181cfab2c07ac#devenv
       - name: sdist and upload to Hackage
         # Requires the HACKAGE_TOKEN secret. The package statically links
         # libsecretspec at build time, so Hackage's build bots cannot compile it

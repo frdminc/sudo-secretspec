@@ -144,7 +144,7 @@ jobs:
         with:
           name: devenv
       - name: Install devenv.sh
-        run: nix profile install nixpkgs#devenv
+        run: nix profile install github:NixOS/nixpkgs/8ce2e123397cb5ca9d260b61f2f181cfab2c07ac#devenv
       - name: Build cdylib and run all SDK suites
         run: devenv shell -- bash scripts/ci-sdks.sh
 
