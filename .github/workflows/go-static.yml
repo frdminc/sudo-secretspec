@@ -2,7 +2,7 @@ name: "Go static lib"
 
 # Builds the fully-static (musl) Go binary for the `-tags static` binding: cgo
 # links libsecretspec.a directly into the executable, so the Rust resolver is
-# embedded and the binary has no dynamic dependencies at all. Built via devenv,
+# embedded and the binary has no dynamic dependencies at all. Built via nix-shell,
 # which provides the musl C cross-toolchain (for the sqlite3/aws-lc-sys build
 # scripts and the cgo link) and static libunwind.
 #
@@ -72,15 +72,66 @@ jobs:
       - uses: cachix/cachix-action@38b082610b782e7e93e209c35fd730d399dee866 # v17
         with:
           name: devenv
-      - name: Install devenv.sh
-        run: nix profile install nixpkgs#devenv
-
       - name: Build and smoke test the fully-static binary
         run: |
-          # Variables in this single-quoted script intentionally expand inside
-          # the devenv shell, not in the outer workflow shell.
+          set -euo pipefail
+          shell="$RUNNER_TEMP/minimal-static-shell.nix"
+          cat > "$shell" <<'MINIMAL_NIX'
+          # Candidate only: provision the same core inputs without the full devenv CLI.
+          { source }:
+          let
+            nixpkgsSrc = builtins.fetchTarball {
+              url = "https://api.github.com/repos/NixOS/nixpkgs/tarball/2f3aa44ed8975f834c76d5ca91b11c42c3158097";
+              sha256 = "sha256-NXm7qYzRNNlta35BWCnmdhwLBXe+gzk3zxx3GsevUvk=";
+            };
+            rustOverlaySrc = builtins.fetchTarball {
+              url = "https://api.github.com/repos/oxalica/rust-overlay/tarball/89e26eeaafa88a2ede4778734acc794ff0299beb";
+              sha256 = "sha256-c20YZQKzQ27qC6Wh729fWRTpI7oV4+7Ur4icKssD4Wc=";
+            };
+            pkgs = import nixpkgsSrc { system = "x86_64-linux"; overlays = [ (import rustOverlaySrc) ]; };
+            rust = pkgs.rust-bin.fromRustupToolchainFile (source + "/rust-toolchain.toml");
+            musl = "${pkgs.pkgsCross.musl64.stdenv.cc}/bin/x86_64-unknown-linux-musl-gcc";
+            hostRustLinker = pkgs.writeShellScript "devenv-rust-linker" ''
+              exec ${pkgs.lib.getExe pkgs.clang} --ld-path=${pkgs.llvmPackages.bintools}/bin/ld.lld "$@"
+            '';
+          in pkgs.mkShell {
+            nativeBuildInputs = with pkgs; [
+              rust go pkg-config cmake meson ninja rustPlatform.bindgenHook clang
+              gnumake git file jq python3 coreutils which gawk
+            ];
+            buildInputs = [ pkgs.sqlite ];
+            # Host build scripts use the native GNU target; the musl target stays separate.
+            CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER = "${hostRustLinker}";
+            GOROOT = "${pkgs.go}/share/go/";
+            GOTOOLCHAIN = "local";
+            shellHook = ''
+              export GOPATH="''${RUNNER_TEMP:?runner scratch is required}/go"
+              export PATH="$GOPATH/bin:$PATH"
+            '';
+            CC_x86_64_unknown_linux_musl = musl;
+            CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER = musl;
+            MUSL_CC = musl;
+            MUSL_STATIC_LDFLAGS = "-L${pkgs.pkgsStatic.libunwind}/lib";
+          }
+          MINIMAL_NIX
+          # Keep each fixed-output tarball paired with its project lock entry.
+          python3 - "$shell" <<'PYTHON'
+          import json
+          import sys
+          from pathlib import Path
+
+          nodes = json.loads(Path("devenv.lock").read_text())["nodes"]
+          lines = [line.strip() for line in Path(sys.argv[1]).read_text().splitlines()]
+          pairs = set(zip(lines, lines[1:]))
+          for name in ("nixpkgs", "rust-overlay"):
+              pin = nodes[name]["locked"]
+              url = "https://api.github.com/repos/{owner}/{repo}/tarball/{rev}".format(**pin)
+              pair = (f'url = "{url}";', f'sha256 = "{pin["narHash"]}";')
+              if pair not in pairs:
+                  sys.exit(f"Go static shell input {name} differs from devenv.lock")
+          PYTHON
           # shellcheck disable=SC2016
-          devenv shell -- bash -c '
+          nix-shell "$shell" --arg source "$GITHUB_WORKSPACE" --run '
             set -euo pipefail
             # Stage the release musl archive + header + generated cgo LDFLAGS
             # (cargo compiles the C deps with the musl cc via the CC_/linker env).
