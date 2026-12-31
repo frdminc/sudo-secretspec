@@ -367,6 +367,12 @@ def log(message: str) -> None:
     print(message, flush=True)
 
 
+DEFAULT_COMMAND_TIMEOUT_SECONDS = 300
+BREW_INSTALL_TIMEOUT_SECONDS = 600
+LOCAL_TEST_TIMEOUT_SECONDS = 1800
+LOCAL_BUILD_TIMEOUT_SECONDS = 5400
+
+
 def run(
     argv: list[str],
     *,
@@ -375,7 +381,7 @@ def run(
     check: bool = True,
     dry_run: bool = False,
     env: dict[str, str] | None = None,
-    timeout: float | None = None,
+    timeout: float = DEFAULT_COMMAND_TIMEOUT_SECONDS,
 ) -> subprocess.CompletedProcess[str]:
     if dry_run:
         log("[dry-run] " + " ".join(str(value) for value in argv))
@@ -941,7 +947,12 @@ def ci_gate(*, dry_run: bool) -> None:
 
 
 def run_tests(*, dry_run: bool) -> None:
-    run(["pytest", "tests/sudo_packaging", "-q"], dry_run=dry_run, capture=False)
+    run(
+        ["pytest", "tests/sudo_packaging", "-q"],
+        dry_run=dry_run,
+        capture=False,
+        timeout=LOCAL_TEST_TIMEOUT_SECONDS,
+    )
     # The companion is the crate that carries privilege, so its suite is the one
     # that has to gate a release. Building the engine proves nothing about the
     # broker, the audit ledger, or the sudoers policy this project installs.
@@ -949,6 +960,7 @@ def run_tests(*, dry_run: bool) -> None:
         ["cargo", "test", "-p", "sudo-secretspec-cli", "--locked"],
         dry_run=dry_run,
         capture=False,
+        timeout=LOCAL_TEST_TIMEOUT_SECONDS,
     )
     # Core is unchanged; compile the pinned upstream engine without invoking
     # provider integration tests that depend on optional host CLIs (for example sops).
@@ -956,6 +968,7 @@ def run_tests(*, dry_run: bool) -> None:
         ["cargo", "build", "-p", "secretspec", "--locked"],
         dry_run=dry_run,
         capture=False,
+        timeout=LOCAL_TEST_TIMEOUT_SECONDS,
     )
 
 
@@ -1635,7 +1648,9 @@ def write_tagged_installer(release: Release, destination: Path) -> None:
         and entry[3] == str(INSTALLER_REL),
         f"{release.tag} lacks the executable {INSTALLER_REL}",
     )
-    blob = subprocess.check_output(["git", "cat-file", "blob", entry[2]], cwd=ROOT)
+    blob = subprocess.check_output(
+        ["git", "cat-file", "blob", entry[2]], cwd=ROOT, timeout=60
+    )
     # The tap command can already exist. Publish the checked blob atomically.
     with tempfile.TemporaryDirectory(dir=destination.parent) as directory:
         staged = Path(directory) / "installer"
@@ -2278,6 +2293,7 @@ def install_from_source(installer: Path, version: str, *, dry_run: bool) -> None
         env={**BREW_ENV, "HOMEBREW_MAKE_JOBS": "1"},
         capture=False,
         dry_run=dry_run,
+        timeout=LOCAL_BUILD_TIMEOUT_SECONDS,
     )
 
 
@@ -2304,7 +2320,14 @@ def linked_head_keg(*, dry_run: bool) -> str | None:
             or "{}"
         )
         linked = (info.get("formulae") or [{}])[0].get("linked_keg")
-    except (json.JSONDecodeError, OSError, AttributeError, IndexError, TypeError):
+    except (
+        json.JSONDecodeError,
+        OSError,
+        AttributeError,
+        IndexError,
+        TypeError,
+        subprocess.TimeoutExpired,
+    ):
         return None
     if isinstance(linked, str) and linked.upper().startswith("HEAD"):
         return linked
@@ -2330,6 +2353,7 @@ def brew_install_and_test(
             capture=False,
             check=False,
             dry_run=dry_run,
+            timeout=BREW_INSTALL_TIMEOUT_SECONDS,
         )
         _require(
             result.returncode == 0,
@@ -2341,7 +2365,13 @@ def brew_install_and_test(
         output(["brew", "--prefix", FORMULA_NAME], dry_run=dry_run)
         or "/opt/homebrew/opt/sudo-secretspec"
     )
-    run(["brew", "test", FORMULA_NAME], env=BREW_ENV, dry_run=dry_run, capture=False)
+    run(
+        ["brew", "test", FORMULA_NAME],
+        env=BREW_ENV,
+        dry_run=dry_run,
+        capture=False,
+        timeout=BREW_INSTALL_TIMEOUT_SECONDS,
+    )
     return prefix
 
 

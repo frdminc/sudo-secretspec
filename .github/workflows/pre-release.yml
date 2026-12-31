@@ -44,6 +44,7 @@ jobs:
         )
       )
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - run: echo "Running the full pre-release suite for $GITHUB_SHA"
 

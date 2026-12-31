@@ -53,6 +53,7 @@ jobs:
       github.event_name != 'pull_request' ||
       !startsWith(github.event.pull_request.title, 'Release ')
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     outputs:
       code: ${{ steps.classify.outputs.code }}
       os: ${{ steps.matrix.outputs.os }}
@@ -144,6 +145,7 @@ jobs:
       github.event_name != 'pull_request' ||
       !startsWith(github.event.pull_request.title, 'Release '))
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
@@ -271,6 +273,7 @@ jobs:
     needs: changes
     if: needs.changes.outputs.code == 'true' && !needs.changes.outputs.runner
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
@@ -293,6 +296,7 @@ jobs:
     needs: changes
     if: needs.changes.outputs.code == 'true' && !needs.changes.outputs.runner
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
@@ -317,6 +321,7 @@ jobs:
     needs: changes
     if: needs.changes.outputs.code == 'true' && !needs.changes.outputs.runner
     runs-on: windows-latest
+    timeout-minutes: 60
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:

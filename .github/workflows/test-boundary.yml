@@ -50,6 +50,7 @@ jobs:
   guard:
     name: Choose runner
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     outputs:
       runner: ${{ steps.fallback.outputs.runner }}
       minutes: ${{ steps.fallback.outputs.minutes }}

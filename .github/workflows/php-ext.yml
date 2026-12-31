@@ -60,6 +60,7 @@ jobs:
       github.event_name != 'pull_request' ||
       !startsWith(github.event.pull_request.title, 'Release ')
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
     permissions:
       contents: write # attach binaries to the release (tag runs only)
     strategy:

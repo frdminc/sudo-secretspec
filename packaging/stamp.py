@@ -97,6 +97,7 @@ def main(argv: list[str] | None = None) -> int:
                 cwd=ROOT / workspace,
                 check=True,
                 stdout=subprocess.DEVNULL,
+                timeout=300,
             )
 
     if changes:

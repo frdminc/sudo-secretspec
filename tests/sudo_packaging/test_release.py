@@ -1566,6 +1566,33 @@ def test_unreadable_brew_info_never_fails_the_release(monkeypatch, release):
     assert release.linked_head_keg(dry_run=False) is None
 
 
+def test_timed_out_brew_info_never_fails_the_release(monkeypatch, release):
+    """A brew info timeout falls back cleanly instead of aborting the release."""
+    seen_timeouts = []
+    calls = []
+
+    def fake_subprocess_run(argv, **kwargs):
+        calls.append(argv)
+        if argv[:3] == ["brew", "info", "--json=v2"]:
+            seen_timeouts.append(kwargs.get("timeout"))
+            raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
+        if argv[:2] == ["brew", "--prefix"]:
+            return completed(argv, "/opt/homebrew/opt/sudo-secretspec\n")
+        return completed(argv)
+
+    monkeypatch.setattr(release.subprocess, "run", fake_subprocess_run)
+    assert release.linked_head_keg(dry_run=False) is None
+    assert seen_timeouts == [release.DEFAULT_COMMAND_TIMEOUT_SECONDS]
+    prefix = release.brew_install_and_test(
+        installer=Path("/test/installer"),
+        version="2.0",
+        build_from_source=False,
+        dry_run=False,
+    )
+    assert prefix == "/opt/homebrew/opt/sudo-secretspec"
+    assert ["/test/installer", "2.0"] in calls
+
+
 def test_watch_run_extends_a_stuck_run_then_suggests_alternatives(monkeypatch, release):
     # `timeout-minutes` in the workflow caps a job's EXECUTION, not the time it
     # sits queued, and GitHub cancels a job waiting on a label nothing matches
@@ -4004,9 +4031,10 @@ def test_sync_tap_installs_matching_executable_command(
         commands.append(argv)
         return completed(argv)
 
-    def git_blob(argv, *, cwd):
+    def git_blob(argv, *, cwd, timeout=None):
         assert argv == ["git", "cat-file", "blob", "1" * 40]
         assert cwd == release.ROOT
+        assert timeout is not None and timeout > 0
         return tagged
 
     monkeypatch.setattr(release.subprocess, "check_output", git_blob)

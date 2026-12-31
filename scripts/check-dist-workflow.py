@@ -39,6 +39,35 @@ def check(checkout):
                  "      - '!v*-sudo.*'\n", tag)
     replace_once(workflow, "      - run: python3 scripts/check-dist-workflow.py\n      - id: plan\n",
                  "      - id: plan\n")
+    for before, after in (
+        (
+            '  plan:\n    runs-on: "ubuntu-22.04"\n    timeout-minutes: 15\n',
+            '  plan:\n    runs-on: "ubuntu-22.04"\n',
+        ),
+        (
+            (
+                "    runs-on: ${{ matrix.runner }}\n    timeout-minutes: 60\n"
+                "    container: ${{ matrix.container && matrix.container.image || null }}\n"
+            ),
+            (
+                "    runs-on: ${{ matrix.runner }}\n"
+                "    container: ${{ matrix.container && matrix.container.image || null }}\n"
+            ),
+        ),
+        (
+            '      - build-local-artifacts\n    runs-on: "ubuntu-22.04"\n    timeout-minutes: 20\n',
+            '      - build-local-artifacts\n    runs-on: "ubuntu-22.04"\n',
+        ),
+        (
+            '    runs-on: "ubuntu-22.04"\n    timeout-minutes: 20\n    outputs:\n      val: ${{ steps.host.outputs.manifest }}\n',
+            '    runs-on: "ubuntu-22.04"\n    outputs:\n      val: ${{ steps.host.outputs.manifest }}\n',
+        ),
+        (
+            '    if: ${{ always() && needs.host.result == \'success\' }}\n    runs-on: "ubuntu-22.04"\n    timeout-minutes: 10\n',
+            '    if: ${{ always() && needs.host.result == \'success\' }}\n    runs-on: "ubuntu-22.04"\n',
+        ),
+    ):
+        replace_once(workflow, before, after)
     subprocess.run(["dist", "generate", "--mode", "ci", "--check"], cwd=checkout, check=True)
 
 

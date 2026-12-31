@@ -12,6 +12,7 @@ permissions:
 jobs:
   assign-reviewers:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
 
     steps:
       # Only check out trusted base code: this job holds a writable token.

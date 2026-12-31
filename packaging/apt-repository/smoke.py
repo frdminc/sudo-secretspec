@@ -32,9 +32,21 @@ class Quiet(http.server.SimpleHTTPRequestHandler):
         pass
 
 
-def command(*argv: str, check: bool = True) -> subprocess.CompletedProcess:
+DEFAULT_COMMAND_TIMEOUT = 300
+
+
+def command(
+    *argv: str, check: bool = True, timeout: float = DEFAULT_COMMAND_TIMEOUT
+) -> subprocess.CompletedProcess:
     env = {**os.environ, "LC_ALL": "C", "DEBIAN_FRONTEND": "noninteractive"}
-    result = subprocess.run(argv, capture_output=True, text=True, env=env, check=False)
+    result = subprocess.run(
+        argv,
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+        timeout=timeout,
+    )
     if check and result.returncode:
         raise SystemExit(f"{argv} failed:\n{result.stdout}{result.stderr}")
     return result

@@ -26,6 +26,7 @@ jobs:
   diagnose:
     name: Compare Windows CLI startup
     runs-on: windows-latest
+    timeout-minutes: 45
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       BASELINE_TAG: ${{ inputs.baseline_tag || 'v0.19.1' }}

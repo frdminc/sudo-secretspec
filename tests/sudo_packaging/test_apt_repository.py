@@ -406,6 +406,27 @@ def test_short_key_ids_are_not_fingerprints():
         aptrepo.normalize_fingerprint("ABCD1234ABCD1234")
 
 
+def test_gnupg_exit_removes_home_on_gpgconf_timeout(monkeypatch):
+    seen: dict[str, object] = {}
+
+    def timed_out_run(argv, **kwargs):
+        seen["argv"] = argv
+        seen["timeout"] = kwargs.get("timeout")
+        raise subprocess.TimeoutExpired(argv, kwargs.get("timeout", 30))
+
+    monkeypatch.setattr(aptrepo.subprocess, "run", timed_out_run)
+    home: Path | None = None
+    with pytest.raises(subprocess.TimeoutExpired), aptrepo.GnuPG() as gpg:
+        home = gpg.home
+        (home / "key-material").write_bytes(b"ephemeral")
+        assert home.exists()
+
+    assert home is not None
+    assert not home.exists()
+    assert seen["argv"] == ["gpgconf", "--homedir", str(home), "--kill", "all"]
+    assert seen["timeout"] == 30
+
+
 def published(*versions: str) -> aptrepo.Published:
     return aptrepo.Published({v: {"amd64": DIGEST, "arm64": DIGEST} for v in versions})
 
