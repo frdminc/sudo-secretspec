@@ -61,8 +61,10 @@ base64 = "0.22"
 google-cloud-secretmanager-v1 = "1.2"
 google-cloud-gax = "1.8"
 aws-config = "1"
-aws-sdk-secretsmanager = "1"
-aws-sdk-ssm = "1"
+# Avoid legacy `rustls` feature (pulls deprecated hyper 0.14 / rustls 0.21 / rustls-webpki 0.101);
+# keep modern `default-https-client` (hyper 1.x + rustls 0.23 + aws-lc-rs) and `rt-tokio`.
+aws-sdk-secretsmanager = { version = "1", default-features = false, features = ["default-https-client", "rt-tokio"] }
+aws-sdk-ssm = { version = "1", default-features = false, features = ["default-https-client", "rt-tokio"] }
 azure_core = "1.0.0"
 azure_identity = "1.0.0"
 azure_security_keyvault_secrets = "1.0.0"
